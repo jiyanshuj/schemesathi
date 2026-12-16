@@ -1,14 +1,22 @@
 import os
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from typing import Literal
+from collections import defaultdict, deque
+from time import monotonic
+from threading import Lock
+from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+from database import client, db
+from evidence import Passage, collect, guidance, answer, verified, official, criteria
+from auth_security import require_owner, require_reviewer
 from typing import Any, Dict, List, Optional
 
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Body, Depends
+from fastapi import FastAPI, HTTPException, Query, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from pymongo import MongoClient, UpdateOne
-from pymongo.errors import PyMongoError
+from pymongo import UpdateOne
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from form import FormData, collection as form_collection, save_form
 from eligibility_engine import (
@@ -16,7 +24,6 @@ from eligibility_engine import (
     ApplicationStatus,
     CitizenProfile,
     EligibilityEngine,
-    EvaluationResult,
     EvaluationStatus,
     StructuredRuleExtractor,
     StructuredSchemeRules,
@@ -25,7 +32,6 @@ from user_profile_service import (
     UserProfileService,
     UserSyncPayload,
     CitizenProfileUpdatePayload,
-    calculate_profile_completion,
 )
 from auth_security import (
     ClerkUser,
@@ -33,118 +39,124 @@ from auth_security import (
     get_optional_clerk_user,
 )
 
-# ---------------------------------------------------------------------------
-# Load .env (already done by form.py, but explicit here for clarity)
-# ---------------------------------------------------------------------------
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+schemes_collection = db[os.getenv("SCHEMES_COLLECTION", "schemes")]
 
-# ---------------------------------------------------------------------------
-# Schemes collection (populated by scheme_updater_worker.py)
-# ---------------------------------------------------------------------------
-_mongo_uri = os.getenv("MONGO_URI", "mongodb://localhost:27017")
-_mongo_db = os.getenv("MONGO_DB", "SchemeSathi")
-_schemes_col_name = os.getenv("SCHEMES_COLLECTION", "schemes")
-
-_schemes_client = MongoClient(_mongo_uri, serverSelectionTimeoutMS=10000)
-schemes_collection = _schemes_client[_mongo_db][_schemes_col_name]
-
-# Initialize Engine
-eligibility_engine = EligibilityEngine()
-
-# ---------------------------------------------------------------------------
-# App
-# ---------------------------------------------------------------------------
 app = FastAPI(title="SchemeSathi API & Eligibility Engine")
+
+_requests = defaultdict(deque)
+_rate_lock = Lock()
+
+
+@app.middleware("http")
+async def limit_expensive_requests(request: Request, call_next):
+    path = request.url.path
+    if request.method == "POST" and (path.endswith("/ask") or path.endswith("/review")
+                                     or path in ("/eligibility/recommendations", "/documents/preview")):
+        key = (request.client.host if request.client else "local", path.rsplit("/", 1)[-1])
+        now = monotonic()
+        with _rate_lock:
+            recent = _requests[key]
+            while recent and recent[0] <= now - 60:
+                recent.popleft()
+            if len(recent) >= int(os.getenv("GUIDANCE_REQUESTS_PER_MINUTE", "30")):
+                return JSONResponse({"detail": "Please retry in a minute."}, status_code=429)
+            recent.append(now)
+            if len(_requests) > 2000:
+                for address in list(_requests):
+                    if _requests[address][-1] <= now - 60:
+                        del _requests[address]
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=os.getenv("CORS_ORIGINS", "http://127.0.0.1:8080,http://localhost:8080").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
 # ── Profile Helpers ─────────────────────────────────────────────────────────
-def _fetch_profile_from_db(email_or_name: str) -> Optional[Dict[str, Any]]:
-    target = email_or_name.strip()
-    if not target:
-        return None
-    # 1. First check unified citizen_profiles collection
-    doc = UserProfileService.get_profile(email=target.lower())
-    if doc and doc.get("full_name") and doc.get("state"):
-        return doc
+@app.exception_handler(PyMongoError)
+async def database_error(request, exc):
+    return JSONResponse({"detail": "Database unavailable. Please retry."}, status_code=503)
 
-    # 2. Try exact email match in legacy form_submissions
-    doc = form_collection.find_one({"email": target.lower()})
-    if not doc:
-        # Try full_name match in form_submissions
-        doc = form_collection.find_one(
-            {"full_name": re.compile(f"^{re.escape(target)}$", re.IGNORECASE)},
-            sort=[("created_at", -1)],
-        )
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, exc):
+    return JSONResponse({"detail": "Check the submitted fields."}, status_code=422)
+
+
+@app.get("/health/database")
+def check_database():
+    client.admin.command("ping")
+    return {"status": "ok"}
+
+
+def public_data(doc, supported=True):
+    data = doc.get("data", {})
+    fields = ["kind", "title", "categories", "tags", "level", "ministry"]
+    if supported:
+        fields.extend(["description", "benefits", "eligibility", "documents_required",
+                       "application_mode", "application_process", "exclusions"])
+    result = {k: data[k] for k in fields if k in data}
+    for key in ("url", "official_link", "apply_link"):
+        if supported and official(data.get(key)):
+            result[key] = data[key]
+    result["apply_links"] = [url for url in data.get("apply_links") or []
+                             if supported and isinstance(url, str) and official(url)]
+    return result
+
+
+def catalogue_record(doc):
+    current = bool(verified(doc, _get_scheme_rules_from_doc(doc)))
+    doc["data"] = public_data(doc, current)
+    doc["evidence_available"] = current
+    if not current or not official(doc.get("source_url")):
+        doc["source_url"] = None
+    for name in ("structured_rules", "content_hash", "evidence_conflict", "evidence_unavailable", "citations"):
+        doc.pop(name, None)
     return doc
 
 
-def _build_citizen_profile(
-    clerk_user_id: Optional[str] = None,
-    email: Optional[str] = None,
-    profile_data: Optional[CitizenProfile] = None,
-    answers: Optional[Dict[str, Any]] = None,
-) -> CitizenProfile:
-    """Build CitizenProfile from DB or passed payload, merging answers."""
-    if profile_data:
-        p = profile_data.model_copy(deep=True)
-        if answers:
-            p.scheme_answers.update(answers)
-        return p
-
-    # Check dedicated citizen_profiles collection first
-    prof_doc = UserProfileService.get_profile(clerk_user_id=clerk_user_id, email=email)
-    if prof_doc:
-        p = UserProfileService.to_engine_profile(prof_doc)
-        if answers:
-            p.scheme_answers.update(answers)
-        return p
-
-    # Fallback to legacy form_submissions collection
-    if email:
-        doc = _fetch_profile_from_db(email)
-        if doc:
-            p = CitizenProfile(
-                full_name=doc.get("full_name") or doc.get("name"),
-                email=doc.get("email"),
-                phone=doc.get("phone"),
-                dob=doc.get("dob"),
-                gender=doc.get("gender"),
-                marital_status=doc.get("marital_status"),
-                state=doc.get("state"),
-                district=doc.get("district"),
-                tehsil=doc.get("tehsil"),
-                area_type=doc.get("area_type"),
-                domicile_status=doc.get("domicile_status"),
-                occupation=doc.get("occupation"),
-                study_level=doc.get("study_level"),
-                education_course=doc.get("education_course"),
-                institution_type=doc.get("institution_type"),
-                school_or_college_name=doc.get("school_or_college_name"),
-                annual_income=doc.get("annual_income"),
-                social_category=doc.get("social_category"),
-                community=doc.get("community"),
-                pwd_status=doc.get("pwd_status"),
-                minority_status=doc.get("minority_status"),
-                documents=doc.get("documents") or [],
-            )
-            if answers:
-                p.scheme_answers.update(answers)
-            return p
-
-    p = CitizenProfile()
-    if answers:
-        p.scheme_answers.update(answers)
-    return p
+def public_filter():
+    return {"published": True, "approval_status": "approved", "is_active": {"$ne": False},
+            "$and": [{"$or": [{"official_expiry_date": None},
+                               {"official_expiry_date": {"$gte": date.today().isoformat()}}]}]}
 
 
-def _get_scheme_rules_from_doc(doc: Dict[str, Any], auto_approve_if_missing: bool = True) -> StructuredSchemeRules:
+def lookup(key):
+    doc = schemes_collection.find_one({**public_filter(), "scheme_key": key}, {"_id": 0, "history": 0})
+    if not doc:
+        raise HTTPException(404, "Published scheme not found")
+    return doc
+
+
+def _build_citizen_profile(req, user):
+    if req.profile:
+        profile = req.profile.model_copy(deep=True)
+    elif user:
+        saved = UserProfileService.get_profile(clerk_user_id=user.clerk_user_id) or {}
+        profile = UserProfileService.to_engine_profile(saved)
+    elif req.email or req.clerk_user_id:
+        raise HTTPException(401, "Profile access requires a session")
+    else:
+        profile = CitizenProfile()
+    for field, value in (req.answers or {}).items():
+        if field in {"age", "dob", "state", "gender", "occupation", "annual_income",
+                     "social_category", "community", "disability_percentage", "pwd_status",
+                     "education_course", "household_size"}:
+            try:
+                profile = CitizenProfile.model_validate({**profile.model_dump(), field: value})
+            except ValueError:
+                raise HTTPException(422, "Invalid answer")
+    profile.scheme_answers.update(req.answers or {})
+    return profile
+
+
+def _get_scheme_rules_from_doc(doc: Dict[str, Any]) -> StructuredSchemeRules:
     """Load StructuredSchemeRules from Mongo doc or synthesize with extractor."""
     if "structured_rules" in doc and isinstance(doc["structured_rules"], dict):
         try:
@@ -179,7 +191,7 @@ def _get_scheme_rules_from_doc(doc: Dict[str, Any], auto_approve_if_missing: boo
         raw_eligibility=raw_elig,
         raw_documents=raw_docs,
         source_url=source_url,
-        auto_approve=auto_approve_if_missing,
+        auto_approve=False,
     )
     return rules
 
@@ -196,106 +208,55 @@ def root():
 
 # ── Citizen form submission & Profile Management ────────────────────────────
 @app.post("/users/sync")
-def sync_clerk_user(
-    payload: UserSyncPayload,
-    current_user: Optional[ClerkUser] = Depends(get_optional_clerk_user),
-):
-    """
-    Sync Clerk authenticated user into MongoDB 'users' and 'citizen_profiles' collections.
-    Derives clerk_user_id securely from the verified JWT token when provided.
-    """
-    try:
-        if current_user:
-            payload.clerk_user_id = current_user.clerk_user_id
-            if current_user.email:
-                payload.email = current_user.email
-        return UserProfileService.sync_clerk_user(payload)
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+def sync_clerk_user(payload: UserSyncPayload, user: ClerkUser = Depends(get_current_clerk_user)):
+    payload.clerk_user_id = user.clerk_user_id
+    payload.email = user.email
+    return UserProfileService.sync_clerk_user(payload)
 
 
 @app.get("/profiles/me")
-def get_current_profile(
-    current_user: Optional[ClerkUser] = Depends(get_optional_clerk_user),
-    clerk_user_id: Optional[str] = Query(None, description="Clerk user ID (fallback)"),
-    email: Optional[str] = Query(None, description="Citizen email address (fallback)"),
-):
-    """
-    Retrieve citizen profile. If authenticated via Bearer token, derives clerk_user_id
-    securely from token claims to prevent impersonation.
-    """
-    try:
-        resolved_uid = current_user.clerk_user_id if current_user else clerk_user_id
-        resolved_email = current_user.email if (current_user and current_user.email) else email
-        profile = UserProfileService.get_profile(clerk_user_id=resolved_uid, email=resolved_email)
-        if not profile:
-            raise HTTPException(status_code=404, detail="Citizen profile not found")
-        return profile
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+def get_current_profile(user: ClerkUser = Depends(require_owner)):
+    profile = UserProfileService.get_profile(clerk_user_id=user.clerk_user_id)
+    if not profile:
+        raise HTTPException(404, "Profile not found")
+    return profile
 
 
 @app.put("/profiles/me")
-def update_current_profile(
-    payload: CitizenProfileUpdatePayload,
-    current_user: Optional[ClerkUser] = Depends(get_optional_clerk_user),
-):
-    """
-    Update citizen profile fields in the 'citizen_profiles' collection
-    and re-evaluate profile completeness score.
-    Derives clerk_user_id securely from the verified session token.
-    """
+def update_current_profile(payload: CitizenProfileUpdatePayload, user: ClerkUser = Depends(require_owner)):
+    payload.clerk_user_id = user.clerk_user_id
+    payload.email = user.email
     try:
-        if current_user:
-            payload.clerk_user_id = current_user.clerk_user_id
-            if current_user.email and not payload.email:
-                payload.email = current_user.email
         return UserProfileService.update_profile(payload)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+    except ValueError:
+        raise HTTPException(422, "Check profile fields and reminder dates")
 
 
 @app.post("/submit")
-def submit_form(data: FormData):
-    """Save citizen profile form to the form_submissions collection."""
-    try:
-        return save_form(data)
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+def submit_form(data: FormData, user: ClerkUser = Depends(require_owner)):
+    data.clerk_user_id = user.clerk_user_id
+    data.email = user.email
+    return save_form(data)
 
 
-# ── Check if citizen profile exists or get user profile state ────────────────
 @app.get("/profile")
-def get_user_profile(
-    email: str = Query(None, description="User email to look up"),
-    name: str = Query(None, description="User name to look up"),
-):
-    """Return citizen profile info (state, full_name, exists) for this user."""
-    try:
-        query_val = email or name
-        if not query_val or not query_val.strip():
-            return {"exists": False, "state": "Madhya Pradesh"}
-
-        doc = _fetch_profile_from_db(query_val)
-        if doc:
-            return {
-                "exists": True,
-                "state": doc.get("state") or "Madhya Pradesh",
-                "full_name": doc.get("full_name") or doc.get("name") or "",
-                "district": doc.get("district") or "",
-                "occupation": doc.get("occupation") or "",
-                "social_category": doc.get("social_category") or "",
-                "annual_income": doc.get("annual_income") or "",
-            }
-
-        return {"exists": False, "state": "Madhya Pradesh"}
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+def get_user_profile(user: ClerkUser = Depends(require_owner)):
+    doc = UserProfileService.get_profile(clerk_user_id=user.clerk_user_id)
+    return {**(doc or {}), "exists": bool(doc and (doc.get("submitted") or doc.get("dob")))}
 
 
-# ── Schemes (populated by scheme_updater_worker.py) ─────────────────────────
+@app.get("/submissions")
+def my_submissions(limit: int = Query(10, ge=1, le=50), user: ClerkUser = Depends(require_owner)):
+    return list(form_collection.find({"clerk_user_id": user.clerk_user_id}, {"_id": 0})
+                .sort("submitted_at", -1).limit(limit))
+
+
+@app.get("/schemes/categories")
+def categories():
+    return {"categories": sorted(x for x in schemes_collection.distinct("data.categories", public_filter())
+                                 if isinstance(x, str) and x.strip())}
+
+
 @app.get("/schemes")
 def get_schemes(
     state: str = Query(None, description="Filter by state name (case-insensitive)"),
@@ -312,7 +273,7 @@ def get_schemes(
     as well as state, category, and level filtering.
     """
     try:
-        query_clauses = []
+        query_clauses = [public_filter()]
 
         # 1. State filter: if a citizen selects their state, include their state's schemes
         # PLUS nationwide Central schemes so central benefits are never hidden!
@@ -387,6 +348,7 @@ def get_schemes(
                     "application_status": 1,
                     "official_expiry_date": 1,
                     "approval_status": 1,
+                    "data.kind": 1,
                     "data.title": 1,
                     "data.description": 1,
                     "data.ministry": 1,
@@ -403,15 +365,17 @@ def get_schemes(
                     "data.apply_link": 1,
                     "data.apply_links": 1,
                     "data.exclusions": 1,
+                    "structured_rules": 1, "citations": 1, "published": 1, "content_hash": 1,
+                    "evidence_unavailable": 1, "evidence_conflict": 1,
                 },
             )
             .sort([("state", 1), ("name", 1)])
             .skip(skip)
             .limit(limit)
         )
-        return {"schemes": list(cursor)}
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+        return {"schemes": [catalogue_record(doc) for doc in cursor]}
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
 
 
 @app.get("/schemes/latest")
@@ -424,7 +388,7 @@ def get_latest_schemes(
     Optionally prioritized by citizen state or Central/All India level.
     """
     try:
-        query: Dict[str, Any] = {"is_active": {"$ne": False}}
+        query: Dict[str, Any] = public_filter()
         if state and state.strip().lower() != "all states" and state.strip().lower() != "all":
             escaped = re.escape(state.strip())
             query["$or"] = [
@@ -450,6 +414,9 @@ def get_latest_schemes(
                     "approval_status": 1,
                     "created_at": 1,
                     "updated_at": 1,
+                    "structured_rules": 1, "citations": 1, "published": 1, "content_hash": 1,
+                    "evidence_unavailable": 1, "evidence_conflict": 1,
+                    "data.kind": 1,
                     "data.title": 1,
                     "data.description": 1,
                     "data.ministry": 1,
@@ -467,7 +434,7 @@ def get_latest_schemes(
                     "data.apply_links": 1,
                 },
             )
-            .sort([("_id", -1)])
+            .sort([("published_at", -1), ("_id", -1)])
             .limit(fetch_limit)
         )
 
@@ -481,7 +448,7 @@ def get_latest_schemes(
             seen_titles.add(title)
 
             # Format object id and generation time
-            gen_time = doc["_id"].generation_time.isoformat() if "_id" in doc else None
+            gen_time = getattr(doc["_id"], "generation_time", None)
             doc["_id"] = str(doc["_id"])
             doc["created_at"] = doc.get("created_at") or gen_time
             if isinstance(doc["created_at"], datetime):
@@ -489,23 +456,23 @@ def get_latest_schemes(
             if isinstance(doc.get("updated_at"), datetime):
                 doc["updated_at"] = doc["updated_at"].isoformat()
             doc["is_new"] = True
-            results.append(doc)
+            results.append(catalogue_record(doc))
             if len(results) >= limit:
                 break
 
         return {"schemes": results, "count": len(results)}
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
 
 
 @app.get("/schemes/states")
 def list_states():
     """Return the list of all states that have schemes stored in the database."""
     try:
-        states = schemes_collection.distinct("state")
-        return {"states": sorted(states)}
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+        states = schemes_collection.distinct("state", public_filter())
+        return {"states": sorted(x for x in states if isinstance(x, str) and x.strip())}
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
 
 
 @app.get("/schemes/count")
@@ -517,7 +484,7 @@ def count_schemes(
 ):
     """Return the total number of schemes, optionally filtered by state, query, category, and level."""
     try:
-        query_clauses = []
+        query_clauses = [public_filter()]
 
         if state and state.strip().lower() != "all states" and state.strip().lower() != "all":
             escaped_state = re.escape(state.strip())
@@ -574,8 +541,8 @@ def count_schemes(
 
         query: Dict[str, Any] = {"$and": query_clauses} if query_clauses else {}
         return {"count": schemes_collection.count_documents(query)}
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
 
 
 # ── Structured Eligibility Rules & Citizen Matching Endpoints ───────────────
@@ -600,7 +567,8 @@ class RecommendationsRequest(BaseModel):
 
 
 class AdminReviewRequest(BaseModel):
-    action: str = Field(description="'approve', 'reject', 'needs_admin_review', or 'update'")
+    action: Literal["approve", "reject", "needs_admin_review", "update", "withdraw"]
+    evidence: list[Passage] = Field(default_factory=list, max_length=50)
     admin_name: str = Field(default="Admin")
     notes: Optional[str] = None
     official_expiry_date: Optional[str] = None  # YYYY-MM-DD
@@ -620,40 +588,14 @@ def check_single_scheme_eligibility(
     Derives clerk_user_id securely from verified session token if provided.
     """
     try:
-        resolved_uid = current_user.clerk_user_id if current_user else req.clerk_user_id
-        resolved_email = current_user.email if (current_user and current_user.email) else req.email
-
-        scheme_doc = schemes_collection.find_one({"scheme_key": req.scheme_key})
-        if not scheme_doc:
-            # Fallback search by slug or name
-            scheme_doc = schemes_collection.find_one({
-                "$or": [
-                    {"data.slug": req.scheme_key},
-                    {"name": req.scheme_key},
-                ]
-            })
-        if not scheme_doc:
-            raise HTTPException(status_code=404, detail=f"Scheme '{req.scheme_key}' not found.")
-
-        profile = _build_citizen_profile(
-            clerk_user_id=resolved_uid,
-            email=resolved_email,
-            profile_data=req.profile,
-            answers=req.answers,
-        )
-        scheme_rules = _get_scheme_rules_from_doc(scheme_doc, auto_approve_if_missing=True)
-
-        result = eligibility_engine.evaluate(
-            scheme=scheme_rules,
-            profile=profile,
-            allow_unapproved=req.allow_unapproved,
-        )
-
-        title = scheme_doc.get("data", {}).get("title") or scheme_doc.get("name") or req.scheme_key
-        result.scheme_title = title
-        return result.model_dump(mode="json")
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+        doc = lookup(req.scheme_key)
+        profile = _build_citizen_profile(req, current_user)
+        rules = _get_scheme_rules_from_doc(doc)
+        result = guidance(doc, rules, profile)
+        result["scheme_title"] = doc.get("name") or doc.get("data", {}).get("title") or req.scheme_key
+        return result
+    except PyMongoError:
+        raise
 
 
 @app.post("/eligibility/recommendations")
@@ -671,18 +613,10 @@ def get_personalized_recommendations(
     Derives identity securely from verified session token if provided.
     """
     try:
-        resolved_uid = current_user.clerk_user_id if current_user else req.clerk_user_id
-        resolved_email = current_user.email if (current_user and current_user.email) else req.email
-
-        profile = _build_citizen_profile(
-            clerk_user_id=resolved_uid,
-            email=resolved_email,
-            profile_data=req.profile,
-            answers=req.answers,
-        )
+        profile = _build_citizen_profile(req, current_user)
         state_to_query = req.state or profile.state
 
-        query: Dict[str, Any] = {"is_active": {"$ne": False}}
+        query: Dict[str, Any] = public_filter()
         if state_to_query and state_to_query.strip().lower() != "all states":
             escaped = re.escape(state_to_query.strip())
             # Match state or Central / All India
@@ -692,8 +626,7 @@ def get_personalized_recommendations(
                 {"data.level": re.compile(r"central", re.IGNORECASE)},
             ]
 
-        cursor = schemes_collection.find(query).limit(req.limit)
-        docs = list(cursor)
+        docs = schemes_collection.find(query, {"history": 0})
 
         eligible_list: List[Dict[str, Any]] = []
         needs_more_info_list: List[Dict[str, Any]] = []
@@ -701,18 +634,10 @@ def get_personalized_recommendations(
         ineligible_list: List[Dict[str, Any]] = []
 
         for doc in docs:
-            scheme_rules = _get_scheme_rules_from_doc(doc, auto_approve_if_missing=True)
-            res = eligibility_engine.evaluate(
-                scheme=scheme_rules,
-                profile=profile,
-                allow_unapproved=req.allow_unapproved,
-            )
-            res.scheme_title = (
-                doc.get("data", {}).get("title") or doc.get("name") or scheme_rules.scheme_key
-            )
-            res_dict = res.model_dump(mode="json")
-            res_dict["name"] = res.scheme_title
-            res_dict["title"] = res.scheme_title
+            scheme_rules = _get_scheme_rules_from_doc(doc)
+            res_dict = guidance(doc, scheme_rules, profile)
+            title = doc.get("data", {}).get("title") or doc.get("name") or scheme_rules.scheme_key
+            res_dict["scheme_title"] = res_dict["name"] = res_dict["title"] = title
             res_dict["category"] = (
                 doc.get("data", {}).get("categories")
                 or doc.get("data", {}).get("category")
@@ -720,28 +645,22 @@ def get_personalized_recommendations(
             )
             res_dict["benefits"] = doc.get("data", {}).get("benefits") or ""
             res_dict["description"] = doc.get("data", {}).get("description") or ""
-            res_dict["level"] = doc.get("data", {}).get("level") or "Central"
+            res_dict["level"] = doc.get("data", {}).get("level") or ""
             res_dict["state"] = doc.get("state") or doc.get("data", {}).get("state")
             res_dict["tags"] = doc.get("data", {}).get("tags") or []
-            res_dict["official_link"] = doc.get("data", {}).get("official_link") or doc.get("source_url") or ""
-            res_dict["apply_link"] = doc.get("data", {}).get("apply_link") or res_dict["official_link"]
-            res_dict["apply_links"] = doc.get("data", {}).get("apply_links") or []
-            res_dict["application_process"] = doc.get("data", {}).get("application_process") or ""
-            res_dict["application_mode"] = doc.get("data", {}).get("application_mode") or ""
-            res_dict["documents_required"] = doc.get("data", {}).get("documents_required") or ""
-            res_dict["eligibility"] = (
-                doc.get("data", {}).get("eligibility")
-                or doc.get("original_eligibility_text")
-                or ""
-            )
-            res_dict["data"] = doc.get("data") or {}
+            data = public_data(doc, bool(res_dict["citations"]))
+            res_dict["data"] = data
+            res_dict["official_link"] = res_dict["source_url"]
+            for key in ("apply_link", "apply_links", "application_process", "application_mode",
+                        "documents_required", "eligibility", "benefits", "description"):
+                res_dict[key] = data.get(key)
 
-            if res.status == EvaluationStatus.ELIGIBLE:
-                if not res.is_application_open:
+            if res_dict["status"] == EvaluationStatus.ELIGIBLE:
+                if not res_dict["is_application_open"]:
                     application_closed_list.append(res_dict)
                 else:
                     eligible_list.append(res_dict)
-            elif res.status == EvaluationStatus.NEEDS_MORE_INFORMATION:
+            elif res_dict["status"] == EvaluationStatus.NEEDS_MORE_INFORMATION:
                 needs_more_info_list.append(res_dict)
             else:
                 ineligible_list.append(res_dict)
@@ -772,9 +691,10 @@ def get_personalized_recommendations(
         eligible_list.sort(key=_relevance_sort_key, reverse=True)
         needs_more_info_list.sort(key=_relevance_sort_key, reverse=True)
 
+        total = sum(map(len, (eligible_list, needs_more_info_list, application_closed_list, ineligible_list)))
         return {
             "summary": {
-                "total_evaluated": len(docs),
+                "total_evaluated": total,
                 "eligible_count": len(eligible_list),
                 "needs_more_info_count": len(needs_more_info_list),
                 "application_closed_count": len(application_closed_list),
@@ -786,643 +706,59 @@ def get_personalized_recommendations(
                 "occupation": profile.occupation,
                 "calculated_age": profile.calculate_age(),
             },
-            "eligible": eligible_list,
-            "needs_more_information": needs_more_info_list,
-            "application_closed": application_closed_list,
-            "ineligible": ineligible_list[:20],  # Return first 20 ineligible for reference
+            "eligible": eligible_list[:req.limit],
+            "needs_more_information": needs_more_info_list[:req.limit],
+            "application_closed": application_closed_list[:req.limit],
+            "ineligible": ineligible_list[:req.limit],
         }
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
 
 
-# ── Upcoming Milestones ─────────────────────────────────────────────────────
-
-@app.get("/upcoming-milestones")
-def get_upcoming_milestones(
-    email: Optional[str] = Query(None),
-    clerk_user_id: Optional[str] = Query(None),
-    current_user: Optional[ClerkUser] = Depends(get_optional_clerk_user),
-):
-    """
-    Compute personalised upcoming milestones based on the citizen's profile.
-    Returns a list of actionable items the user should prepare for, covering:
-    - Age-based milestones (Voter ID at 18, Full DL at 21, Senior Citizen at 60…)
-    - Missing critical documents (PAN, Voter ID, Domicile, Caste Certificate…)
-    - Education / career transitions (graduation, skill-up, employment registration)
-    - Family / social milestones (marriage registration, child birth registration, Aadhaar linkages)
-    - Scheme application windows opening soon
-    """
-    from datetime import date, timedelta
-
-    resolved_uid = (current_user.clerk_user_id if current_user else None) or clerk_user_id
-    resolved_email = (current_user.email if current_user else None) or email
-
-    profile = _build_citizen_profile(clerk_user_id=resolved_uid, email=resolved_email)
-
-    milestones: List[Dict[str, Any]] = []
-
-    # ── Helpers ──────────────────────────────────────────────────────────────
-    today = date.today()
-
-    def _age_exact() -> Optional[int]:
-        return profile.calculate_age()
-
-    def _months_until(target: date) -> int:
-        delta = (target - today).days
-        return max(0, round(delta / 30.44))
-
-    def _birthday_this_year() -> Optional[date]:
-        """Return next birthday on-or-after today."""
-        raw = (profile.dob or "").strip()
-        raw = re.sub(r"\s*([/\-\.])\s*", r"\1", raw)
-        for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%Y-%m-%d"):
-            try:
-                bd = datetime.strptime(raw, fmt).date()
-                # Birthday this year
-                try:
-                    candidate = bd.replace(year=today.year)
-                except ValueError:
-                    candidate = bd.replace(year=today.year, day=28)
-                if candidate < today:
-                    try:
-                        candidate = bd.replace(year=today.year + 1)
-                    except ValueError:
-                        candidate = bd.replace(year=today.year + 1, day=28)
-                return candidate
-            except ValueError:
-                continue
-        return None
-
-    def _has_doc(*keywords: str) -> bool:
-        docs_lower = [d.lower() for d in (profile.documents or [])]
-        return any(
-            any(kw.lower() in doc for doc in docs_lower)
-            for kw in keywords
-        )
-
-    def _add(
-        milestone_id: str,
-        title: str,
-        subtitle: str,
-        icon: str,
-        color: str,
-        priority: str,  # "urgent", "soon", "upcoming", "informational"
-        action_label: str = "Learn More",
-        action_url: Optional[str] = None,
-        months_away: int = 0,
-        category: str = "document",
-    ):
-        milestones.append({
-            "id": milestone_id,
-            "title": title,
-            "subtitle": subtitle,
-            "icon": icon,
-            "color": color,
-            "priority": priority,
-            "action_label": action_label,
-            "action_url": action_url,
-            "months_away": months_away,
-            "category": category,
-        })
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # 1. AGE-BASED MILESTONES
-    # ─────────────────────────────────────────────────────────────────────────
-    age = _age_exact()
-    next_bday = _birthday_this_year()
-
-    if age is not None:
-        # ── Approaching 18 (within 6 months) ──
-        if 17 <= age < 18 and next_bday:
-            months = _months_until(next_bday)
-            _add(
-                "turning_18",
-                f"You Turn 18 in ~{months} Month{'s' if months != 1 else ''}",
-                "Register for Voter ID, PAN Card & Driving Licence as soon as you turn 18.",
-                "cake",
-                "#F97316",
-                "soon",
-                "Check Pre-Registration",
-                "https://www.nvsp.in",
-                months_away=months,
-                category="age_milestone",
-            )
-
-        # ── Just turned 18 or older – check for missing Voter ID ──
-        if age >= 18 and not _has_doc("voter", "epic", "electoral"):
-            _add(
-                "voter_id_missing",
-                "Register for Voter ID (EPIC)",
-                "You are eligible. Register online at voters.eci.gov.in – takes under 10 minutes.",
-                "how_to_vote",
-                "#2563EB",
-                "urgent" if age >= 18 else "soon",
-                "Register Now",
-                "https://voters.eci.gov.in",
-                category="document",
-            )
-
-        # ── Missing PAN Card (age ≥ 18) ──
-        if age >= 18 and not _has_doc("pan", "permanent account"):
-            _add(
-                "pan_missing",
-                "Apply for PAN Card",
-                "PAN is mandatory for financial transactions, scholarships & income tax. Apply via NSDL/UTIITSL.",
-                "credit_card",
-                "#7C3AED",
-                "urgent" if age >= 18 else "soon",
-                "Apply Online",
-                "https://www.onlineservices.nsdl.com/paam/endUserRegisterContact.html",
-                category="document",
-            )
-
-        # ── Driving Licence – Learner's (age ≥ 16, full at 18) ──
-        if 16 <= age < 18 and not _has_doc("driving", "learner"):
-            _add(
-                "learner_licence",
-                "Apply for Learner's Licence",
-                "You can apply for a Learner's Licence at 16. Full Driving Licence is available at 18.",
-                "directions_car",
-                "#0891B2",
-                "informational",
-                "Apply on Parivahan",
-                "https://parivahan.gov.in/parivahan/",
-                category="document",
-            )
-
-        if age >= 18 and not _has_doc("driving", "dl"):
-            _add(
-                "driving_licence",
-                "Get a Driving Licence",
-                "Apply for a Permanent Driving Licence at Parivahan. Required for two-wheelers & cars.",
-                "directions_car",
-                "#0891B2",
-                "upcoming",
-                "Apply on Parivahan",
-                "https://parivahan.gov.in/parivahan/",
-                category="document",
-            )
-
-        # ── Approaching 21 – Full Driving Licence ──
-        if 20 <= age < 21 and next_bday:
-            months = _months_until(next_bday)
-            _add(
-                "turning_21_dl",
-                f"Full Driving Licence in ~{months} Month{'s' if months != 1 else ''}",
-                "You can apply for a Commercial Vehicle DL at 21. Prepare your documents now.",
-                "local_shipping",
-                "#059669",
-                "informational",
-                "Know More",
-                "https://parivahan.gov.in/parivahan/",
-                months_away=months,
-                category="age_milestone",
-            )
-
-        # ── Senior Citizen approaching 60 ──
-        if 59 <= age < 60 and next_bday:
-            months = _months_until(next_bday)
-            _add(
-                "turning_60",
-                f"Senior Citizen Benefits in ~{months} Month{'s' if months != 1 else ''}",
-                "At 60 you become eligible for Old Age Pension, Railway concessions & Pradhan Mantri Vaya Vandana Yojana.",
-                "elderly",
-                "#D97706",
-                "soon",
-                "Explore Schemes",
-                None,
-                months_away=months,
-                category="age_milestone",
-            )
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # 2. CRITICAL DOCUMENT GAPS
-    # ─────────────────────────────────────────────────────────────────────────
-
-    # Aadhaar
-    if not _has_doc("aadhaar", "aadhar", "uid"):
-        _add(
-            "aadhaar_missing",
-            "Link / Enroll for Aadhaar",
-            "Aadhaar is required for almost all government schemes and DBT transfers. Enroll at any Aadhaar Seva Kendra.",
-            "fingerprint",
-            "#DC2626",
-            "urgent",
-            "Find Nearest Center",
-            "https://appointments.uidai.gov.in",
-            category="document",
-        )
-
-    # Domicile Certificate
-    if not _has_doc("domicile", "resident certificate", "mool niwas"):
-        _add(
-            "domicile_missing",
-            "Obtain Domicile / Resident Certificate",
-            "Required for state-level scholarships, hostels & most MP government schemes. Apply at your tehsil / MP E-District portal.",
-            "home_work",
-            "#0284C7",
-            "urgent",
-            "Apply via e-District",
-            "https://mpedistrict.gov.in",
-            category="document",
-        )
-
-    # Samagra ID (Madhya Pradesh specific)
-    if (profile.state or "").lower().startswith("madhya") and not _has_doc("samagra"):
-        _add(
-            "samagra_missing",
-            "Register for Samagra Family ID",
-            "Samagra ID is mandatory for most MP state schemes including scholarships and food security.",
-            "family_restroom",
-            "#7C3AED",
-            "urgent",
-            "Register on Samagra",
-            "https://samagra.gov.in",
-            category="document",
-        )
-
-    # Caste Certificate – for OBC / SC / ST citizens
-    social_cat = (profile.social_category or "").lower()
-    if any(x in social_cat for x in ["obc", "sc ", "st ", "scheduled caste", "scheduled tribe", "backward"]):
-        if not _has_doc("caste", "community certificate", "obc certificate"):
-            _add(
-                "caste_cert_missing",
-                "Get Your Caste Certificate",
-                "OBC/SC/ST caste certificate unlocks reserved scholarships, fee waivers, and priority in government jobs.",
-                "verified_user",
-                "#7C3AED",
-                "urgent",
-                "Apply at Tehsil",
-                None,
-                category="document",
-            )
-
-    # Income Certificate
-    if not _has_doc("income certificate", "aay praman"):
-        _add(
-            "income_cert_missing",
-            "Obtain Annual Income Certificate",
-            "Required for means-tested scholarships, free ration, and housing schemes. Apply at your local SDM / tehsil office.",
-            "receipt_long",
-            "#D97706",
-            "urgent" if (profile.occupation or "").lower() == "student" else "soon",
-            "Apply at Tehsil",
-            None,
-            category="document",
-        )
-
-    # Aadhaar-linked Bank Account
-    if not _has_doc("bank", "aadhaar-seed", "dbt"):
-        _add(
-            "bank_link",
-            "Link Aadhaar to Bank Account",
-            "DBT (Direct Benefit Transfer) for scholarships, pensions & LPG subsidy requires Aadhaar-linked bank account.",
-            "account_balance",
-            "#059669",
-            "soon",
-            "Visit Your Bank",
-            None,
-            category="document",
-        )
-
-    # DigiLocker
-    if not _has_doc("digilocker", "digi locker"):
-        _add(
-            "digilocker",
-            "Set Up DigiLocker Account",
-            "Store all government documents digitally. Required for online scheme applications and instant verification.",
-            "cloud_done",
-            "#2563EB",
-            "informational",
-            "Create DigiLocker",
-            "https://digilocker.gov.in",
-            category="digital",
-        )
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # 3. STUDENT / EDUCATION MILESTONES
-    # ─────────────────────────────────────────────────────────────────────────
-    if (profile.occupation or "").lower() in ("student", "studying"):
-        # APAAR / ABC Student ID
-        if not _has_doc("apaar", "abc", "academic bank"):
-            _add(
-                "apaar_missing",
-                "Register for APAAR / ABC Student ID",
-                "Academic Bank of Credits (ABC) ID is now mandatory for scholarships & NEP 2020 credit transfers. Register on DigiLocker.",
-                "school",
-                "#0891B2",
-                "urgent",
-                "Register on DigiLocker",
-                "https://digilocker.gov.in",
-                category="education",
-            )
-
-        # Class 10 / 12 marks certificates
-        study = (profile.study_level or "").lower()
-        if "college" in study or "university" in study or "undergraduate" in study or "graduate" in study:
-            if not _has_doc("10th", "tenth", "class x", "matriculation"):
-                _add(
-                    "tenth_marksheet",
-                    "Upload Class 10 Marksheet",
-                    "10th marksheet is required for college fee waivers, OBC/SC/ST scholarships, and Samagra verification.",
-                    "menu_book",
-                    "#0891B2",
-                    "soon",
-                    "Upload to DigiLocker",
-                    "https://digilocker.gov.in",
-                    category="education",
-                )
-
-        # PM Scholarship / National Scholarship Portal reminder
-        _add(
-            "nsp_scholarship",
-            "Apply on National Scholarship Portal",
-            "NSP opens every year (Aug–Oct). Check pre-matric, post-matric & merit scholarships before the window closes.",
-            "workspace_premium",
-            "#059669",
-            "informational",
-            "Visit NSP",
-            "https://scholarships.gov.in",
-            category="scheme",
-        )
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # 4. HEALTH & INSURANCE MILESTONES
-    # ─────────────────────────────────────────────────────────────────────────
-    # Ayushman Bharat – PM-JAY (income < 1L or BPL)
-    income_str = (profile.annual_income or "").lower()
-    is_low_income = any(x in income_str for x in ["antyodaya", "bpl", "1,00,000", "below poverty", "50,000"])
-    if is_low_income and not _has_doc("ayushman", "pmjay", "pm-jay", "jan arogya"):
-        _add(
-            "ayushman_bharat",
-            "Enroll in Ayushman Bharat (PM-JAY)",
-            "Your income level qualifies you for ₹5 Lakh free hospital cover under PM-JAY. Check eligibility at pmjay.gov.in.",
-            "local_hospital",
-            "#DC2626",
-            "urgent",
-            "Check Eligibility",
-            "https://beneficiary.nha.gov.in",
-            category="health",
-        )
-
-    # PM Suraksha Bima Yojana (age 18-70)
-    if age is not None and 18 <= age <= 70:
-        if not _has_doc("pm suraksha", "pmsby", "accident insurance"):
-            _add(
-                "pmsby",
-                "Enroll in PM Suraksha Bima Yojana",
-                "Get accident insurance cover of ₹2 Lakh for just ₹20/year. Available at any bank for ages 18–70.",
-                "shield",
-                "#059669",
-                "informational",
-                "Enroll at Bank",
-                "https://jansuraksha.gov.in",
-                category="insurance",
-            )
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # 5. GENDER-SPECIFIC MILESTONES
-    # ─────────────────────────────────────────────────────────────────────────
-    gender = (profile.gender or "").lower()
-    if "female" in gender or "woman" in gender or "girl" in gender:
-        # PM Ujjwala Yojana (BPL/Antyodaya women)
-        if is_low_income and not _has_doc("lpg", "ujjwala", "gas connection"):
-            _add(
-                "ujjwala",
-                "Apply for PM Ujjwala Yojana – Free LPG",
-                "BPL women get free LPG connection under Ujjwala 2.0. Apply at any gas agency with Aadhaar & ration card.",
-                "local_fire_department",
-                "#D97706",
-                "soon",
-                "Apply at Gas Agency",
-                "https://www.pmuy.gov.in",
-                category="scheme",
-            )
-
-        # Ladli Laxmi / other MP women schemes
-        if (profile.state or "").lower().startswith("madhya"):
-            _add(
-                "ladli_laxmi",
-                "Check Ladli Laxmi Yojana Benefits",
-                "MP's Ladli Laxmi scheme provides financial support to girls. Check your enrollment status.",
-                "favorite",
-                "#DB2777",
-                "informational",
-                "Check Status",
-                "https://ladlilaxmi.mp.gov.in",
-                category="scheme",
-            )
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # 6. EMPLOYMENT / SKILL MILESTONES
-    # ─────────────────────────────────────────────────────────────────────────
-    if (profile.occupation or "").lower() in ("unemployed", "looking for job", "fresher"):
-        _add(
-            "employment_registration",
-            "Register at Employment Exchange",
-            "Register at the state Employment Exchange to access job alerts, skill training & reservation-based government jobs.",
-            "work",
-            "#2563EB",
-            "urgent",
-            "Register Online",
-            "https://mprojgar.gov.in",
-            category="employment",
-        )
-        _add(
-            "skill_india",
-            "Enroll in Skill India / PMKVY",
-            "Free skill training with certificate under Pradhan Mantri Kaushal Vikas Yojana. Enroll at skill.gov.in.",
-            "engineering",
-            "#059669",
-            "soon",
-            "Enroll Now",
-            "https://www.pmkvyofficial.org",
-            category="employment",
-        )
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # 7. PRIORITY SORT: urgent → soon → upcoming → informational
-    # ─────────────────────────────────────────────────────────────────────────
-    _priority_order = {"urgent": 0, "soon": 1, "upcoming": 2, "informational": 3}
-    milestones.sort(key=lambda m: (_priority_order.get(m["priority"], 9), m.get("months_away", 0)))
-
-    return {
-        "milestones": milestones,
-        "total": len(milestones),
-        "citizen": {
-            "age": age,
-            "occupation": profile.occupation,
-            "state": profile.state,
-            "gender": profile.gender,
-            "social_category": profile.social_category,
-            "annual_income": profile.annual_income,
-        },
-    }
+class CatalogueCandidate(BaseModel):
+    model_config = {"str_strip_whitespace": True, "extra": "forbid"}
+    kind: Literal["scheme", "document_service"]
+    title: str = Field(min_length=2, max_length=300)
+    state: str = Field(min_length=2, max_length=100)
+    level: Literal["Central", "State"]
+    categories: list[str] = Field(min_length=1, max_length=20)
+    url: str = Field(max_length=2048)
+    apply_link: str | None = Field(None, max_length=2048)
+    description: str = Field(min_length=1, max_length=5000)
+    eligibility: str = Field(min_length=1, max_length=10000)
+    documents_required: str = Field(default="", max_length=5000)
+    application_process: str = Field(default="", max_length=5000)
+    benefits: str = Field(default="", max_length=5000)
 
 
-# ── Notifications API ────────────────────────────────────────────────────────
-
-@app.get("/notifications")
-def get_user_notifications(
-    email: Optional[str] = Query(None),
-    clerk_user_id: Optional[str] = Query(None),
-    state: Optional[str] = Query(None),
-    current_user: Optional[ClerkUser] = Depends(get_optional_clerk_user),
-):
-    """
-    Generate dynamic citizen notifications combining:
-    1. Critical document alerts (Voter ID, PAN, Aadhaar, Income certificate)
-    2. Newly launched government schemes for their state/national level
-    3. Milestone alerts (scholarship windows, insurance enrollment)
-    """
-    resolved_uid = (current_user.clerk_user_id if current_user else None) or clerk_user_id
-    resolved_email = (current_user.email if current_user else None) or email
-
-    profile = _build_citizen_profile(clerk_user_id=resolved_uid, email=resolved_email)
-    citizen_state = state or profile.state or "Madhya Pradesh"
-
-    notifications: List[Dict[str, Any]] = []
-
-    # 1. Fetch upcoming milestones and convert to notification items
-    milestones_resp = get_upcoming_milestones(email=resolved_email, clerk_user_id=resolved_uid, current_user=None)
-    milestones_list = milestones_resp.get("milestones", [])
-
-    for m in milestones_list:
-        is_urgent = m.get("priority") == "urgent"
-        notifications.append({
-            "id": f"notif_{m.get('id')}",
-            "type": "alert" if is_urgent else "reminder",
-            "title": m.get("title"),
-            "message": m.get("subtitle"),
-            "category": m.get("category", "General"),
-            "timestamp": "Action Recommended",
-            "is_read": False,
-            "priority": m.get("priority"),
-            "action_label": m.get("action_label"),
-            "action_url": m.get("action_url"),
-            "icon": m.get("icon"),
-            "color": m.get("color"),
-        })
-
-    # 2. Add newest schemes as "New Scheme" notifications
+@app.post("/admin/schemes/candidates", status_code=201)
+def add_candidate(body: CatalogueCandidate, reviewer: ClerkUser = Depends(require_reviewer)):
+    """Submit a source for review without giving it public visibility."""
+    from scheme_updater_worker import build_scheme_doc
+    if not official(body.url) or (body.apply_link is not None and not official(body.apply_link)):
+        raise HTTPException(422, "Provide direct official URLs")
+    if any(not category or len(category) > 100 for category in body.categories):
+        raise HTTPException(422, "Check category names")
+    candidate = build_scheme_doc(body.state, body.model_dump(exclude_none=True))
+    if not candidate:
+        raise HTTPException(422, "Invalid catalogue entry")
+    now = datetime.now(timezone.utc)
+    doc = dict(scheme_key=candidate.key, data=candidate.data, state=body.state,
+               name=body.title, content_hash=candidate.content_hash, source_url=body.url,
+               submitted_by=reviewer.clerk_user_id, published=False, revision=0,
+               approval_status="pending_review", created_at=now, updated_at=now, last_seen_at=now)
+    doc["structured_rules"] = _get_scheme_rules_from_doc(doc).model_dump(mode="json")
     try:
-        latest_resp = get_latest_schemes(state=citizen_state, limit=4)
-        latest_schemes = latest_resp.get("schemes", [])
-        for s in latest_schemes:
-            name = s.get("name") or s.get("data", {}).get("title") or "New Government Scheme"
-            desc = s.get("data", {}).get("description") or s.get("description") or "Check your eligibility and apply online."
-            if len(desc) > 130:
-                desc = desc[:127] + "..."
-            notifications.append({
-                "id": f"notif_scheme_{s.get('scheme_key', str(s.get('_id')))}",
-                "type": "new_scheme",
-                "title": f"New Scheme: {name}",
-                "message": desc,
-                "category": s.get("data", {}).get("categories", ["General"])[0] if isinstance(s.get("data", {}).get("categories"), list) and s.get("data", {}).get("categories") else "Government",
-                "timestamp": "Recently Added",
-                "is_read": False,
-                "priority": "soon",
-                "action_label": "View Scheme",
-                "action_url": s.get("data", {}).get("url") or s.get("source_url"),
-                "icon": "campaign",
-                "color": "#16A34A",
-            })
-    except Exception:
-        pass
-
-    return {
-        "notifications": notifications,
-        "unread_count": len(notifications),
-        "total": len(notifications),
-    }
+        result = schemes_collection.update_one({"scheme_key": candidate.key},
+                                                {"$setOnInsert": {"_id": candidate.key, **doc}}, upsert=True)
+    except DuplicateKeyError:
+        raise HTTPException(409, "Candidate already exists") from None
+    if result.matched_count:
+        raise HTTPException(409, "Candidate already exists")
+    return {"scheme_key": candidate.key, "published": False}
 
 
-@app.get("/schemes/{scheme_key}/rules")
-def get_scheme_rules(scheme_key: str):
-    """
-    Fetch structured eligibility conditions, original text, required documents,
-    approval status, and verification auditing for a scheme.
-    """
-    try:
-        doc = schemes_collection.find_one({"scheme_key": scheme_key})
-        if not doc:
-            raise HTTPException(status_code=404, detail="Scheme not found")
-
-        rules = _get_scheme_rules_from_doc(doc, auto_approve_if_missing=False)
-        return rules.model_dump(mode="json")
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
-
-
-@app.post("/admin/schemes/{scheme_key}/review")
-def admin_review_scheme(scheme_key: str, body: AdminReviewRequest):
-    """
-    Admin verification endpoint:
-    - Approve newly extracted rules to participate in public citizen matching
-    - Reject or mark for further review
-    - Set official verified expiry date and application status
-    - Update rule details
-    """
-    try:
-        now = datetime.now(timezone.utc)
-        doc = schemes_collection.find_one({"scheme_key": scheme_key})
-        if not doc:
-            raise HTTPException(status_code=404, detail="Scheme not found")
-
-        # Load existing full rules or synthesize initial structured rules
-        existing_rules = _get_scheme_rules_from_doc(doc, auto_approve_if_missing=False)
-
-        update_fields: Dict[str, Any] = {
-            "last_verified_at": now,
-        }
-
-        action_norm = body.action.strip().lower()
-        if action_norm == "approve":
-            existing_rules.approval_status = ApprovalStatus.APPROVED
-            existing_rules.approved_by = body.admin_name
-            existing_rules.approved_at = now
-            existing_rules.approval_notes = body.notes or "Approved by admin"
-        elif action_norm == "reject":
-            existing_rules.approval_status = ApprovalStatus.REJECTED
-            existing_rules.approval_notes = body.notes
-        elif action_norm == "needs_admin_review":
-            existing_rules.approval_status = ApprovalStatus.NEEDS_ADMIN_REVIEW
-            existing_rules.approval_notes = body.notes
-
-        if body.official_expiry_date:
-            existing_rules.official_expiry_date = body.official_expiry_date
-            existing_rules.expiry_verified = True
-            update_fields["official_expiry_date"] = body.official_expiry_date
-
-        if body.application_status:
-            try:
-                existing_rules.application_status = ApplicationStatus(body.application_status)
-            except Exception:
-                pass
-            update_fields["application_status"] = body.application_status
-
-        if body.structured_rules:
-            existing_rules = StructuredSchemeRules.model_validate(body.structured_rules)
-
-        update_fields["structured_rules"] = existing_rules.model_dump(mode="json")
-        update_fields["approval_status"] = existing_rules.approval_status.value
-
-        schemes_collection.update_one(
-            {"scheme_key": scheme_key},
-            {"$set": update_fields},
-        )
-
-        return {
-            "status": "success",
-            "scheme_key": scheme_key,
-            "action": action_norm,
-            "updated_at": now.isoformat(),
-        }
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
-
-
-@app.get("/admin/schemes/pending-review")
+@app.get("/admin/schemes/pending-review", dependencies=[Depends(require_reviewer)])
 def list_pending_review_schemes(
     limit: int = Query(50, ge=1, le=500),
     skip: int = Query(0, ge=0),
@@ -1435,6 +771,10 @@ def list_pending_review_schemes(
         query = {
             "$or": [
                 {"approval_status": {"$in": ["pending_review", "needs_admin_review"]}},
+                {"published": {"$exists": False}, "approval_status": {"$ne": "rejected"}},
+                {"published": True, "evidence_unavailable": True},
+                {"published": True, "evidence_conflict": True},
+                {"published": True, "citations.valid_until": {"$lt": date.today().isoformat()}},
                 {"structured_rules.approval_status": {"$in": ["pending_review", "needs_admin_review"]}},
             ]
         }
@@ -1447,10 +787,15 @@ def list_pending_review_schemes(
                     "name": 1,
                     "state": 1,
                     "approval_status": 1,
-                    "structured_rules.approval_status": 1,
-                    "structured_rules.extraction_metadata": 1,
+                    "structured_rules": 1,
+                    "content_hash": 1,
+                    "source_url": 1,
                     "original_eligibility_text": 1,
+                    "data.kind": 1,
                     "data.title": 1,
+                    "data.benefits": 1,
+                    "data.eligibility": 1,
+                    "data.documents_required": 1,
                 },
             )
             .skip(skip)
@@ -1461,12 +806,12 @@ def list_pending_review_schemes(
             "total_pending": schemes_collection.count_documents(query),
             "schemes": items,
         }
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
 
 
-@app.post("/admin/schemes/seed-rules")
-def seed_structured_rules(limit: int = Query(200, ge=1, le=2000), auto_approve: bool = Query(True)):
+@app.post("/admin/schemes/seed-rules", dependencies=[Depends(require_reviewer)])
+def seed_structured_rules(limit: int = Query(200, ge=1, le=2000)):
     """
     Batch extract and populate structured eligibility rules for schemes in MongoDB
     that do not yet have structured rules.
@@ -1480,17 +825,17 @@ def seed_structured_rules(limit: int = Query(200, ge=1, le=2000), auto_approve: 
         ops: List[UpdateOne] = []
 
         for doc in docs:
-            rules = _get_scheme_rules_from_doc(doc, auto_approve_if_missing=auto_approve)
+            rules = _get_scheme_rules_from_doc(doc)
             ops.append(
                 UpdateOne(
-                    {"_id": doc["_id"]},
+                    {"_id": doc["_id"], "structured_rules": {"$exists": False}},
                     {
                         "$set": {
                             "structured_rules": rules.model_dump(mode="json"),
                             "original_eligibility_text": rules.original_eligibility_text,
                             "original_documents_text": rules.original_documents_text,
                             "approval_status": rules.approval_status.value,
-                            "is_active": rules.is_active,
+                            "published": False,
                             "application_status": rules.application_status.value,
                             "last_seen_at": datetime.now(timezone.utc),
                         }
@@ -1507,5 +852,187 @@ def seed_structured_rules(limit: int = Query(200, ge=1, le=2000), auto_approve: 
             "schemes_processed": len(docs),
             "schemes_updated": updated_count,
         }
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
+
+@app.post("/admin/schemes/{scheme_key}/review")
+def review(scheme_key: str, body: AdminReviewRequest, reviewer: ClerkUser = Depends(require_reviewer)):
+    doc = schemes_collection.find_one({"scheme_key": scheme_key})
+    if not doc:
+        raise HTTPException(404, "Scheme not found")
+    now = datetime.now(timezone.utc)
+    try:
+        rules = (StructuredSchemeRules.model_validate(body.structured_rules)
+                 if body.structured_rules else _get_scheme_rules_from_doc(doc))
+        if rules.scheme_key != scheme_key:
+            raise ValueError("Wrong scheme")
+        version = doc.get("revision", 0) + 1
+        rules.rule_version = version
+        rules.approval_status = {"approve": ApprovalStatus.APPROVED, "reject": ApprovalStatus.REJECTED,
+                                 "withdraw": ApprovalStatus.REJECTED}.get(body.action, ApprovalStatus.NEEDS_ADMIN_REVIEW)
+        approved = body.action == "approve"
+        rules.approved_at = now if approved else None
+        rules.approved_by = reviewer.clerk_user_id if approved else None
+        rules.approval_notes = body.notes
+        rules.is_active = body.action != "withdraw"
+        if body.application_status:
+            rules.application_status = ApplicationStatus(body.application_status)
+        if body.official_expiry_date:
+            rules.official_expiry_date = body.official_expiry_date
+        for day in (rules.application_start_date, rules.application_end_date, rules.official_expiry_date):
+            if day:
+                date.fromisoformat(day)
+        if rules.application_start_date and rules.application_end_date and rules.application_start_date > rules.application_end_date:
+            raise ValueError("Invalid application period")
+        rules.expiry_verified = bool(approved and rules.official_expiry_date)
+        citations = collect(doc, rules, body.evidence) if approved else []
+        if approved:
+            rules.source_url = citations[0]["url"]
+            rules.last_verified_at = now
+    except Exception:
+        raise HTTPException(422, "Review failed. Check rule IDs, dates, sources, versions and exact quotations.") from None
+
+    event = {"action": body.action, "reviewer": reviewer.clerk_user_id, "at": now,
+             "revision": version, "structured_rules": rules.model_dump(mode="json"), "citations": citations}
+    fields = {"approval_status": rules.approval_status.value, "structured_rules": event["structured_rules"],
+              "revision": version, "published": approved, "citations": citations,
+              "is_active": rules.is_active, "application_status": rules.application_status.value,
+              "official_expiry_date": rules.official_expiry_date, "updated_at": now,
+              "evidence_conflict": False, "evidence_unavailable": False}
+    if approved:
+        fields.update(source_url=rules.source_url, published_at=now, last_verified_at=now)
+    # Compare-and-set guards against a scraper refresh or concurrent review during retrieval.
+    result = schemes_collection.update_one(
+        {"_id": doc["_id"], "revision": doc.get("revision"), "content_hash": doc.get("content_hash")},
+        {"$set": fields, "$push": {"history": event}})
+    if not result.matched_count:
+        raise HTTPException(409, "Scheme changed during review. Review the current version.")
+    return {"status": "success", "scheme_key": scheme_key, "revision": version, "published": approved}
+
+
+@app.get("/schemes/{scheme_key}/rules")
+def scheme_rules(scheme_key: str):
+    doc = lookup(scheme_key)
+    rules = _get_scheme_rules_from_doc(doc)
+    if not verified(doc, rules):
+        raise HTTPException(409, "Current reviewed evidence unavailable")
+    return rules.model_dump(mode="json", exclude={"approved_by", "approval_notes", "extraction_metadata"})
+
+
+@app.get("/schemes/{scheme_key}")
+def details(scheme_key: str):
+    doc = lookup(scheme_key)
+    rules = _get_scheme_rules_from_doc(doc)
+    citations = verified(doc, rules)
+    data = doc.get("data", {})
+    links = [url for url in [data.get("apply_link"), *(data.get("apply_links") or [])]
+             if isinstance(url, str) and official(url)] if citations else []
+    return {"scheme_key": scheme_key, "name": doc.get("name"), "state": doc.get("state"),
+            "authority": citations[0]["authority"] if citations else None, "citations": citations,
+            "source_url": citations[0]["url"] if citations else None, "apply_links": links,
+            "application_status": EligibilityEngine().evaluate(rules, CitizenProfile()).application_status if citations else None,
+            "deadline": (rules.application_end_date or rules.official_expiry_date) if citations else None,
+            "data": {k: data.get(k) for k in ("kind", "title", "description", "categories", "benefits", "level",
+                                               "application_process", "eligibility", "exclusions") if citations}}
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=2, max_length=300)
+
+
+@app.post("/schemes/{scheme_key}/ask")
+def ask(scheme_key: str, body: Question):
+    doc = lookup(scheme_key)
+    return answer(body.question, verified(doc, _get_scheme_rules_from_doc(doc)))
+
+
+def relevant(profile, include_unmet=False):
+    query = public_filter()
+    if profile.state:
+        query["$or"] = [{"state": re.compile("^" + re.escape(profile.state) + "$", re.I)},
+                        {"state": re.compile(r"^(all\s*india|national|central)$", re.I)},
+                        {"data.level": re.compile("^central", re.I)}]
+    for doc in schemes_collection.find(query, {"history": 0}).sort("published_at", -1):
+        rules = _get_scheme_rules_from_doc(doc)
+        result = guidance(doc, rules, profile)
+        if result["citations"] and (include_unmet or result["status"] != "ineligible"):
+            yield doc, rules, result
+
+
+@app.get("/documents/checklist")
+def checklist(user: ClerkUser = Depends(require_owner)):
+    saved = UserProfileService.get_profile(clerk_user_id=user.clerk_user_id) or {}
+    profile = UserProfileService.to_engine_profile(saved)
+    items = {}
+    for doc, _, result in relevant(profile):
+        for entry in result["checklist"]:
+            row = items.setdefault(entry["name"], {**entry, "schemes": []})
+            row["schemes"].append({"name": doc["name"], "scheme_key": doc["scheme_key"]})
+    return {"documents": list(items.values()), "available": profile.documents, "self_reported": True}
+
+
+def alerts(saved):
+    if not saved.get("reminders_enabled"):
+        return [], []
+    profile = UserProfileService.to_engine_profile(saved)
+    today = date.today()
+    events, updates = [], []
+    for key, day in (saved.get("reminder_dates") or {}).items():
+        if day >= today.isoformat():
+            events.append({"title": key, "subtitle": "Your reminder · " + day, "date": day})
+    for doc, rules, result in relevant(profile, include_unmet=True):
+        link = result["source_url"]
+        title = doc.get("name") or doc["scheme_key"]
+        published = doc.get("published_at")
+        if published and result["status"] != "ineligible":
+            read = saved.get("notifications_read_at")
+            updates.append({"title": title, "message": "Reviewed catalogue update", "category": "new_scheme",
+                            "action_url": link, "scheme_slug": doc["scheme_key"],
+                            "timestamp": published.date().isoformat(), "is_read": bool(read and read >= published)})
+        if profile.dob and profile.calculate_age() is not None:
+            for c in criteria(rules.root_group):
+                if c.condition_type.value != "age" or c.min_value is None or profile.calculate_age() >= c.min_value:
+                    continue
+                future = profile.model_copy(update={"age": int(c.min_value)})
+                if EligibilityEngine().evaluate(rules, future).status == EvaluationStatus.INELIGIBLE:
+                    continue
+                if not c.min_value.is_integer():
+                    continue
+                dob = profile.birth_date()
+                if not dob or dob.year + int(c.min_value) > 9999:
+                    continue
+                try:
+                    milestone = dob.replace(year=dob.year + int(c.min_value))
+                except ValueError:
+                    # Leap day. Avoid guessing the applicable legal anniversary.
+                    continue
+                end = rules.application_end_date or rules.official_expiry_date
+                if end and end < milestone.isoformat():
+                    continue
+                events.append({"title": title, "subtitle": milestone.isoformat() + " · " + c.description,
+                               "milestone_date": milestone.isoformat(), "action_url": link,
+                               "scheme_slug": doc["scheme_key"], "action_label": "Read rule"})
+    return sorted(events, key=lambda row: row.get("date") or row["milestone_date"]), updates
+
+
+@app.get("/upcoming-milestones")
+def milestones(user: ClerkUser = Depends(require_owner)):
+    return {"milestones": alerts(UserProfileService.get_profile(clerk_user_id=user.clerk_user_id) or {})[0]}
+
+
+@app.get("/notifications")
+def notifications(user: ClerkUser = Depends(require_owner)):
+    saved = UserProfileService.get_profile(clerk_user_id=user.clerk_user_id) or {}
+    events, updates = alerts(saved)
+    read = saved.get("notifications_read_at")
+    rows = [dict(e, message=e["subtitle"], category="document",
+                 is_read=bool(read and read.date() == date.today())) for e in events] + updates[:50]
+    return {"notifications": rows, "total": len(rows),
+            "unread_count": sum(not e.get("is_read") for e in rows)}
+
+
+@app.post("/documents/preview")
+def preview(profile: CitizenProfile):
+    """Unsaved form answers never enter a shared index or collection."""
+    return {"documents": sorted({item["name"] for _, _, result in relevant(profile)
+                                 for item in result["checklist"]})}

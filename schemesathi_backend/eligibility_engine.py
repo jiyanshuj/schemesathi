@@ -12,7 +12,7 @@ import re
 from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 # --------------------------------------------------------------------------- #
@@ -29,6 +29,7 @@ class ConditionType(str, Enum):
     COMMUNITY = "community"
     DISABILITY = "disability"
     DOCUMENTS = "documents"
+    DATE = "date"
     CUSTOM = "custom"
 
 
@@ -72,11 +73,13 @@ class Criterion(BaseModel):
     max_value: Optional[float] = None
     allowed_values: Optional[List[str]] = None
     excluded_values: Optional[List[str]] = None
+    min_date: Optional[date] = None
+    max_date: Optional[date] = None
     exact_value: Optional[Any] = None
     
     # Flags & Behavior
     is_mandatory: bool = True
-    mandatory_at_application: bool = False  # If True, lacking document causes ineligibility
+    mandatory_at_application: bool = False
     question: Optional[str] = Field(
         default=None,
         description="Scheme-specific question to ask citizen if this profile field is missing"
@@ -95,10 +98,11 @@ class DocumentRequirement(BaseModel):
     doc_name: str
     mandatory_at_application: bool = False
     description: Optional[str] = None
+    guidance_url: Optional[str] = None
 
 
 class ExtractionMetadata(BaseModel):
-    llm_model: Optional[str] = "gemini-1.5-pro"
+    llm_model: Optional[str] = None
     llm_version: Optional[str] = "2026-v1"
     extracted_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     confidence_score: float = 1.0  # 0.0 to 1.0
@@ -149,7 +153,7 @@ class CitizenProfile(BaseModel):
     
     # Core demographic & location
     dob: Optional[str] = None  # YYYY-MM-DD or DD/MM/YYYY or DD-MM-YYYY
-    age: Optional[int] = None
+    age: Optional[int] = Field(None, ge=0)
     gender: Optional[str] = None
     marital_status: Optional[str] = None
     
@@ -166,12 +170,13 @@ class CitizenProfile(BaseModel):
     institution_type: Optional[str] = None
     school_or_college_name: Optional[str] = None
     
+    household_size: Optional[int] = None
     # Financial & Social
     annual_income: Optional[Union[float, int, str]] = None
     social_category: Optional[str] = None  # General / OBC / SC / ST / EWS
     community: Optional[str] = None        # Brahmin, minority groups, etc.
     pwd_status: Optional[Union[bool, str]] = None
-    disability_percentage: Optional[float] = None
+    disability_percentage: Optional[float] = Field(None, ge=0, le=100)
     minority_status: Optional[Union[bool, str]] = None
     
     # Documents in citizen possession
@@ -180,42 +185,45 @@ class CitizenProfile(BaseModel):
     # Scheme-specific answered questions: { question_or_rule_id: answer }
     scheme_answers: Dict[str, Any] = Field(default_factory=dict)
 
-    def calculate_age(self) -> Optional[int]:
-        """Calculate age from dob or direct age field."""
-        if self.age is not None and self.age >= 0:
-            return int(self.age)
-        
+    @field_validator("state", "district", "gender", "occupation", "social_category", "pwd_status",
+                     "minority_status", "community", "area_type", "study_level", "education_course")
+    @classmethod
+    def unknown_value(cls, value):
+        if isinstance(value, str) and (not value.strip() or value.casefold().startswith(("not sure", "unknown", "not provided"))):
+            return None
+        return value
+
+    def birth_date(self) -> Optional[date]:
         if not self.dob:
             return None
-        
-        dob_str = str(self.dob).strip()
-        # Clean any whitespace around slashes/hyphens (e.g. '25 / 07 / 2004' -> '25/07/2004')
-        dob_str = re.sub(r"\s*([/\-\.])\s*", r"\1", dob_str)
-        # Try various date formats
+        value = re.sub(r"\s*([/\-.])\s*", r"\1", self.dob.strip())
         for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y"):
             try:
-                dt = datetime.strptime(dob_str, fmt).date()
-                today = date.today()
-                age = today.year - dt.year - ((today.month, today.day) < (dt.month, dt.day))
-                return max(0, age)
+                return datetime.strptime(value, fmt).date()
             except ValueError:
                 continue
-        
-        # If pure integer was passed as dob
-        try:
-            return int(dob_str)
-        except ValueError:
-            return None
+        return None
+
+    def calculate_age(self) -> Optional[int]:
+        if self.age is not None:
+            return self.age
+        dob = self.birth_date()
+        today = date.today()
+        if dob and dob <= today:
+            return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+        if self.dob and re.fullmatch(r"\d{1,3}", self.dob):
+            return int(self.dob)
+        return None
 
     def get_parsed_income(self) -> Optional[float]:
         """Extract numeric annual income from number or string like '₹2,50,000' or '2.5 Lakh'."""
         if self.annual_income is None:
             return None
         if isinstance(self.annual_income, (int, float)):
-            return float(self.annual_income)
+            return float(self.annual_income) if 0 <= self.annual_income < float("inf") else None
         
         raw = str(self.annual_income).strip().lower()
-        if not raw:
+        if not re.fullmatch(r"(?:₹|rs\.?\s*)?\s*[\d,]+(?:\.\d+)?\s*(?:lakh|lac|l|crore|cr)?", raw):
             return None
         
         # Check Lakh / Cr notations
@@ -290,24 +298,7 @@ def _norm(text: Any) -> str:
 
 
 def _is_doc_present(doc_name: str, citizen_docs: Sequence[str]) -> bool:
-    """Check if citizen has a required document using fuzzy substring matching."""
-    norm_req = _norm(doc_name)
-    for cd in citizen_docs:
-        norm_cd = _norm(cd)
-        if norm_req in norm_cd or norm_cd in norm_req:
-            return True
-        # Common synonyms
-        if "aadhaar" in norm_req and "aadhaar" in norm_cd:
-            return True
-        if "income" in norm_req and "income" in norm_cd:
-            return True
-        if "caste" in norm_req and "caste" in norm_cd:
-            return True
-        if "domicile" in norm_req and ("domicile" in norm_cd or "residence" in norm_cd):
-            return True
-        if "marksheet" in norm_req and ("marksheet" in norm_cd or "certificate" in norm_cd):
-            return True
-    return False
+    return bool(_norm(doc_name)) and _norm(doc_name) in {_norm(d) for d in citizen_docs}
 
 
 # --------------------------------------------------------------------------- #
@@ -392,7 +383,7 @@ class EligibilityEngine:
         elif scheme.application_start_date and scheme.application_start_date > now_date_str:
             is_app_open = False
             app_status = ApplicationStatus.UPCOMING
-        elif app_status == ApplicationStatus.CLOSED:
+        elif app_status in (ApplicationStatus.CLOSED, ApplicationStatus.UPCOMING):
             is_app_open = False
 
         # ------------------------------------------------------------------- #
@@ -408,9 +399,7 @@ class EligibilityEngine:
 
         # ------------------------------------------------------------------- #
         # Rule 5: Documents Evaluation
-        # "Documents missing: Don't automatically classify someone as ineligible.
-        #  Show the missing documents separately unless the scheme explicitly requires
-        #  possession at the time of application."
+        # Readiness is self-reported and never changes a rule result.
         # ------------------------------------------------------------------- #
         available_docs: List[str] = []
         missing_docs: List[str] = []
@@ -424,30 +413,19 @@ class EligibilityEngine:
                 missing_docs.append(doc_name)
                 if req_doc.mandatory_at_application:
                     mandatory_missing.append(doc_name)
-                    failed_conditions.append(
-                        f"Mandatory document required at application missing: '{doc_name}'"
-                    )
-
         # ------------------------------------------------------------------- #
         # Overall Status Determination
         # ------------------------------------------------------------------- #
-        if admin_review_reasons:
-            final_status = EvaluationStatus.NEEDS_ADMIN_REVIEW
-        elif failed_conditions or mandatory_missing:
-            final_status = EvaluationStatus.INELIGIBLE
-        elif missing_info:
-            final_status = EvaluationStatus.NEEDS_MORE_INFORMATION
-        else:
-            final_status = EvaluationStatus.ELIGIBLE
+        # Readiness is separate from the published eligibility conditions.
+        final_status = tree_status
 
         # Calculate match percentage
         total_eval_points = len(passed_conditions) + len(failed_conditions) + len(missing_info)
         if total_eval_points == 0:
-            match_percentage = 90
+            match_percentage = 0
         else:
             passed_weight = len(passed_conditions) * 100.0
-            partial_weight = len(missing_info) * 40.0
-            match_percentage = int((passed_weight + partial_weight) / total_eval_points)
+            match_percentage = int(passed_weight / total_eval_points)
             if final_status == EvaluationStatus.ELIGIBLE:
                 match_percentage = max(85, match_percentage)
             elif final_status == EvaluationStatus.INELIGIBLE:
@@ -497,64 +475,87 @@ class EligibilityEngine:
         missing: List[MissingInfoItem] = []
         unclear: List[str] = []
 
-        # Evaluate direct criteria
-        for crit in group.conditions:
-            c_status, c_msg, c_miss, c_unc = self._evaluate_criterion(crit, profile)
-            if c_status == EvaluationStatus.ELIGIBLE:
-                passed.append(c_msg)
-            elif c_status == EvaluationStatus.INELIGIBLE:
-                failed.append(c_msg)
-            elif c_status == EvaluationStatus.NEEDS_MORE_INFORMATION:
-                if c_miss:
-                    missing.append(c_miss)
-            elif c_status == EvaluationStatus.NEEDS_ADMIN_REVIEW:
-                if c_unc:
-                    unclear.append(c_unc)
+        # Evaluate entire branches before combining them. A partially matched
+        # AND branch cannot by itself satisfy an enclosing OR.
+        children = []
+        for criterion in group.conditions:
+            if not criterion.is_mandatory:
+                continue
+            status, msg, question, reason = self._evaluate_criterion(criterion, profile)
+            children.append((status, [msg] if status == EvaluationStatus.ELIGIBLE else [],
+                             [msg] if status == EvaluationStatus.INELIGIBLE else [],
+                             [question] if question else [], [reason] if reason else []))
+        children.extend(self._evaluate_group(sub, profile) for sub in group.subgroups)
+        E = EvaluationStatus
+        if not children:
+            return E.NEEDS_ADMIN_REVIEW, [], [], [], ["No applicable mandatory conditions"]
+        statuses = {row[0] for row in children}
+        if group.operator == RuleOperator.OR:
+            for row in children:
+                if row[0] == E.ELIGIBLE:
+                    return row
+            if statuses != {E.INELIGIBLE}:
+                children = [row for row in children if row[0] != E.INELIGIBLE]
+                statuses.discard(E.INELIGIBLE)
+        for _, p, f, m, u in children:
+            passed.extend(p)
+            failed.extend(f)
+            missing.extend(m)
+            unclear.extend(u)
+        for status in (E.INELIGIBLE, E.NEEDS_ADMIN_REVIEW, E.NEEDS_MORE_INFORMATION, E.ELIGIBLE):
+            if status in statuses:
+                return status, passed, failed, missing, unclear
 
-        # Evaluate subgroups recursively
-        for sub in group.subgroups:
-            s_status, s_pass, s_fail, s_miss, s_unc = self._evaluate_group(sub, profile)
-            passed.extend(s_pass)
-            failed.extend(s_fail)
-            missing.extend(s_miss)
-            unclear.extend(s_unc)
-
-        # Apply Group Operator
-        if group.operator == RuleOperator.AND:
-            if unclear:
-                return EvaluationStatus.NEEDS_ADMIN_REVIEW, passed, failed, missing, unclear
-            if failed:
-                return EvaluationStatus.INELIGIBLE, passed, failed, missing, unclear
-            if missing:
-                return EvaluationStatus.NEEDS_MORE_INFORMATION, passed, failed, missing, unclear
-            return EvaluationStatus.ELIGIBLE, passed, failed, missing, unclear
-
-        else:  # RuleOperator.OR
-            # In an OR condition, if any alternative passes, the group passes!
-            if passed:
-                return EvaluationStatus.ELIGIBLE, passed, [], [], unclear
-            if missing:
-                return EvaluationStatus.NEEDS_MORE_INFORMATION, [], failed, missing, unclear
-            if unclear:
-                return EvaluationStatus.NEEDS_ADMIN_REVIEW, [], failed, missing, unclear
-            return EvaluationStatus.INELIGIBLE, [], failed, [], unclear
-
-    # ----------------------------------------------------------------------- #
-    # Single Criterion Evaluation
-    # ----------------------------------------------------------------------- #
-    def _evaluate_criterion(
-        self,
-        c: Criterion,
-        p: CitizenProfile,
-    ) -> Tuple[EvaluationStatus, str, Optional[MissingInfoItem], Optional[str]]:
-        # Unclear condition flag
-        if not c.is_clear:
-            reason = c.unclear_reason or f"Ambiguous condition for rule '{c.rule_id}': {c.description}"
-            return EvaluationStatus.NEEDS_ADMIN_REVIEW, "", None, reason
-
+    def _evaluate_criterion(self, c: Criterion, p: CitizenProfile):
+        E = EvaluationStatus
         t = c.condition_type
+        if not c.is_clear:
+            return E.NEEDS_ADMIN_REVIEW, "", None, c.unclear_reason or c.description
+        answer = p.scheme_answers.get(c.rule_id, p.scheme_answers.get(c.field_name))
+        def unknown():
+            return E.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
+                rule_id=c.rule_id, field_name=c.field_name,
+                question=c.question or f"Please provide {c.field_name.replace('_', ' ')}",
+                description=c.description), None
 
-        # 1. AGE
+        if t in (ConditionType.CUSTOM, ConditionType.DATE, ConditionType.DOCUMENTS) or c.exact_value is not None or c.excluded_values:
+            value = answer if answer is not None else p.model_dump().get(c.field_name)
+            if t == ConditionType.AGE:
+                value = p.calculate_age()
+            if t == ConditionType.INCOME:
+                value = p.get_parsed_income()
+            if t == ConditionType.DOCUMENTS:
+                # Document criteria require an explicit answer, never infer from possession.
+                value = answer
+            if value is None or _norm(value) in ("", "unknown", "not provided"):
+                return unknown()
+            ok = True
+            if t == ConditionType.DATE:
+                try:
+                    day = date.fromisoformat(str(value))
+                except ValueError:
+                    return unknown()
+                ok = (not c.min_date or day >= c.min_date) and (not c.max_date or day <= c.max_date)
+            if c.min_value is not None or c.max_value is not None:
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    return unknown()
+                ok &= (c.min_value is None or number >= c.min_value) and (c.max_value is None or number <= c.max_value)
+            if c.allowed_values:
+                ok &= _norm(value) in map(_norm, c.allowed_values)
+            if c.excluded_values:
+                ok &= _norm(value) not in map(_norm, c.excluded_values)
+            if c.exact_value is not None:
+                ok &= _norm(value) == _norm(c.exact_value)
+            if not (c.allowed_values or c.excluded_values or c.min_date or c.max_date) and all(
+                    v is None for v in [c.min_value, c.max_value, c.exact_value]):
+                if _norm(value) not in ("true", "yes", "1", "false", "no", "0"):
+                    return unknown()
+                ok = _norm(value) in ("true", "yes", "1")
+            return (E.ELIGIBLE if ok else E.INELIGIBLE), c.description, None, None
+
+        # Built-in demographic criteria
         if t == ConditionType.AGE:
             age = p.calculate_age()
             if age is None:
@@ -623,7 +624,8 @@ class EligibilityEngine:
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
             
-            p_state = _norm(p.state)
+            p_state = _norm(p.state).removesuffix(" (nct)")
+            allowed = [state.removesuffix(" (nct)") for state in allowed]
             if p_state in allowed:
                 return EvaluationStatus.ELIGIBLE, f"Resident of {p.state} ({c.description})", None, None
             else:
@@ -679,7 +681,7 @@ class EligibilityEngine:
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
             
             p_occ = _norm(p.occupation)
-            if any(a in p_occ or p_occ in a for a in allowed):
+            if p_occ.split(" (")[0] in allowed:
                 return EvaluationStatus.ELIGIBLE, f"Occupation '{p.occupation}' matches requirement", None, None
             return (
                 EvaluationStatus.INELIGIBLE,
@@ -703,7 +705,7 @@ class EligibilityEngine:
                     )
                     return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
                 norm_inst = _norm(inst)
-                if any(a in norm_inst or norm_inst in a for a in allowed) or ans in (True, "yes", "true", "1"):
+                if norm_inst in allowed:
                     return EvaluationStatus.ELIGIBLE, f"Institution requirement met: {inst}", None, None
                 return EvaluationStatus.INELIGIBLE, f"Institution '{inst}' does not meet requirement: {c.description}", None, None
             
@@ -717,7 +719,7 @@ class EligibilityEngine:
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
             
             norm_val = _norm(val)
-            if any(a in norm_val or norm_val in a for a in allowed) or ans in (True, "yes", "true", "1"):
+            if norm_val in allowed:
                 return EvaluationStatus.ELIGIBLE, f"Education qualification '{val}' matches requirement", None, None
             return (
                 EvaluationStatus.INELIGIBLE,
@@ -729,7 +731,7 @@ class EligibilityEngine:
         # 7. CATEGORY (Social Category: SC/ST/OBC/EWS/General)
         if t == ConditionType.CATEGORY:
             allowed = [_norm(x) for x in (c.allowed_values or [])]
-            if not allowed or "all" in allowed or "any" in allowed or "general" in allowed:
+            if not allowed or "all" in allowed or "any" in allowed:
                 return EvaluationStatus.ELIGIBLE, "Open to all social categories", None, None
             
             if not p.social_category:
@@ -740,7 +742,7 @@ class EligibilityEngine:
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
             
             p_cat = _norm(p.social_category)
-            if any(a == p_cat or a in p_cat or p_cat in a for a in allowed):
+            if p_cat.split(" (")[0] in allowed:
                 return EvaluationStatus.ELIGIBLE, f"Social category ({p.social_category}) matches scheme", None, None
             return (
                 EvaluationStatus.INELIGIBLE,
@@ -761,7 +763,7 @@ class EligibilityEngine:
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
             
             norm_comm = _norm(ans)
-            if any(a in norm_comm or norm_comm in a for a in allowed) or ans in (True, "yes", "true", "1"):
+            if norm_comm in allowed:
                 return EvaluationStatus.ELIGIBLE, f"Community criteria satisfied: {ans}", None, None
             return (
                 EvaluationStatus.INELIGIBLE,
@@ -772,8 +774,8 @@ class EligibilityEngine:
 
         # 9. DISABILITY (PwD)
         if t == ConditionType.DISABILITY:
-            is_pwd = p.pwd_status in (True, "yes", "true", "1", "pwd")
-            if not is_pwd and p.pwd_status is None:
+            is_pwd = _norm(p.pwd_status) in ("yes", "true", "1", "pwd")
+            if _norm(p.pwd_status) not in ("true","false","yes","no","1","0","pwd"):
                 q = c.question or "Do you have a Person with Disability (PwD) certificate?"
                 item = MissingInfoItem(
                     rule_id=c.rule_id, field_name="pwd_status", question=q, description=c.description
@@ -794,34 +796,16 @@ class EligibilityEngine:
                 if pct < c.min_value:
                     return EvaluationStatus.INELIGIBLE, f"Disability percentage ({pct}%) is below minimum required {c.min_value}%", None, None
             
+            if c.max_value is not None:
+                if p.disability_percentage is None:
+                    return unknown()
+                if p.disability_percentage > c.max_value:
+                    return E.INELIGIBLE, c.description, None, None
             return EvaluationStatus.ELIGIBLE, "Disability requirement met", None, None
 
         # 10. CUSTOM / BESPOKE QUESTIONS
-        if t == ConditionType.CUSTOM:
-            ans = p.scheme_answers.get(c.rule_id) or p.scheme_answers.get(c.field_name)
-            if ans is None:
-                q = c.question or c.description
-                item = MissingInfoItem(
-                    rule_id=c.rule_id, field_name=c.field_name, question=q, description=c.description
-                )
-                return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
-            
-            if c.allowed_values:
-                norm_ans = _norm(ans)
-                if any(_norm(a) == norm_ans for a in c.allowed_values) or ans in (True, "yes", "true", "1"):
-                    return EvaluationStatus.ELIGIBLE, f"Condition satisfied: {c.description}", None, None
-                return EvaluationStatus.INELIGIBLE, f"Requirement not met: {c.description}", None, None
-            
-            if ans in (True, "yes", "true", "1"):
-                return EvaluationStatus.ELIGIBLE, f"Condition confirmed: {c.description}", None, None
-            return EvaluationStatus.INELIGIBLE, f"Citizen answered no to: {c.description}", None, None
+        return E.NEEDS_ADMIN_REVIEW, "", None, "Unsupported criterion"
 
-        # Fallback for unhandled type
-        return EvaluationStatus.ELIGIBLE, f"Rule passed: {c.description}", None, None
-
-    # ----------------------------------------------------------------------- #
-    # Citizen Explanation Formatter
-    # ----------------------------------------------------------------------- #
     def _build_explanation(
         self,
         status: EvaluationStatus,

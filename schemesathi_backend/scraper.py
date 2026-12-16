@@ -100,7 +100,6 @@ class MySchemeScraper:
         self.states = {n: n for n in self._state_names()}
         self.states[CENTRAL] = CENTRAL
         self._api_key: Optional[str] = os.environ.get('MYSCHEME_API_KEY')
-        self._key_lock = threading.Lock()
         self._api_failures = 0
         self._listing_partial = False
         self._dataset_index: Optional[Dict[str, Dict]] = None
@@ -173,31 +172,6 @@ class MySchemeScraper:
             return response
         return response
 
-    def _discover_api_key(self) -> Optional[str]:
-        if self._api_key:
-            return self._api_key
-        with self._key_lock:
-            if self._api_key:
-                return self._api_key
-            home = self._get(self.BASE_URL + '/', timeout=20)
-            if home is None or home.status_code != 200:
-                print('Could not load MyScheme homepage')
-                return None
-            soup = BeautifulSoup(home.text, 'html.parser')
-            scripts = [s['src'] for s in soup.find_all('script', src=True) if '_next/static' in s['src']]
-            key_re = re.compile(r'''x-api-key["']?\s*[:=,]\s*["']([A-Za-z0-9]{20,})["']''')
-            for src in dict.fromkeys(scripts):
-                url = src if src.startswith('http') else self.BASE_URL + src
-                js = self._get(url, timeout=20, retries=1)
-                if js is None or js.status_code != 200:
-                    continue
-                match = key_re.search(js.text)
-                if match:
-                    self._api_key = match.group(1)
-                    return self._api_key
-        return None
-
-    # ----------------------------------------------------------------- listing
     @staticmethod
     def _find_hits(payload: Dict) -> Tuple[List[Dict], Optional[int]]:
         node = payload.get('data', payload)
@@ -242,7 +216,7 @@ class MySchemeScraper:
 
     def _fetch_listing(self, filters: List[Dict]) -> Optional[List[Dict]]:
         """Fetch the scheme listing. Page 0 tells us the total, the rest are fetched concurrently."""
-        key = self._discover_api_key()
+        key = self._api_key
         if not key:
             print('Could not find API key.')
             return None
@@ -561,7 +535,7 @@ class MySchemeScraper:
 
     # --------------------------------------------------------- detail fetching
     def _detail_api(self, slug: str) -> Optional[Dict]:
-        key = self._discover_api_key()
+        key = self._api_key
         if not key or self._api_failures >= 8:
             return None
         r = self._get(self.DETAIL_API_URL, params={'slug': slug, 'lang': 'en'}, headers={'x-api-key': key})

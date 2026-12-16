@@ -11,7 +11,7 @@ import re
 import sys
 import time
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
@@ -152,7 +152,7 @@ class ScrapeError(Exception):
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class UpdaterConfig:
-    mongo_uri: str = "mongodb://localhost:27017"
+    mongo_uri: str = ""
     mongo_db: str = "schemesathi"
     schemes_collection: str = "schemes"
     mongo_timeout_ms: int = 10000
@@ -172,10 +172,12 @@ class UpdaterConfig:
 
     @classmethod
     def from_env(cls) -> "UpdaterConfig":
+        if not (os.getenv("MONGO_URI") or os.getenv("MONGODB_URI")):
+            raise RuntimeError("Configure MONGO_URI for Atlas")
         raw_states = os.getenv("STATES", "")
         states = tuple(s.strip() for s in raw_states.split(",") if s.strip()) or None
         return cls(
-            mongo_uri=env_str("MONGO_URI", cls.mongo_uri),
+            mongo_uri=env_str("MONGO_URI", os.getenv("MONGODB_URI", "")),
             mongo_db=env_str("MONGO_DB", cls.mongo_db),
             schemes_collection=env_str("SCHEMES_COLLECTION", cls.schemes_collection),
             mongo_timeout_ms=env_int("MONGO_TIMEOUT_MS", cls.mongo_timeout_ms, minimum=1000),
@@ -614,8 +616,14 @@ class SchemeUpdater:
         result = StateResult(state=state, scraped=len(records))
 
         docs: Dict[str, SchemeDoc] = {}
+        # Preserve existing keys on renames when the publisher's slug is stable.
+        by_slug = {item["data"]["slug"]: item["scheme_key"] for item in self.collection.find(
+            {"state": state, "data.slug": {"$type": "string"}}, {"data.slug": 1, "scheme_key": 1})
+            if item.get("scheme_key") and item["data"]["slug"]}
         for record in records:
             doc = build_scheme_doc(state, record)
+            if doc and isinstance(doc.data.get("slug"), str) and doc.data["slug"] in by_slug:
+                doc = replace(doc, key=by_slug[doc.data["slug"]])
             if doc is None:
                 result.invalid += 1
             elif doc.key in docs:
@@ -671,6 +679,8 @@ class SchemeUpdater:
                 "source_url": source_url,
                 "content_hash": doc.content_hash,
                 "data": doc.data,
+                "published": False,
+                "citations": [],
                 "is_active": True,
                 "is_new": (key not in existing),  # Mark as new scheme if inserting for first time
                 "application_status": "open",
@@ -717,7 +727,7 @@ class SchemeUpdater:
                 self.collection.bulk_write([
                     UpdateOne(
                         {"scheme_key": k},
-                        {"$set": {"last_seen_at": now, "is_active": True,
+                        {"$set": {"last_seen_at": now,
                                   "data.scraped_at": docs[k].data.get("scraped_at")}},
                     ) for k in chunk
                 ], ordered=False)
@@ -797,17 +807,16 @@ class SchemeUpdater:
         ok = True
         try:
             for state in sorted(set(states)):
-                docs = self.collection.find({"state": state}, {"_id": 0}).sort("name", ASCENDING)
+                docs = self.collection.find({"state": state, "published": True}, {"_id": 0, "history": 0}).sort("name", ASCENDING)
                 payload = self._dump_docs(docs)
-                if payload != "[]":
-                    ok &= self._redis_set(self._state_key(state), self._encode(payload, state), ttl)
+                ok &= self._redis_set(self._state_key(state), self._encode(payload, state), ttl)
             if refresh_all and env_bool("REDIS_CACHE_ALL", False):
-                all_docs = self.collection.find({}, {"_id": 0}).sort([("state", ASCENDING), ("name", ASCENDING)])
+                all_docs = self.collection.find({"published": True}, {"_id": 0, "history": 0}).sort([("state", ASCENDING), ("name", ASCENDING)])
                 ok &= self._redis_set(self._all_key(), self._encode(self._dump_docs(all_docs), "all"), ttl)
             ok &= self._redis_set(self._meta_key(), datetime.now(timezone.utc).isoformat(), ttl)
             return ok
         except Exception as exc:  # noqa: BLE001 - cache problems must not fail the sync
-            logger.error("Redis cache refresh failed (MongoDB data is intact): %s", exc)
+            logger.error("Redis cache refresh failed (%s)", type(exc).__name__)
             return False
 
     # -- orchestration ---------------------------------------------------------- #
