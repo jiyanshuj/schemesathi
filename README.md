@@ -1,25 +1,13 @@
 # SchemeSathi — Civic AI Platform
 
-<p align="center">
-  <b>A comprehensive AI-powered civic platform connecting citizens to verified Central and State Government benefits, eligibility engines, and application workflows.</b>
-</p>
+SchemeSathi helps citizens explore reviewed Indian welfare schemes and document services. It compares optional answers with published rules, explains missing information, and links to official sources. Authorities decide applications. The app does not issue or verify documents or submit government applications.
 
----
-
-## 🏛️ Overview
-
-**SchemeSathi** simplifies government welfare access by providing:
-1. **Dynamic Eligibility Engine**: Matches citizen demographics (age, education, caste, income, domicile) against hundreds of central and state schemes.
-2. **Real-time Scheme Discovery & Scraper**: Extracts real-time scheme data, document checklists, step-by-step application procedures, and direct portal links.
-3. **Personalized Citizen Profile**: Synchronized multilingual profile manager (6 Indian languages, 32+ States/UTs) with dynamic milestone reminders (Voter ID, PAN card, scholarships).
-4. **Seamless Authentication**: Google Sign-In powered by Clerk.
-
----
+See the [implementation report](IMPLEMENTATION_REPORT.md) for the audit, validation results, release dependencies and limits.
 
 ## 📁 Repository Structure
 
 ```
-apk/
+schemesathi/
 ├── schemesathi_app/             # Flutter Multiplatform Client (Android, Web, iOS)
 │   ├── lib/
 │   │   ├── auth/                # Clerk authentication & Google login
@@ -45,101 +33,72 @@ apk/
 
 ---
 
-## 🚀 Getting Started
+## Run the API and client independently
 
-### 1. Prerequisites
-- **Flutter SDK**: `^3.47.6` or later
-- **Python**: `3.10+`
-- **MongoDB**: MongoDB Atlas or local MongoDB instance
-- **Clerk Account**: Free tier publishable and secret keys from [dashboard.clerk.com](https://dashboard.clerk.com/)
+Use Python 3.10+ and Flutter with Dart 3.13.5 or compatible. Run the commands in separate PowerShell windows from the repository root. They use the existing Python installation. Keep both local environment files out of Git.
 
----
+### FastAPI
 
-### 2. Backend Setup (`schemesathi_backend`)
+```powershell
+Set-Location schemesathi_backend
+python -m pip install -r requirements.txt
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+```
 
-1. Navigate to the backend directory and create a virtual environment:
-   ```powershell
-   cd schemesathi_backend
-   python -m venv venv
-   .\venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
-   ```
+Set `MONGO_URI` to the Atlas connection string and set `MONGO_DB` and `DB_NAME` to the same database. Use an authorized database user, an allowed network address and working SRV DNS. Keep credentials on the server. The application has no automatic local database fallback.
 
-2. Configure environment variables:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-   Open `.env` and fill in:
-   - `MONGO_URI`: Your MongoDB connection string.
-   - `CLERK_SECRET_KEY`: Your Clerk secret key (`sk_test_...`).
-   - (Optional) `REDIS_URL`: If Redis caching is used.
+Set `CORS_ORIGINS` to your client origin. Guest mode uses a random per-installation bearer credential. Anyone with access to that browser profile can use the guest session. Logging out clears local access. Use HTTPS beyond loopback. For signed sessions configure `CLERK_ISSUER`, optionally `CLERK_AUDIENCE`, and comma-separated `REVIEWER_CLERK_IDS` for authorized reviewers.
 
-3. Start the FastAPI server:
-   ```powershell
-   uvicorn main:app --reload --host 0.0.0.0 --port 8001
-   ```
-   API Docs available at: `http://localhost:8001/docs`
+```powershell
+python -m uvicorn main:app --host 127.0.0.1 --port 8001 --no-access-log
+```
 
-4. (Optional) Run the scraper to populate schemes:
-   ```powershell
-   python scheme_updater_worker.py --once --states "Madhya Pradesh,Goa,Delhi"
-   ```
+Check [database connectivity](http://127.0.0.1:8001/health/database) separately from [API documentation](http://127.0.0.1:8001/docs). A successful ping alone does not establish write permission.
 
----
+### Flutter web
 
-### 3. Flutter Client Setup (`schemesathi_app`)
+```powershell
+Set-Location schemesathi_app
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+flutter pub get
+flutter build web --no-pub --no-web-resources-cdn --no-wasm-dry-run
+python -m http.server 8080 --bind 127.0.0.1 --directory build/web
+```
 
-1. Navigate to the app directory:
-   ```powershell
-   cd schemesathi_app
-   ```
+Open [SchemeSathi](http://127.0.0.1:8080/). Use `BACKEND_URL=http://127.0.0.1:8001` for this build. Rebuild after changing client configuration. Flutter assets are public. Only put the API URL and optional Clerk **publishable** key there. Android Google login also needs the correct Clerk instance and registered callback. Use the emulator host alias `10.0.2.2` or a reachable HTTPS host on a device.
 
-2. Configure environment variables:
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-   Edit `.env`:
-   - `CLERK_PUBLISHABLE_KEY`: `pk_test_...`
-   - `BACKEND_URL`: For emulators/web use `http://127.0.0.1:8001`. For physical devices on local Wi-Fi, use your machine's IP (e.g., `http://10.154.62.106:8001`).
+### Catalogue and review
 
-3. Install packages and verify:
-   ```powershell
-   flutter pub get
-   flutter analyze
-   ```
+An empty database displays an empty catalogue. The API requires a signed reviewer session for all admin routes. Inspect the request schemas in the API docs.
 
-4. Launch the application:
-   ```powershell
-   flutter run
-   ```
+1. Submit a scheme or document service through `POST /admin/schemes/candidates`. Alternatively, set the worker's optional comma-separated `STATES` filter and run `python scheme_updater_worker.py --once`. Use only an authorized `MYSCHEME_API_KEY` for keyed access. Dataset imports are candidates only. Redis is optional.
+2. For existing records lacking structured rules run `POST /admin/schemes/seed-rules`. Inspect `GET /admin/schemes/pending-review`. Check scope, dates, exceptions, documents, descriptions, application links and all extracted conditions against the issuing authority.
+3. Submit `POST /admin/schemes/{scheme_key}/review` with the corrected structured rules, application status and action `approve`. Each rule ID and document name needs coverage in the evidence array. Provide a direct HTTPS government HTML or PDF URL, title, authority, version reference, section, exact quote, valid-until date and a one-based page for PDFs. Check that the text supports the rule. Quote matching alone cannot establish meaning.
+4. Use action `withdraw` to remove a record. A changed import requires review again. Run `python evidence.py` periodically to flag changed or unavailable source snapshots. Schedule it separately from catalogue updates. Read the pending queue again to resolve flagged items.
 
----
+### Optional offline language model
 
-## 🔒 Security Best Practices
+Python has no bundled language model. Install `python -m pip install -r requirements-local.txt` in the backend directory. To reproduce the tested setup, download the open model once on a connected machine and copy that directory to the backend host.
 
-- **Never commit `.env` files**: All environment files are strictly ignored by `.gitignore`.
-- **Client vs. Server Credentials**:
-  - `schemesathi_app` **ONLY** uses the public `CLERK_PUBLISHABLE_KEY`.
-  - Sensitive database connection strings (`MONGO_URI`), Redis credentials, and `CLERK_SECRET_KEY` are stored strictly in `schemesathi_backend/.env` on the server.
-- **Dynamic Key Fallback**: The client loads environment variables at runtime via `flutter_dotenv` or compile-time `--dart-define`.
+```powershell
+python -c "from pathlib import Path; from huggingface_hub import snapshot_download; snapshot_download('google/flan-t5-small', revision='0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab', local_dir=Path.home() / 'flan-t5-small', allow_patterns=['*.json','spiece.model','model.safetensors'])"
+```
 
----
+Set `LOCAL_MODEL_DIR` in the backend environment to the absolute model folder and restart FastAPI. Keep weights outside the repository. The assistant retrieves text from the current scheme's reviewed passages. It can highlight an exact span. Without weights it still returns the matching passage. Without matching evidence it reports that information is unavailable. Inference uses local files only. Database, authentication and official-source updates have separate network requirements.
 
-## 🧪 Testing & Verification
+## Tests
 
-- **Flutter Analysis**:
-  ```powershell
-  cd schemesathi_app
-  flutter analyze
-  ```
-- **Backend Tests**:
-  ```powershell
-  cd schemesathi_backend
-  pytest
-  ```
+The backend suite requires a running disposable MongoDB server. It defaults to loopback port 27017, uses a randomly named database and drops that database at teardown. Use `TEST_MONGO_URI` only with a designated test deployment.
 
----
+```powershell
+Set-Location schemesathi_backend
+python -m pip install pytest
+python -m pytest -q --tb=short
+Set-Location ../schemesathi_app
+flutter analyze --no-pub
+flutter test --no-pub --reporter expanded
+```
 
-## 📄 License
+## License
 
 This project is licensed under the Apache 2.0 License.
