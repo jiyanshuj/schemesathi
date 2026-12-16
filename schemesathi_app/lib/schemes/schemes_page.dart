@@ -1,3 +1,4 @@
+import 'guidance.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 
@@ -86,26 +87,8 @@ class _SchemesContentViewState extends State<SchemesContentView> {
     'State',
   ];
 
-  // All 15 Government Entitlement Sectors from code.html & DB
-  static const List<String> _categories = [
-    'All',
-    'Agriculture, Rural & Environment',
-    'Banking, Financial Services and Insurance',
-    'Business & Entrepreneurship',
-    'Education & Learning',
-    'Health & Wellness',
-    'Housing & Shelter',
-    'Public Safety, Law & Justice',
-    'Science, IT & Communications',
-    'Skills & Employment',
-    'Social Welfare & Empowerment',
-    'Sports & Culture',
-    'Transport & Infrastructure',
-    'Travel & Tourism',
-    'Utility & Sanitation',
-    'Women and Child',
-  ];
-
+  List<String> _categories = ['All'];
+  bool _failed=false;
   @override
   void initState() {
     super.initState();
@@ -114,7 +97,12 @@ class _SchemesContentViewState extends State<SchemesContentView> {
     if (_selectedState != 'All States' && !_availableStates.contains(_selectedState)) {
       _availableStates = ['All States', _selectedState];
     }
-    _allSchemes = widget.dynamicSchemes ?? SchemeItem.getDefaultSchemes();
+    _allSchemes = widget.dynamicSchemes ?? [];
+    if(widget.initialCategory!=null)_categories.add(widget.initialCategory!);
+    SchemeService.instance.categories().then((items){
+      if(mounted)setState(()=>_categories={..._categories,...items}.toList());
+    }).catchError((_){});
+
     if (widget.initialFilterIndex != null) {
       _selectedFilterIndex = widget.initialFilterIndex!;
     }
@@ -152,6 +140,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
     if (widget.dynamicSchemes == null) {
       _loadStates();
       _loadSchemesFromDb(
+        category: _selectedCategory,
         state: _selectedState != 'All States' ? _selectedState : null,
         q: _searchController.text.trim().isNotEmpty ? _searchController.text.trim() : null,
       );
@@ -211,6 +200,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
   }) async {
     final int requestId = ++_activeSearchRequestId;
     setState(() {
+      _failed = false;
       _isLoading = true;
       _hasMore = true;
     });
@@ -222,6 +212,19 @@ class _SchemesContentViewState extends State<SchemesContentView> {
       final String? lvlParam =
           (level != null && level != 'All' && !level.contains('Eligible')) ? level : null;
 
+      if (_selectedFilterIndex==1) {
+        final results = await SchemeService.instance.fetchPersonalizedRecommendations(state:stateParam,limit:500);
+        if(mounted && requestId==_activeSearchRequestId) {
+          setState((){
+          _allSchemes=results['eligible']??[];
+          _totalCount=_allSchemes.length;
+          _isLoading=false;
+          _hasMore=false;
+          _failed=results.isEmpty;
+        });
+        }
+        return;
+      }
       // 100 schemes per batch for instant rendering and minimal memory footprint
       final results = await SchemeService.instance.fetchSchemes(
         state: stateParam,
@@ -247,7 +250,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
       }
     } catch (_) {
       if (mounted && requestId == _activeSearchRequestId) {
-        setState(() => _isLoading = false);
+        setState(() {_isLoading=false;_failed=true;_allSchemes=[];_totalCount=0;});
       }
     }
   }
@@ -321,7 +324,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
       }
 
       // 2. Specific Sector / Category Filter (from All Categories)
-      if (_selectedCategory != 'All') {
+      if ((_selectedFilterIndex==1 || widget.dynamicSchemes!=null) && _selectedCategory != 'All') {
         final catClean = _selectedCategory.toLowerCase();
         final schemeCat = scheme.category.toLowerCase();
         final catMatch = schemeCat.contains(catClean) ||
@@ -333,7 +336,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
       }
 
       // 3. Search query filter
-      if (query.isNotEmpty) {
+      if ((_selectedFilterIndex==1 || widget.dynamicSchemes!=null) && query.isNotEmpty) {
         final tokens = query.split(RegExp(r'[\s\-_/()]+')).where((t) => t.isNotEmpty).toList();
         if (tokens.isNotEmpty) {
           final titleLower = scheme.title.toLowerCase();
@@ -364,489 +367,9 @@ class _SchemesContentViewState extends State<SchemesContentView> {
     return list;
   }
 
-  void _showSchemeDetails(SchemeItem scheme) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) {
-        return DraggableScrollableSheet(
-          initialChildSize: 0.65,
-          minChildSize: 0.4,
-          maxChildSize: 0.9,
-          expand: false,
-          builder: (context, scrollController) {
-            return SingleChildScrollView(
-              controller: scrollController,
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.grey.shade300,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: scheme.matchBadgeBg,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Text(
-                          scheme.matchBadge,
-                          style: TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: scheme.matchBadgeTextColor,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF2F3FF),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Text(
-                          scheme.level,
-                          style: const TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFF464555),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  Text(
-                    scheme.title,
-                    style: const TextStyle(
-                      fontFamily: 'Plus Jakarta Sans',
-                      fontSize: 22,
-                      fontWeight: FontWeight.w800,
-                      color: Color(0xFF131B2E),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    scheme.description,
-                    style: const TextStyle(
-                      fontFamily: 'Plus Jakarta Sans',
-                      fontSize: 15,
-                      color: Color(0xFF464555),
-                      height: 1.4,
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  // Application window warning if closed
-                  if (!scheme.isApplicationOpen) ...[
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFFEF2F2),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0xFFFCA5A5)),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.info_outline_rounded, color: Color(0xFFDC2626), size: 20),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              scheme.applicationStatus == 'upcoming'
-                                  ? 'Application window is upcoming. Check back soon.'
-                                  : 'Application window for this cycle is currently closed.',
-                              style: const TextStyle(
-                                fontFamily: 'Plus Jakarta Sans',
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: Color(0xFF991B1B),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                  ],
-
-                  // Benefit card
-                  Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFF2F3FF),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Benefit Value',
-                              style: TextStyle(
-                                fontFamily: 'Plus Jakarta Sans',
-                                fontSize: 12,
-                                color: Color(0xFF777587),
-                              ),
-                            ),
-                            SizedBox(height: 4),
-                            Text(
-                              'Direct DBT / Subsidy',
-                              style: TextStyle(
-                                fontFamily: 'Plus Jakarta Sans',
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: Color(0xFF131B2E),
-                              ),
-                            ),
-                          ],
-                        ),
-                        Text(
-                          scheme.benefitAmount,
-                          style: const TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 18,
-                            fontWeight: FontWeight.w800,
-                            color: Color(0xFF3525CD),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Passed criteria checklist
-                  if (scheme.passedConditions.isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Verified Eligibility Criteria',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF131B2E),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    ...scheme.passedConditions.map(
-                      (c) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Icon(Icons.check_circle_rounded, color: Color(0xFF16A34A), size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                c,
-                                style: const TextStyle(
-                                  fontFamily: 'Plus Jakarta Sans',
-                                  fontSize: 13,
-                                  color: Color(0xFF464555),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ] else if (scheme.eligibility != null && scheme.eligibility!.trim().isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Eligibility Details',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF131B2E),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Text(
-                        scheme.eligibility!.replaceAll('&amp;', '&').replaceAll('&quot;', '"').replaceAll('<br>', '\n').trim(),
-                        style: const TextStyle(
-                          fontFamily: 'Plus Jakarta Sans',
-                          fontSize: 13,
-                          height: 1.5,
-                          color: Color(0xFF334155),
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  // Missing documents checklist
-                  if (scheme.missingDocuments.isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Documents to Prepare',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF131B2E),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    ...scheme.missingDocuments.map(
-                      (doc) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.description_outlined, color: Color(0xFFD97706), size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                doc,
-                                style: const TextStyle(
-                                  fontFamily: 'Plus Jakarta Sans',
-                                  fontSize: 13,
-                                  color: Color(0xFF464555),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ] else if (scheme.documentsRequired != null && scheme.documentsRequired!.trim().isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Documents Required',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF131B2E),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Text(
-                        scheme.documentsRequired!.replaceAll('&amp;', '&').replaceAll('&quot;', '"').replaceAll('<br>', '\n').trim(),
-                        style: const TextStyle(
-                          fontFamily: 'Plus Jakarta Sans',
-                          fontSize: 13,
-                          height: 1.5,
-                          color: Color(0xFF334155),
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  // Ineligibility reasons if any
-                  if (scheme.failedConditions.isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Unmet Criteria',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFFDC2626),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    ...scheme.failedConditions.map(
-                      (f) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Icon(Icons.cancel_rounded, color: Color(0xFFDC2626), size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                f,
-                                style: const TextStyle(
-                                  fontFamily: 'Plus Jakarta Sans',
-                                  fontSize: 13,
-                                  color: Color(0xFF7F1D1D),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  // Application Process Steps
-                  if (scheme.applicationProcess != null && scheme.applicationProcess!.trim().isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Row(
-                      children: [
-                        Icon(Icons.directions_walk_rounded, color: Color(0xFF3525CD), size: 20),
-                        SizedBox(width: 8),
-                        Text(
-                          'How to Apply (Process)',
-                          style: TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF131B2E),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Text(
-                        scheme.applicationProcess!,
-                        style: const TextStyle(
-                          fontFamily: 'Plus Jakarta Sans',
-                          fontSize: 13,
-                          height: 1.5,
-                          color: Color(0xFF334155),
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  const SizedBox(height: 24),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 10,
-                    children: [
-                      if (scheme.officialLink != null && scheme.officialLink!.isNotEmpty)
-                        SizedBox(
-                          height: 48,
-                          child: OutlinedButton(
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: const Color(0xFF3525CD),
-                              side: const BorderSide(color: Color(0xFF3525CD)),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              padding: const EdgeInsets.symmetric(horizontal: 16),
-                            ),
-                            onPressed: () {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text('Source Portal: ${scheme.officialLink}'),
-                                  backgroundColor: const Color(0xFF131B2E),
-                                ),
-                              );
-                            },
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(Icons.open_in_new_rounded, size: 18),
-                                SizedBox(width: 6),
-                                Text(
-                                  'Portal Link',
-                                  style: TextStyle(
-                                    fontFamily: 'Plus Jakarta Sans',
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      SizedBox(
-                        height: 48,
-                        child: ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: scheme.isApplicationOpen
-                                ? const Color(0xFF3525CD)
-                                : const Color(0xFF9CA3AF),
-                            foregroundColor: Colors.white,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            padding: const EdgeInsets.symmetric(horizontal: 20),
-                            elevation: 2,
-                          ),
-                          onPressed: () {
-                            Navigator.pop(ctx);
-                            final targetLink = scheme.applyLink ?? scheme.officialLink;
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(scheme.isApplicationOpen
-                                    ? (targetLink != null && targetLink.isNotEmpty
-                                        ? 'Opening apply portal: $targetLink'
-                                        : 'Starting application for ${scheme.title}...')
-                                    : 'Applications are currently closed for this scheme.'),
-                                backgroundColor: scheme.isApplicationOpen
-                                    ? const Color(0xFF3525CD)
-                                    : const Color(0xFFDC2626),
-                              ),
-                            );
-                          },
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(scheme.isApplicationOpen
-                                  ? Icons.assignment_turned_in_rounded
-                                  : Icons.lock_clock_rounded, size: 20),
-                              const SizedBox(width: 8),
-                              Flexible(
-                                child: Text(
-                                  scheme.isApplicationOpen ? 'Apply for Scheme' : 'Application Closed',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontFamily: 'Plus Jakarta Sans',
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                ],
-              ),
-            );
-          },
-        );
-      },
-    );
+  void _showSchemeDetails(SchemeItem scheme) async {
+    await openGuide(context,'check',key:scheme.id);
+    if(mounted && _selectedFilterIndex==1)_loadSchemesFromDb(state:_selectedState);
   }
 
   void _showFilterModal() {
@@ -1108,105 +631,16 @@ class _SchemesContentViewState extends State<SchemesContentView> {
   }
 
   void _showAIAssistant() {
-    showModalBottomSheet(
-      context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      backgroundColor: Colors.white,
-      builder: (ctx) {
-        return Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF3525CD),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: const Icon(Icons.smart_toy_rounded, color: Colors.white, size: 24),
-                  ),
-                  const SizedBox(width: 14),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'Sathi AI Scheme Advisor',
-                          style: TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 17,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF131B2E),
-                          ),
-                        ),
-                        Text(
-                          'Personalized match across 3,200+ schemes',
-                          style: TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 12,
-                            color: Color(0xFF777587),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF2F3FF),
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: const Text(
-                  'Based on your citizen profile, you are eligible for 14 central and state government benefits. Top recommendation is Ayushman Bharat PM-JAY and PM Kisan Samman Nidhi.',
-                  style: TextStyle(
-                    fontFamily: 'Plus Jakarta Sans',
-                    fontSize: 13.5,
-                    height: 1.45,
-                    color: Color(0xFF131B2E),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 20),
-              SizedBox(
-                width: double.infinity,
-                height: 48,
-                child: ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF3525CD),
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  onPressed: () {
-                    Navigator.pop(ctx);
-                    setState(() {
-                      _selectedFilterIndex = 1; // Filter to Eligible for Me
-                    });
-                  },
-                  child: const Text(
-                    'View My Eligible Schemes',
-                    style: TextStyle(
-                      fontFamily: 'Plus Jakarta Sans',
-                      fontWeight: FontWeight.w700,
-                      fontSize: 14,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
+    if(_filteredSchemes.isEmpty){
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('No reviewed sources available for these filters.')));
+      return;
+    }
+    showModalBottomSheet(context:context,builder:(ctx)=>SafeArea(child:ListView(children:[
+      const ListTile(title:Text('Choose a source to ask about')),
+      for(final item in _filteredSchemes)ListTile(title:Text(item.title),onTap:(){
+        Navigator.pop(ctx);_showSchemeDetails(item);
+      }),
+    ])));
   }
 
   @override
@@ -1268,8 +702,8 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                           ),
                           Text(
                             _totalCount != null && _totalCount! > 0
-                                ? '$_totalCount+ verified state & central benefits'
-                                : '540+ verified state & central benefits',
+                                ? '$_totalCount published schemes'
+                                : 'Browse published schemes',
                             style: const TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 12,
@@ -1413,7 +847,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                 color: Color(0xFF131B2E),
               ),
               decoration: InputDecoration(
-                hintText: 'Search 500+ government schemes...',
+                hintText: 'Search government schemes...',
                 hintStyle: const TextStyle(
                   fontFamily: 'Plus Jakarta Sans',
                   fontSize: 13.5,
@@ -1644,8 +1078,8 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                 children: [
                   const Icon(Icons.search_off_rounded, size: 48, color: Color(0xFF777587)),
                   const SizedBox(height: 12),
-                  const Text(
-                    'No schemes found',
+                  Text(
+                    _failed?'Catalogue unavailable':'No schemes found',
                     style: TextStyle(
                       fontFamily: 'Plus Jakarta Sans',
                       fontSize: 16,
@@ -1777,7 +1211,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                       ),
                       SizedBox(height: 2),
                       Text(
-                        'Ask Sathi AI for instant eligibility match',
+                        'Ask about reviewed official sources',
                         style: TextStyle(
                           fontFamily: 'Plus Jakarta Sans',
                           fontSize: 12,

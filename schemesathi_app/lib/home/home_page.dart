@@ -1,6 +1,6 @@
-import 'dart:convert';
+import '../schemes/guidance.dart';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
+
 
 import '../auth/auth.dart';
 import '../citizen_form/app_preferences.dart';
@@ -38,8 +38,10 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   // Personalized Eligibility & Recommendations state
   List<SchemeItem> _recommendedSchemes = [];
   bool _isLoadingRecommendations = false;
+  bool _recommendationsFailed = false;
   int _eligibleCount = 0;
-  int _profileCompletionPct = 70;
+  int _profileCompletionPct = 0;
+  List<String> _categories=[];
 
   // Upcoming Milestones state
   List<Map<String, dynamic>> _upcomingMilestones = [];
@@ -58,6 +60,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   @override
   void initState() {
     super.initState();
+    SchemeService.instance.categories().then((items){if(mounted)setState(()=>_categories=items);}).catchError((_){});
+
     AppPreferences.instance.addListener(_onPreferencesChanged);
     _resolveUserState();
     _loadPersonalizedEligibility();
@@ -125,16 +129,6 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         setState(() {
           _latestSchemes = list;
           _isLoadingLatestSchemes = false;
-          // If recommendations are still showing static defaults (no real data),
-          // upgrade them now that we have real backend schemes with full details
-          final isShowingDefaults = _recommendedSchemes.isNotEmpty &&
-              _recommendedSchemes.every((s) =>
-                  s.eligibility == null &&
-                  s.passedConditions.isEmpty &&
-                  s.documentsRequired == null);
-          if (!_isLoadingRecommendations && isShowingDefaults && list.isNotEmpty) {
-            _recommendedSchemes = list;
-          }
         });
         return;
       }
@@ -170,7 +164,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
 
     try {
       // 1. Fetch user completion percentage if available
-      if ((email != null && email.isNotEmpty) || (uid != null && uid.isNotEmpty)) {
+      {
         final profile = await FormService.instance.fetchFullProfile(
           clerkUserId: uid,
           email: email,
@@ -199,17 +193,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
       final combined = [...eligible, ...needsMore, ...appClosed];
       if (mounted) {
         setState(() {
-          if (combined.isNotEmpty) {
-            _recommendedSchemes = combined;
-          } else {
-            // Fall back to latest schemes from backend (which have full details)
-            // _latestSchemes is already loading concurrently; if available use them,
-            // otherwise keep empty until they load (or fall back to defaults)
-            _recommendedSchemes = _latestSchemes.isNotEmpty
-                ? _latestSchemes
-                : SchemeItem.getDefaultSchemes();
-          }
-          _eligibleCount = eligible.isNotEmpty ? eligible.length : 14;
+          _recommendationsFailed=recsMap.isEmpty;
+          _recommendedSchemes = combined;
+          _eligibleCount = eligible.length;
           _isLoadingRecommendations = false;
         });
       }
@@ -217,9 +203,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
       debugPrint('[HomePage] Error loading personalized eligibility: $e');
       if (mounted) {
         setState(() {
-          _recommendedSchemes = _latestSchemes.isNotEmpty
-              ? _latestSchemes
-              : SchemeItem.getDefaultSchemes();
+          _recommendationsFailed=true;
+          _recommendedSchemes = [];
+          _eligibleCount = 0;
           _isLoadingRecommendations = false;
         });
       }
@@ -227,44 +213,20 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   }
 
   Future<void> _loadUpcomingMilestones() async {
-    if (mounted) setState(() => _isLoadingMilestones = true);
-    try {
-      final auth = ClerkAuthService.instance;
-      final email = auth.userEmail;
-      final uid = auth.clerkUserId;
-
-      final queryParams = <String, String>{};
-      if (email != null && email.isNotEmpty) queryParams['email'] = email;
-      if (uid != null && uid.isNotEmpty) queryParams['clerk_user_id'] = uid;
-
-      final uri = Uri.parse('${SchemeService.baseUrl}/upcoming-milestones')
-          .replace(queryParameters: queryParams);
-
-      final response = await http.get(uri).timeout(const Duration(seconds: 10));
-      if (response.statusCode == 200 && mounted) {
-        final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
-        final raw = data['milestones'];
-        if (raw is List) {
-          setState(() {
-            _upcomingMilestones = raw.cast<Map<String, dynamic>>();
-            _isLoadingMilestones = false;
-          });
-          return;
-        }
-      }
-    } catch (e) {
-      debugPrint('[HomePage] Error loading upcoming milestones: $e');
-    }
-    if (mounted) setState(() => _isLoadingMilestones = false);
+    if(mounted)setState(()=>_isLoadingMilestones=true);
+    final items=await SchemeService.instance.fetchUpcomingMilestones();
+    if(mounted)setState((){_upcomingMilestones=items;_isLoadingMilestones=false;});
   }
 
-  void _navigateToEligibleSchemes() {
-    setState(() {
-      _selectedCategoryFilter = null;
-      _schemesInitialFilterIndex = 1; // Tab 1: '✨ Eligible for Me'
-      _selectedTab = 1;               // Switch to Schemes Page
-    });
+  Future<void> _guide(String section,{String? key}) async {
+    await openGuide(context, section,key:key);
+    if(!mounted)return;
+    _loadPersonalizedEligibility();
+    _loadUpcomingMilestones();
+    _loadNotifications();
   }
+
+  void _navigateToEligibleSchemes()=>_guide('check');
 
   void _openCategory(String category) {
     setState(() {
@@ -745,8 +707,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                     children: [
                       Text(
                         _eligibleCount > 0
-                            ? 'Check My Eligibility ($_eligibleCount Eligible)'
-                            : 'Check My Eligibility',
+                            ? 'Likely eligible · $_eligibleCount'
+                            : label('check'),
                         style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
                       ),
                       const SizedBox(width: 6),
@@ -783,7 +745,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
 
   // ── Profile Completion ────────────────────────────────────────────────────
   Widget _buildProfileCompletion() {
-    final pct = _profileCompletionPct.clamp(10, 100);
+    final pct = _profileCompletionPct.clamp(0, 100);
     return GestureDetector(
       onTap: () {
         Navigator.of(context).pushNamed('/form', arguments: ClerkAuthService.instance.userEmail);
@@ -850,16 +812,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
 
   // ── Explore Categories ────────────────────────────────────────────────────
   Widget _buildExploreCategories() {
-    final categories = [
-      _CategoryItem('Agriculture\n& Farmers', Icons.eco_rounded, const Color(0xFFD1FAE5), const Color(0xFF059669), 'Agriculture'),
-      _CategoryItem('Students\n& Education', Icons.school_rounded, const Color(0xFFE0F2FE), const Color(0xFF0284C7), 'Education'),
-      _CategoryItem('Women &\nChild Welfare', Icons.diversity_1_rounded, const Color(0xFFFCE7F3), const Color(0xFFDB2777), 'Women and Child'),
-      _CategoryItem('Senior\nCitizens', Icons.elderly_rounded, const Color(0xFFFEF3C7), const Color(0xFFD97706), 'Social welfare'),
-      _CategoryItem('Health &\nInsurance', Icons.favorite_rounded, const Color(0xFFFEE2E2), const Color(0xFFEF4444), 'Health'),
-      _CategoryItem('Employment\n& Skills', Icons.work_rounded, const Color(0xFFF3E8FF), const Color(0xFF7C3AED), 'Skills & Employment'),
-      _CategoryItem('Housing &\nUrban Dev.', Icons.home_work_rounded, const Color(0xFFCFFAFE), const Color(0xFF0891B2), 'Housing'),
-      _CategoryItem('Business\n& Startups', Icons.trending_up_rounded, const Color(0xFFE0E7FF), const Color(0xFF4338CA), 'Business'),
-    ];
+    final categories = _categories.take(8).map((name)=>_CategoryItem(
+      name,Icons.category_outlined,const Color(0xFFE0F2FE),const Color(0xFF0284C7),name));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -901,7 +855,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         const SizedBox(height: 2),
         GridView.count(
           crossAxisCount: 4, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
-          crossAxisSpacing: 10, mainAxisSpacing: 10, childAspectRatio: 0.72,
+          crossAxisSpacing: 10, mainAxisSpacing: 10, mainAxisExtent: 112,
           children: categories.map((c) => _buildCategoryCard(c)).toList(),
         ),
       ],
@@ -928,7 +882,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
               child: Icon(c.icon, color: c.iconColor, size: 22),
             ),
             const SizedBox(height: 6),
-            Text(c.label,
+            Text(c.label, maxLines:2, overflow:TextOverflow.ellipsis,
               textAlign: TextAlign.center,
               style: const TextStyle(fontSize: 9.5, fontWeight: FontWeight.w700, color: _dark, height: 1.3, fontFamily: 'Plus Jakarta Sans'),
             ),
@@ -942,15 +896,12 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   Widget _buildRecommendedSection() {
     List<SchemeItem> schemesToShow = _recommendedSchemes;
     if (_selectedFilter == 1) {
-      schemesToShow = schemesToShow.where((s) => s.isEligible || s.matchPercentage >= 85).toList();
+      schemesToShow = schemesToShow.where((s) => s.isEligible && s.isApplicationOpen).toList();
     } else if (_selectedFilter == 2) {
-      schemesToShow = schemesToShow.where((s) => s.missingDocuments.isNotEmpty || s.failedConditions.isNotEmpty).toList();
+      schemesToShow = schemesToShow.where((s) => s.missingDocuments.isNotEmpty || s.missingInformation.isNotEmpty).toList();
     }
 
-    if (schemesToShow.isEmpty && _recommendedSchemes.isNotEmpty) {
-      schemesToShow = _recommendedSchemes;
-    }
-
+    if (_selectedFilter == 3) schemesToShow = _latestSchemes;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -961,7 +912,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
               child: Row(
                 children: [
                   const Text(
-                    'Recommended for You',
+                    'Recommended',
                     style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w800,
@@ -978,7 +929,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                         borderRadius: BorderRadius.circular(99),
                       ),
                       child: Text(
-                        '$_eligibleCount Eligible',
+                        '$_eligibleCount likely eligible',
                         style: const TextStyle(
                           fontSize: 10,
                           fontWeight: FontWeight.w800,
@@ -1043,6 +994,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             ),
           )
         else ...[
+          if(_recommendationsFailed) OutlinedButton(onPressed:_loadPersonalizedEligibility,child:const Text('Could not load matches. Retry'))
+          else if(schemesToShow.isEmpty) const Text('No matching published schemes yet.'),
           for (int idx = 0; idx < schemesToShow.take(3).length; idx++) ...[
             _buildSchemeCardFromItem(schemesToShow[idx]),
             if (idx < schemesToShow.take(3).length - 1) const SizedBox(height: 12),
@@ -1059,7 +1012,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
 
     final tags = <_TagItem>[];
     tags.add(_TagItem(
-      scheme.level.isNotEmpty ? '${scheme.level} Scheme' : 'Central Scheme',
+      scheme.level.isNotEmpty ? '${scheme.level} Scheme' : 'Scheme',
       const Color(0xFFFFF7ED),
       const Color(0xFF92400E),
     ));
@@ -1093,429 +1046,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
     );
   }
 
-  void _showSchemeDetails(SchemeItem scheme) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) {
-        return DraggableScrollableSheet(
-          initialChildSize: 0.65,
-          minChildSize: 0.4,
-          maxChildSize: 0.9,
-          expand: false,
-          builder: (context, scrollController) {
-            return SingleChildScrollView(
-              controller: scrollController,
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.grey.shade300,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: scheme.matchBadgeBg,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Text(
-                          scheme.matchBadge,
-                          style: TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: scheme.matchBadgeTextColor,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF2F3FF),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Text(
-                          scheme.level,
-                          style: const TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: Color(0xFF3525CD),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    scheme.title,
-                    style: const TextStyle(
-                      fontFamily: 'Plus Jakarta Sans',
-                      fontSize: 20,
-                      fontWeight: FontWeight.w800,
-                      color: Color(0xFF131B2E),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    scheme.description,
-                    style: const TextStyle(
-                      fontFamily: 'Plus Jakarta Sans',
-                      fontSize: 14,
-                      color: Color(0xFF464555),
-                      height: 1.5,
-                    ),
-                  ),
-                  if (scheme.benefitAmount.isNotEmpty) ...[
-                    const SizedBox(height: 16),
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF0FDF4),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0xFFBBF7D0)),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.currency_rupee_rounded, color: Color(0xFF15803D), size: 20),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              'Benefit: ${scheme.benefitAmount}',
-                              style: const TextStyle(
-                                fontFamily: 'Plus Jakarta Sans',
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                                color: Color(0xFF15803D),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  // Eligibility Details (raw text fallback or bullet points)
-                  if (scheme.passedConditions.isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Eligibility Details',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF131B2E),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    ...scheme.passedConditions.map(
-                      (c) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Icon(Icons.check_circle_rounded, color: Color(0xFF16A34A), size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                c,
-                                style: const TextStyle(
-                                  fontFamily: 'Plus Jakarta Sans',
-                                  fontSize: 13,
-                                  color: Color(0xFF464555),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ] else if (scheme.eligibility != null && scheme.eligibility!.trim().isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Eligibility Details',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF131B2E),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Text(
-                        scheme.eligibility!.replaceAll('&amp;', '&').replaceAll('&quot;', '"').replaceAll('<br>', '\n').trim(),
-                        style: const TextStyle(
-                          fontFamily: 'Plus Jakarta Sans',
-                          fontSize: 13,
-                          height: 1.5,
-                          color: Color(0xFF334155),
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  if (scheme.missingDocuments.isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Documents to Prepare',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF131B2E),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    ...scheme.missingDocuments.map(
-                      (doc) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.description_outlined, color: Color(0xFFD97706), size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                doc,
-                                style: const TextStyle(
-                                  fontFamily: 'Plus Jakarta Sans',
-                                  fontSize: 13,
-                                  color: Color(0xFF464555),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ] else if (scheme.documentsRequired != null && scheme.documentsRequired!.trim().isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Documents Required',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFF131B2E),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Text(
-                        scheme.documentsRequired!.replaceAll('&amp;', '&').replaceAll('&quot;', '"').replaceAll('<br>', '\n').trim(),
-                        style: const TextStyle(
-                          fontFamily: 'Plus Jakarta Sans',
-                          fontSize: 13,
-                          height: 1.5,
-                          color: Color(0xFF334155),
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (scheme.failedConditions.isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Text(
-                      'Unmet Criteria',
-                      style: TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFFDC2626),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    ...scheme.failedConditions.map(
-                      (f) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Icon(Icons.cancel_rounded, color: Color(0xFFDC2626), size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                f,
-                                style: const TextStyle(
-                                  fontFamily: 'Plus Jakarta Sans',
-                                  fontSize: 13,
-                                  color: Color(0xFF7F1D1D),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  // Application Process Steps
-                  if (scheme.applicationProcess != null && scheme.applicationProcess!.trim().isNotEmpty) ...[
-                    const SizedBox(height: 20),
-                    const Row(
-                      children: [
-                        Icon(Icons.directions_walk_rounded, color: Color(0xFF3525CD), size: 20),
-                        SizedBox(width: 8),
-                        Text(
-                          'How to Apply (Process)',
-                          style: TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF131B2E),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFFE2E8F0)),
-                      ),
-                      child: Text(
-                        scheme.applicationProcess!,
-                        style: const TextStyle(
-                          fontFamily: 'Plus Jakarta Sans',
-                          fontSize: 13,
-                          height: 1.5,
-                          color: Color(0xFF334155),
-                        ),
-                      ),
-                    ),
-                  ],
-
-                  const SizedBox(height: 24),
-                  Row(
-                    children: [
-                      if (scheme.officialLink != null && scheme.officialLink!.isNotEmpty) ...[
-                        Expanded(
-                          child: SizedBox(
-                            height: 48,
-                            child: OutlinedButton(
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: const Color(0xFF3525CD),
-                                side: const BorderSide(color: Color(0xFF3525CD)),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                              ),
-                              onPressed: () {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('Portal: ${scheme.officialLink}'),
-                                    backgroundColor: const Color(0xFF131B2E),
-                                  ),
-                                );
-                              },
-                              child: const Text(
-                                'Portal Link',
-                                style: TextStyle(
-                                  fontFamily: 'Plus Jakarta Sans',
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                      ],
-                      Expanded(
-                        child: SizedBox(
-                          height: 48,
-                          child: ElevatedButton(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: scheme.isApplicationOpen
-                                  ? const Color(0xFF3525CD)
-                                  : const Color(0xFF9CA3AF),
-                              foregroundColor: Colors.white,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              elevation: 2,
-                            ),
-                            onPressed: () {
-                              Navigator.pop(ctx);
-                              final targetLink = scheme.applyLink ?? scheme.officialLink;
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(scheme.isApplicationOpen
-                                      ? (targetLink != null && targetLink.isNotEmpty
-                                          ? 'Opening apply portal: $targetLink'
-                                          : 'Starting application for ${scheme.title}...')
-                                      : 'Applications are currently closed for this scheme.'),
-                                  backgroundColor: scheme.isApplicationOpen
-                                      ? const Color(0xFF3525CD)
-                                      : const Color(0xFFDC2626),
-                                ),
-                              );
-                            },
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(scheme.isApplicationOpen
-                                    ? Icons.assignment_turned_in_rounded
-                                    : Icons.lock_clock_rounded, size: 18),
-                                const SizedBox(width: 6),
-                                Flexible(
-                                  child: Text(
-                                    scheme.isApplicationOpen ? 'Apply Now' : 'Closed',
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontFamily: 'Plus Jakarta Sans',
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                ],
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
+  void _showSchemeDetails(SchemeItem scheme)=>_guide('check',key:scheme.id);
 
   Widget _buildSchemeCard({
     required String badge,
@@ -1973,7 +1504,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                 ),
                 if (_unreadNotificationsCount > 0)
                   TextButton(
-                    onPressed: () {
+                    onPressed: () async {
+                      final saved=await FormService.instance.updateProfile({'notifications_read_at':DateTime.now().toUtc().toIso8601String()});
+                      if (!mounted || saved==null) return;
                       setState(() {
                         _unreadNotificationsCount = 0;
                         for (final n in _notifications) {
@@ -2094,7 +1627,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                 child: _NotificationCard(
                   notification: item,
                   onSchemeTap: (slug, name) {
-                    _navigateToEligibleSchemes();
+                    if(slug.isEmpty){_guide('reminders');}else{_guide('check',key:slug);}
                   },
                 ),
               )),
@@ -2128,11 +1661,12 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
               if (a.label.contains('Eligibility')) {
                 _navigateToEligibleSchemes();
               } else if (a.label.contains('Documents')) {
-                _showAllMilestonesSheet();
+                _guide('documents');
               } else if (a.label.contains('Reminders')) {
-                _showAllMilestonesSheet();
+                _guide('reminders');
               } else {
-                _navigateToEligibleSchemes();
+                setState(()=>_selectedTab=1);
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Choose a scheme to ask about its official sources.')));
               }
             },
             child: Container(
@@ -2181,12 +1715,12 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                   Text('New Schemes & Updates',
                     style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: _dark, fontFamily: 'Plus Jakarta Sans')),
                   SizedBox(height: 2),
-                  Text('3 new updates this month',
+                  Text('See reviewed changes and reminders',
                     style: TextStyle(fontSize: 10.5, color: _muted, fontFamily: 'Plus Jakarta Sans')),
                 ]),
               ),
               ElevatedButton(
-                onPressed: () {},
+                onPressed: () => setState(()=>_selectedTab=3),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: _dark, foregroundColor: Colors.white,
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -2204,41 +1738,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
 
   // ── Latest Schemes ────────────────────────────────────────────────────────
   Widget _buildLatestSchemes() {
-    final schemes = _latestSchemes.isNotEmpty
-        ? _latestSchemes.take(4).toList()
-        : [
-            SchemeItem(
-              id: 'pm-surya-ghar',
-              title: 'PM Surya Ghar Muft Bijli Yojana',
-              description: 'Solar rooftop subsidy for households up to 300 units free electricity',
-              category: 'Housing',
-              level: 'Central',
-              matchBadge: 'NEW',
-              matchBadgeBg: const Color(0xFFFEF3C7),
-              matchBadgeTextColor: const Color(0xFFD97706),
-              iconFallback: Icons.wb_sunny_rounded,
-              iconBg: const Color(0xFFFEF3C7),
-              iconColor: const Color(0xFFD97706),
-              benefitAmount: '₹78,000 Subsidy',
-              tags: const ['Central', 'Housing', 'Subsidy'],
-            ),
-            SchemeItem(
-              id: 'pm-vishwakarma',
-              title: 'PM Vishwakarma Yojana',
-              description: 'Holistic support for artisans and craftspeople across 18 trades',
-              category: 'Employment',
-              level: 'Central',
-              matchBadge: 'NEW',
-              matchBadgeBg: const Color(0xFFD1FAE5),
-              matchBadgeTextColor: const Color(0xFF059669),
-              iconFallback: Icons.hardware_rounded,
-              iconBg: const Color(0xFFD1FAE5),
-              iconColor: const Color(0xFF059669),
-              benefitAmount: '₹3 Lakh Loan at 5%',
-              tags: const ['Central', 'Skill Development', 'Collateral-free'],
-            ),
-          ];
-
+    final schemes = _latestSchemes.take(4).toList();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2291,6 +1791,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
               ),
             ),
         ] else ...[
+          if(schemes.isEmpty)const Text('No published updates available.'),
           ...schemes.map((s) {
             final tags = <_TagItem>[];
             tags.add(_TagItem(
@@ -2449,11 +1950,11 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   // ── Bottom Nav ────────────────────────────────────────────────────────────
   Widget _buildBottomNav() {
     final tabs = [
-      _NavTab('Home', Icons.home_rounded),
-      _NavTab('Schemes', Icons.grid_view_rounded),
-      _NavTab('Documents', Icons.description_outlined),
-      _NavTab('Notifications', Icons.notifications_outlined, badge: _unreadNotificationsCount > 0 ? '$_unreadNotificationsCount' : null),
-      _NavTab('Profile', Icons.person_outline_rounded),
+      _NavTab(label('home'), Icons.home_rounded),
+      _NavTab(label('schemes'), Icons.grid_view_rounded),
+      _NavTab(label('documents'), Icons.description_outlined),
+      _NavTab(label('alerts'), Icons.notifications_outlined, badge: _unreadNotificationsCount > 0 ? '$_unreadNotificationsCount' : null),
+      _NavTab(label('profile'), Icons.person_outline_rounded),
     ];
     return Container(
       decoration: BoxDecoration(
@@ -2469,8 +1970,13 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: List.generate(tabs.length, (i) {
               final active = i == _selectedTab;
-              return GestureDetector(
-                onTap: () => setState(() => _selectedTab = i),
+              return Expanded(child: Semantics(button:true,label:tabs[i].label,child:GestureDetector(
+                onTap: () {
+                  if(i==2){_guide('documents');return;}
+                  if(i==0)_loadPersonalizedEligibility();
+                  if(i==3)_loadNotifications();
+                  setState(()=>_selectedTab=i);
+                },
                 behavior: HitTestBehavior.opaque,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -2495,7 +2001,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                         ],
                       ),
                       const SizedBox(height: 3),
-                      Text(tabs[i].label,
+                      Text(tabs[i].label, maxLines:1,overflow:TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 10, fontWeight: active ? FontWeight.w800 : FontWeight.w500,
                           color: active ? _emerald : const Color(0xFF94A3B8),
@@ -2504,7 +2010,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                     ],
                   ),
                 ),
-              );
+              )));
             }),
           ),
         ),
@@ -2945,13 +2451,7 @@ class _MilestoneTile extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 14),
                   ),
                   onPressed: () {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('Opening: $actionUrl'),
-                        backgroundColor: const Color(0xFF131B2E),
-                        behavior: SnackBarBehavior.floating,
-                      ),
-                    );
+                    openGuide(context,'check',key:milestone['scheme_slug']);
                   },
                   icon: const Icon(Icons.open_in_new_rounded, size: 15),
                   label: Text(
@@ -2970,14 +2470,8 @@ class _MilestoneTile extends StatelessWidget {
             InkWell(
               onTap: () {
                 if (actionUrl != null && actionUrl.isNotEmpty) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text('Opening: $actionUrl'),
-                      backgroundColor: const Color(0xFF131B2E),
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
-                }
+                  openGuide(context,'check',key:milestone['scheme_slug']);
+                } else {openGuide(context,'reminders');}
               },
               borderRadius: const BorderRadius.vertical(bottom: Radius.circular(18)),
               child: Padding(
