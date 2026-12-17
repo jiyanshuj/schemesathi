@@ -1,7 +1,7 @@
 fastapi
 uvicorn
-pydantic[email]
-pymongo
+pydantic[email]>=2
+pymongo>=4.9,<5
 python-dotenv
 requests
 beautifulsoup4
@@ -9,3 +9,6 @@ playwright
 redis
 httpx
 pyjwt[crypto]
+pypdf>=5
+pypdfium2>=5.13,<6
+truststore>=0.10.1,<1

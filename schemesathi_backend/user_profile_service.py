@@ -15,22 +15,18 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 from pydantic import BaseModel, Field
-from pymongo import ASCENDING, MongoClient, ReturnDocument
+from pymongo import ASCENDING, ReturnDocument
 
 from eligibility_engine import CitizenProfile
 
 # --------------------------------------------------------------------------- #
 # Mongo Connection Setup
 # --------------------------------------------------------------------------- #
-MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
-MONGO_DB = os.getenv("MONGO_DB", "SchemeSathi")
-
-client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-db = client[MONGO_DB]
+from database import db
 
 users_collection = db["users"]
 profiles_collection = db["citizen_profiles"]
-legacy_form_collection = db["form_submissions"]
+from form import collection as legacy_form_collection, FormData
 
 # Ensure unique indexes
 try:
@@ -47,7 +43,7 @@ except Exception:
 # --------------------------------------------------------------------------- #
 class UserSyncPayload(BaseModel):
     clerk_user_id: str = Field(description="Unique Clerk user ID, e.g. user_2nK...")
-    email: str = Field(description="User primary email address")
+    email: Optional[str] = None
     full_name: Optional[str] = None
     avatar_url: Optional[str] = None
     provider: Optional[str] = "google"
@@ -84,7 +80,7 @@ class CitizenProfileUpdatePayload(BaseModel):
     caste_certificate_status: Optional[str] = None
     community: Optional[str] = None
     pwd_status: Optional[Union[bool, str]] = None
-    disability_percentage: Optional[float] = None
+    disability_percentage: Optional[float] = Field(None, ge=0, le=100)
     minority_status: Optional[Union[bool, str]] = None
     income_certificate_status: Optional[str] = None
     annual_income: Optional[Union[float, int, str]] = None
@@ -92,6 +88,14 @@ class CitizenProfileUpdatePayload(BaseModel):
     # Step 5: Documents & Custom Scheme Answers
     documents: Optional[List[str]] = None
     scheme_answers: Optional[Dict[str, Any]] = None
+
+    household_size: Optional[int] = Field(None, ge=1)
+    draft: Optional[FormData] = None
+    saved_schemes: Optional[List[str]] = Field(None, max_length=500)
+    recorded_status: Optional[Dict[str, str]] = None
+    reminders_enabled: Optional[bool] = None
+    reminder_dates: Optional[Dict[str, str]] = None
+    notifications_read_at: Optional[datetime] = None
 
     # App Preferences
     language: Optional[str] = None
@@ -148,7 +152,7 @@ class UserProfileService:
           2) Creates new `citizen_profiles` document.
         """
         now = datetime.now(timezone.utc)
-        clean_email = payload.email.strip().lower()
+        clean_email = (payload.email or "").strip().lower() or None
 
         # 1. Upsert users collection
         user_doc = {
@@ -174,20 +178,23 @@ class UserProfileService:
         profile = profiles_collection.find_one({"clerk_user_id": payload.clerk_user_id})
         if not profile and clean_email:
             # Also check if existing profile was created with this email
-            profile = profiles_collection.find_one({"email": clean_email})
+            profile = profiles_collection.find_one({"email": clean_email, "clerk_user_id": None})
             if profile:
                 # Link existing profile with this clerk_user_id
-                profiles_collection.update_one(
-                    {"_id": profile["_id"]},
+                linked = profiles_collection.update_one(
+                    {"_id": profile["_id"], "clerk_user_id": None},
                     {"$set": {"clerk_user_id": payload.clerk_user_id, "updated_at": now}},
                 )
+
+                if not linked.matched_count:
+                    profile = None
 
         if not profile:
             # Check for legacy submission by email to migrate
             legacy_doc = legacy_form_collection.find_one(
-                {"email": clean_email},
+                {"email": clean_email, "clerk_user_id": None},
                 sort=[("created_at", -1)],
-            )
+            ) if clean_email else None
 
             new_profile: Dict[str, Any] = {
                 "clerk_user_id": payload.clerk_user_id,
@@ -219,10 +226,10 @@ class UserProfileService:
 
             profiles_collection.update_one(
                 {"clerk_user_id": payload.clerk_user_id},
-                {"$set": new_profile},
+                {"$setOnInsert": new_profile},
                 upsert=True,
             )
-            profile = new_profile
+            profile = profiles_collection.find_one({"clerk_user_id": payload.clerk_user_id})
 
         # Return combined status
         profile_data = dict(profile)
@@ -261,7 +268,7 @@ class UserProfileService:
             return None
 
         doc = profiles_collection.find_one(query)
-        if not doc and email:
+        if not doc and email and not clerk_user_id:
             # Fallback to legacy form collection
             legacy = legacy_form_collection.find_one({"email": email.strip().lower()}, sort=[("created_at", -1)])
             if legacy:
@@ -292,6 +299,16 @@ class UserProfileService:
             raise ValueError("Either clerk_user_id or email must be provided to update profile.")
 
         update_dict = payload.model_dump(exclude_none=True)
+        for field in ("scheme_answers", "recorded_status", "reminder_dates"):
+            values = update_dict.get(field, {})
+            if len(values) > 500 or any(not k or "." in k or "$" in k or len(k) > 256
+                    or isinstance(v, (list, dict)) or len(str(v)) > 500 for k, v in values.items()):
+                raise ValueError("Invalid profile answers")
+        from datetime import date
+        for day in update_dict.get("reminder_dates", {}).values():
+            date.fromisoformat(day)
+        if "notifications_read_at" in update_dict:
+            update_dict["notifications_read_at"] = now
         # Remove query keys from update dict
         update_dict.pop("clerk_user_id", None)
         if "email" in update_dict and not payload.clerk_user_id:
@@ -303,9 +320,13 @@ class UserProfileService:
         scheme_answers_update = update_dict.pop("scheme_answers", None)
 
         set_payload = {**update_dict}
+        unset = {}
         if scheme_answers_update:
             for k, v in scheme_answers_update.items():
-                set_payload[f"scheme_answers.{k}"] = v
+                if v is None:
+                    unset[f"scheme_answers.{k}"] = ""
+                else:
+                    set_payload[f"scheme_answers.{k}"] = v
 
         # Fetch current to recompute completion percentage
         current = profiles_collection.find_one(query) or {}
@@ -328,6 +349,7 @@ class UserProfileService:
             query,
             {
                 "$set": set_payload,
+                **({"$unset": unset} if unset else {}),
                 "$setOnInsert": {"created_at": now},
             },
             upsert=True,
@@ -343,6 +365,7 @@ class UserProfileService:
     def to_engine_profile(cls, profile_dict: Dict[str, Any]) -> CitizenProfile:
         """Adapts a citizen_profiles document into the engine's CitizenProfile model."""
         return CitizenProfile(
+            household_size=profile_dict.get("household_size"),
             full_name=profile_dict.get("full_name"),
             email=profile_dict.get("email"),
             dob=profile_dict.get("dob"),

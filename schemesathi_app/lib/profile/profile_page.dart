@@ -1,3 +1,4 @@
+import '../schemes/guidance.dart';
 import 'package:flutter/material.dart';
 
 import '../auth/auth.dart';
@@ -45,9 +46,14 @@ class SchemeSathiProfilePage extends StatelessWidget {
             )
           : null,
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-          child: ProfileContentView(userName: userName),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 960),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+              child: ProfileContentView(userName: userName),
+            ),
+          ),
         ),
       ),
     );
@@ -127,7 +133,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
     final auth = ClerkAuthService.instance;
     final email = auth.userEmail;
     final clerkUid = auth.clerkUserId;
-    if ((email != null && email.isNotEmpty) || (clerkUid != null && clerkUid.isNotEmpty)) {
+    {
       try {
         final profile = await FormService.instance.fetchFullProfile(
           clerkUserId: clerkUid,
@@ -147,35 +153,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
     }
   }
 
-  int _calculateCompletionPercentage() {
-    if (_citizenProfile == null) return 30; // base registered
-    int filled = 0;
-    const keyFields = [
-      'full_name',
-      'dob',
-      'gender',
-      'state',
-      'district',
-      'occupation',
-      'study_level',
-      'social_category',
-      'caste_certificate_status',
-      'income_certificate_status',
-    ];
-    for (final k in keyFields) {
-      final val = _citizenProfile![k];
-      if (val != null && val.toString().trim().isNotEmpty) {
-        filled++;
-      }
-    }
-    final docs = _citizenProfile!['documents'];
-    if (docs is List && docs.isNotEmpty) {
-      filled += 2;
-    }
-    final total = keyFields.length + 2;
-    final pct = ((filled / total) * 100).round();
-    return pct.clamp(10, 100);
-  }
+  int _calculateCompletionPercentage()=>_citizenProfile?['profile_completion_percentage']??0;
 
   void _navigateToForm() async {
     final auth = ClerkAuthService.instance;
@@ -350,209 +328,6 @@ class _ProfileContentViewState extends State<ProfileContentView> {
     );
   }
 
-  void _showRemindersModal() {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => DraggableScrollableSheet(
-        initialChildSize: 0.85,
-        minChildSize: 0.5,
-        maxChildSize: 0.95,
-        expand: false,
-        builder: (_, controller) => Container(
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-          ),
-          child: Column(
-            children: [
-              const SizedBox(height: 10),
-              Container(
-                width: 44,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: const Color(0xFFE2E8F0),
-                  borderRadius: BorderRadius.circular(99),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
-                child: Row(
-                  children: [
-                    const Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'My Reminders & Milestones',
-                            style: TextStyle(
-                              fontFamily: 'Plus Jakarta Sans',
-                              fontSize: 18,
-                              fontWeight: FontWeight.w800,
-                              color: Color(0xFF0F172A),
-                            ),
-                          ),
-                          SizedBox(height: 2),
-                          Text(
-                            'Upcoming documents & schemes based on your profile',
-                            style: TextStyle(
-                              fontFamily: 'Plus Jakarta Sans',
-                              fontSize: 12,
-                              color: Color(0xFF64748B),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    GestureDetector(
-                      onTap: () => Navigator.pop(context),
-                      child: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF1F5F9),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: const Icon(Icons.close_rounded, size: 18, color: Color(0xFF64748B)),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1, color: Color(0xFFF1F5F9)),
-              Expanded(
-                child: _milestones.isEmpty
-                    ? const Center(
-                        child: Text(
-                          'No pending reminders! Everything is up to date.',
-                          style: TextStyle(
-                            fontFamily: 'Plus Jakarta Sans',
-                            fontSize: 13,
-                            color: Color(0xFF64748B),
-                          ),
-                        ),
-                      )
-                    : ListView.builder(
-                        controller: controller,
-                        padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
-                        itemCount: _milestones.length,
-                        itemBuilder: (_, i) {
-                          final m = _milestones[i];
-                          final title = m['title']?.toString() ?? '';
-                          final subtitle = m['subtitle']?.toString() ?? '';
-                          final actionLabel = m['action_label']?.toString() ?? 'Learn More';
-                          final actionUrl = m['action_url']?.toString();
-                          final priority = m['priority']?.toString() ?? 'soon';
-
-                          final isUrgent = priority == 'urgent';
-
-                          return Container(
-                            margin: const EdgeInsets.only(bottom: 12),
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(
-                                color: isUrgent ? const Color(0xFFFECACA) : const Color(0xFFF1F5F9),
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.03),
-                                  blurRadius: 8,
-                                  offset: const Offset(0, 2),
-                                ),
-                              ],
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                      decoration: BoxDecoration(
-                                        color: isUrgent ? const Color(0xFFFEE2E2) : const Color(0xFFEFF6FF),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Text(
-                                        isUrgent ? 'Action Needed' : 'Upcoming',
-                                        style: TextStyle(
-                                          fontFamily: 'Plus Jakarta Sans',
-                                          fontSize: 10,
-                                          fontWeight: FontWeight.w700,
-                                          color: isUrgent ? const Color(0xFFDC2626) : const Color(0xFF2563EB),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  title,
-                                  style: const TextStyle(
-                                    fontFamily: 'Plus Jakarta Sans',
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w700,
-                                    color: Color(0xFF0F172A),
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  subtitle,
-                                  style: const TextStyle(
-                                    fontFamily: 'Plus Jakarta Sans',
-                                    fontSize: 11.5,
-                                    color: Color(0xFF64748B),
-                                    height: 1.4,
-                                  ),
-                                ),
-                                if (actionUrl != null && actionUrl.isNotEmpty) ...[
-                                  const SizedBox(height: 10),
-                                  InkWell(
-                                    onTap: () {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(
-                                          content: Text('Opening: $actionUrl'),
-                                          backgroundColor: const Color(0xFF131B2E),
-                                          behavior: SnackBarBehavior.floating,
-                                        ),
-                                      );
-                                    },
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          actionLabel,
-                                          style: const TextStyle(
-                                            fontFamily: 'Plus Jakarta Sans',
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w700,
-                                            color: Color(0xFF2563EB),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 4),
-                                        const Icon(
-                                          Icons.arrow_forward_rounded,
-                                          size: 14,
-                                          color: Color(0xFF2563EB),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          );
-                        },
-                      ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   void _handleLogout() async {
     final confirm = await showDialog<bool>(
       context: context,
@@ -566,7 +341,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
           ),
         ),
         content: const Text(
-          'Are you sure you want to log out of SchemeSathi?',
+          'Log out? A guest profile cannot be reopened after its session is cleared.',
           style: TextStyle(fontFamily: 'Plus Jakarta Sans'),
         ),
         actions: [
@@ -589,7 +364,8 @@ class _ProfileContentViewState extends State<ProfileContentView> {
 
     if (confirm == true && mounted) {
       try {
-        await ClerkAuthService.instance.signOut(context);
+        await FormService.clearSession();
+        if (mounted) await ClerkAuthService.instance.signOut(context);
       } catch (e) {
         debugPrint('[Profile] Logout error: $e');
       }
@@ -648,14 +424,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                   size: 22,
                   color: ProfileDesignTokens.onSurface,
                 ),
-                onPressed: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Settings opened'),
-                      duration: Duration(seconds: 1),
-                    ),
-                  );
-                },
+                onPressed: _showLanguagePicker,
               ),
             ),
           ],
@@ -880,14 +649,78 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                const Text(
-                  'Add more details to get better recommendations',
-                  style: TextStyle(
-                    fontFamily: 'Plus Jakarta Sans',
-                    fontSize: 12,
-                    fontWeight: FontWeight.w400,
-                    color: ProfileDesignTokens.onSurfaceVariant,
-                  ),
+                Builder(
+                  builder: (context) {
+                    final rawMissing = _citizenProfile?['missing_core_fields'];
+                    final missingFields = rawMissing is List
+                        ? rawMissing
+                            .map((f) => f
+                                .toString()
+                                .split('_')
+                                .where((w) => w.isNotEmpty)
+                                .map((w) => '${w[0].toUpperCase()}${w.substring(1)}')
+                                .join(' '))
+                            .toList()
+                        : <String>[];
+                    if (missingFields.isEmpty) {
+                      return Text(
+                        completionPct >= 100
+                            ? 'All core eligibility fields completed'
+                            : 'Add more details to get better recommendations',
+                        style: TextStyle(
+                          fontFamily: 'Plus Jakarta Sans',
+                          fontSize: 12,
+                          fontWeight: completionPct >= 100 ? FontWeight.w600 : FontWeight.w400,
+                          color: completionPct >= 100
+                              ? ProfileDesignTokens.tertiary
+                              : ProfileDesignTokens.onSurfaceVariant,
+                        ),
+                      );
+                    }
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Missing for full matches (${missingFields.length}):',
+                          style: const TextStyle(
+                            fontFamily: 'Plus Jakarta Sans',
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: ProfileDesignTokens.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: missingFields
+                              .take(5)
+                              .map(
+                                (label) => Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: ProfileDesignTokens.surfaceContainerHigh,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    label,
+                                    style: const TextStyle(
+                                      fontFamily: 'Plus Jakarta Sans',
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: ProfileDesignTokens.primary,
+                                    ),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ],
             ),
@@ -915,13 +748,18 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 icon: Icons.description_outlined,
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.tertiary,
-                title: 'My Documents',
-                subtitle: 'Track your document readiness',
-                onTap: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Opening My Documents...'), duration: Duration(seconds: 1)),
-                  );
-                },
+                title: label('documents'),
+                subtitle: 'Track self-reported readiness',
+                onTap: () => openGuide(context, 'documents'),
+              ),
+              _buildDivider(),
+              _buildMenuItem(
+                icon: Icons.bookmark_outline,
+                iconBg: ProfileDesignTokens.surfaceContainerHigh,
+                iconColor: ProfileDesignTokens.tertiary,
+                title: label('saved'),
+                subtitle: 'Your bookmarks and status',
+                onTap: () => openGuide(context, 'saved'),
               ),
               _buildDivider(),
               _buildMenuItem(
@@ -929,8 +767,8 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.tertiary,
                 title: 'My Schemes',
-                subtitle: 'View applied & eligible schemes',
-                trailingBadge: 'Eligible',
+                subtitle: 'Review matches and missing answers',
+                trailingBadge: 'Check',
                 onTap: () {
                   if (widget.onOpenMySchemes != null) {
                     widget.onOpenMySchemes!();
@@ -955,12 +793,17 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 trailingBadge: _milestones.isNotEmpty ? '${_milestones.length}' : null,
                 trailingColor: ProfileDesignTokens.secondary,
                 onTap: () {
-                  if (widget.onOpenReminders != null) {
-                    widget.onOpenReminders!();
-                  } else {
-                    _showRemindersModal();
-                  }
+                  openGuide(context,'reminders').then((_){if(mounted)_fetchReminders();});
                 },
+              ),
+              _buildDivider(),
+              _buildMenuItem(
+                icon: Icons.history_rounded,
+                iconBg: ProfileDesignTokens.surfaceContainerHigh,
+                iconColor: ProfileDesignTokens.primary,
+                title: label('submissions'),
+                subtitle: 'View past citizen profile snapshots',
+                onTap: () => openGuide(context, 'submissions'),
               ),
             ],
           ),
@@ -1026,11 +869,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.onSurfaceVariant,
                 title: 'Help & Support',
-                onTap: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Opening Help & Support...'), duration: Duration(seconds: 1)),
-                  );
-                },
+                onTap: ()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>const AuthHelpScreen())),
               ),
               _buildDivider(),
               _buildMenuItem(

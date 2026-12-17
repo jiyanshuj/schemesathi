@@ -2,18 +2,10 @@ import os
 from datetime import datetime, timezone
 from typing import Optional
 
-from dotenv import load_dotenv
-from pydantic import BaseModel, Field
-from pymongo import MongoClient
+from database import client, MONGO_DB
+from pydantic import BaseModel, Field, EmailStr
 
-load_dotenv()
-
-MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
-DB_NAME = os.getenv("DB_NAME", "flutter_app")
-COLLECTION_NAME = os.getenv("COLLECTION_NAME", "form_submissions")
-
-client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-collection = client[DB_NAME][COLLECTION_NAME]
+collection = client[os.getenv("DB_NAME", MONGO_DB)][os.getenv("COLLECTION_NAME", "form_submissions")]
 
 
 class FormData(BaseModel):
@@ -51,6 +43,7 @@ class FormData(BaseModel):
     # Step 5: Documents
     documents: Optional[list[str]] = Field(default=[])
 
+    household_size: Optional[int] = Field(None, ge=1)
     # Legacy fields
     annual_income: Optional[str] = Field(default=None, max_length=100)
     tenth_board: Optional[str] = Field(default=None, max_length=100)
@@ -62,7 +55,7 @@ class FormData(BaseModel):
 
     # Legacy / optional fields for backward compatibility
     name: Optional[str] = Field(default=None, max_length=100)
-    email: Optional[str] = Field(default=None, max_length=200)
+    email: Optional[EmailStr] = None
     clerk_user_id: Optional[str] = Field(default=None, max_length=150)
     phone: Optional[str] = Field(default=None, max_length=20)
     message: Optional[str] = Field(default=None, max_length=1000)
@@ -76,6 +69,10 @@ def save_form(data: FormData) -> dict:
 
     now = datetime.now(timezone.utc)
     document["updated_at"] = now
+    if "household_size" in data.model_fields_set:
+        document["household_size"] = data.household_size
+    document["submitted"] = True
+    document["draft"] = {}
     display_name = data.full_name or data.name or "Citizen"
 
     # 1. Update citizen_profiles as single authoritative source of truth

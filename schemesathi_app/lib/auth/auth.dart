@@ -14,9 +14,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../citizen_form/app_preferences.dart';
 import '../citizen_form/form_service.dart';
 import '../citizen_form/form.dart';
+import '../schemes/scheme_service.dart';
 
 // ============================================================================
 // SchemeSathi - single-file auth module (Clerk, Google-only sign-in).
@@ -26,27 +28,6 @@ import '../citizen_form/form.dart';
 // ---------------------------------------------------------------------------
 // clerk_config
 // ---------------------------------------------------------------------------
-/// TEST-ONLY hardcoded Clerk config.
-///
-/// Before deployment: supply the key via `.env` (CLERK_PUBLISHABLE_KEY=...)
-/// or `--dart-define=CLERK_PUBLISHABLE_KEY=...`.
-///
-/// Only the PUBLISHABLE key belongs in client app code. Never put the secret key
-/// (sk_...) in a Flutter app.
-class ClerkConfig {
-  ClerkConfig._();
-
-  // Fallback test key if neither .env nor dart-define is provided
-  static const String publishableKey = String.fromEnvironment(
-    'CLERK_PUBLISHABLE_KEY',
-    defaultValue: 'pk_test_ZmxleGlibGUtaGF3ay04NjM5LmNsZXJrLmFjY291bnRzLmRldiQ',
-  );
-
-  // Informational (not required by the SDK; it derives this from the key).
-  static const String frontendApiUrl =
-      'https://flexible-hawk-8639.clerk.accounts.dev';
-}
-
 // ---------------------------------------------------------------------------
 // app_theme
 // ---------------------------------------------------------------------------
@@ -275,7 +256,6 @@ class _NoopClerkFileCache implements ClerkFileCache {
 /// The publishable key is read (in this order) from:
 ///   1. `--dart-define=CLERK_PUBLISHABLE_KEY=pk_test_...`
 ///   2. the `.env` asset (`CLERK_PUBLISHABLE_KEY=pk_test_...`)
-///   3. the hardcoded test key in clerk_config.dart
 class ClerkAuthService extends ChangeNotifier {
   ClerkAuthService._();
 
@@ -297,7 +277,8 @@ class ClerkAuthService extends ChangeNotifier {
 
   // Global AppLinks instance and stream controller for deep-links
   final AppLinks _appLinks = AppLinks();
-  final StreamController<Uri> _deepLinkController = StreamController<Uri>.broadcast();
+  final StreamController<Uri> _deepLinkController =
+      StreamController<Uri>.broadcast();
   ClerkAuthState? _lastAuthState;
 
   bool get isInitialized => _isInitialized;
@@ -307,6 +288,15 @@ class ClerkAuthService extends ChangeNotifier {
   String? get userEmail => _userEmail;
   String? get clerkUserId => _clerkUserId;
   String? get sessionToken => _sessionToken;
+
+  Future<String> currentToken() async {
+    final jwt = (await _lastAuthState?.sessionToken())?.jwt;
+    if (jwt == null || jwt.isEmpty) {
+      throw StateError('Sign in again to access this profile.');
+    }
+    return jwt;
+  }
+
   String? get errorMessage => _errorMessage;
   String get publishableKey => _publishableKey;
 
@@ -329,16 +319,10 @@ class ClerkAuthService extends ChangeNotifier {
   Future<void> initialize() async {
     if (_isInitialized) return;
 
-    var key = _definedKey.trim();
-    if (key.isEmpty) {
-      try {
-        await dotenv.load(fileName: '.env', isOptional: true);
-        key = dotenv.maybeGet('CLERK_PUBLISHABLE_KEY')?.trim() ?? '';
-      } catch (e) {
-        debugPrint('[ClerkAuthService] .env not loaded: $e');
-      }
-    }
-    if (key.isEmpty) key = ClerkConfig.publishableKey.trim();
+    await dotenv.load(fileName: '.env', isOptional: true);
+    final key = _definedKey.isNotEmpty
+        ? _definedKey
+        : dotenv.maybeGet('CLERK_PUBLISHABLE_KEY')?.trim() ?? '';
     _publishableKey = key.replaceAll('"', '').replaceAll("'", '');
 
     if (!hasValidPublishableKey) {
@@ -351,7 +335,6 @@ class ClerkAuthService extends ChangeNotifier {
     // Set up global deep link listener for incoming OAuth redirects on Android
     if (!kIsWeb) {
       _appLinks.uriLinkStream.listen((uri) async {
-        debugPrint('[ClerkAuthService] Deep link received: $uri');
         _deepLinkController.add(uri);
 
         if (_lastAuthState != null) {
@@ -360,31 +343,31 @@ class ClerkAuthService extends ChangeNotifier {
             await _lastAuthState!.refreshClient();
             _applyClerkState(_lastAuthState!);
             notifyListeners();
-          } catch (e) {
-            debugPrint('[ClerkAuthService] parseDeepLink error on linkStream: $e');
+          } catch (_) {
+            // Avoid logging OAuth URLs or identity details.
           }
         }
       });
 
       // Handle cold start initial deep link if app was launched via link
-      _appLinks.getInitialLink().then((uri) async {
-        if (uri != null) {
-          debugPrint('[ClerkAuthService] Cold start initial link: $uri');
-          _deepLinkController.add(uri);
-          if (_lastAuthState != null) {
-            try {
-              await _lastAuthState!.parseDeepLink(uri);
-              await _lastAuthState!.refreshClient();
-              _applyClerkState(_lastAuthState!);
-              notifyListeners();
-            } catch (e) {
-              debugPrint('[ClerkAuthService] parseDeepLink error on cold start: $e');
+      _appLinks
+          .getInitialLink()
+          .then((uri) async {
+            if (uri != null) {
+              _deepLinkController.add(uri);
+              if (_lastAuthState != null) {
+                try {
+                  await _lastAuthState!.parseDeepLink(uri);
+                  await _lastAuthState!.refreshClient();
+                  _applyClerkState(_lastAuthState!);
+                  notifyListeners();
+                } catch (_) {
+                  // Avoid logging OAuth URLs or identity details.
+                }
+              }
             }
-          }
-        }
-      }).catchError((err) {
-        debugPrint('[ClerkAuthService] getInitialLink error: $err');
-      });
+          })
+          .catchError((_) {});
     }
 
     _isInitialized = true;
@@ -403,7 +386,7 @@ class ClerkAuthService extends ChangeNotifier {
       redirectionGenerator: kIsWeb
           ? null
           : (BuildContext context, clerk.Strategy strategy) =>
-              Uri.parse('schemesathi://auth/callback'),
+                Uri.parse('schemesathi://auth/callback'),
     );
   }
 
@@ -418,30 +401,24 @@ class ClerkAuthService extends ChangeNotifier {
       authState = ClerkAuth.of(context, listen: false);
       _lastAuthState = authState;
     } catch (e) {
-      debugPrint('[ClerkAuthService] syncUser: could not get authState: $e');
       return;
     }
 
     // Web: parse redirect URI query params (no-op if clerk_flutter doesn't support web)
     if (kIsWeb && Uri.base.queryParameters.isNotEmpty) {
       try {
-        debugPrint('[ClerkAuthService] Parsing web OAuth redirect URI: ${Uri.base}');
-        final parsed = await authState.parseDeepLink(Uri.base);
-        debugPrint('[ClerkAuthService] OAuth callback parsed: $parsed');
-        debugPrint('[ClerkAuthService] Callback URL: ${Uri.base}');
-      } catch (e) {
-        debugPrint('[ClerkAuthService] parseDeepLink error: $e');
+        await authState.parseDeepLink(Uri.base);
+      } catch (_) {
+        // Avoid logging OAuth URLs or identity details.
       }
     }
 
     // Android: parse the schemesathi://auth/callback deep-link from app_links
     if (!kIsWeb && deepLink != null) {
       try {
-        debugPrint('[ClerkAuthService] Parsing Android deep-link: $deepLink');
-        final parsed = await authState.parseDeepLink(deepLink);
-        debugPrint('[ClerkAuthService] Android deep-link parsed: $parsed');
-      } catch (e) {
-        debugPrint('[ClerkAuthService] Android parseDeepLink error: $e');
+        await authState.parseDeepLink(deepLink);
+      } catch (_) {
+        // Avoid logging OAuth URLs or identity details.
       }
     }
 
@@ -470,16 +447,14 @@ class ClerkAuthService extends ChangeNotifier {
 
         // If signed in, success — break out and notify
         if (_isSignedIn) {
-          debugPrint('[ClerkAuthService] syncUser signed in on attempt ${attempt + 1}: $_userEmail');
           notifyListeners();
           return;
         }
-      } catch (e) {
-        debugPrint('[ClerkAuthService] syncUser attempt ${attempt + 1} error: $e');
+      } catch (_) {
+        // Avoid logging OAuth URLs or identity details.
       }
     }
 
-    debugPrint('[ClerkAuthService] syncUser exhausted retries, email still null');
     notifyListeners();
   }
 
@@ -508,7 +483,6 @@ class ClerkAuthService extends ChangeNotifier {
         context,
         clerk.Strategy.oauthGoogle,
         onError: (clerk.ClerkError error) {
-          debugPrint('[ClerkAuthService] SSO error: ${error.message} (${error.code})');
           _errorMessage = error.message;
         },
       );
@@ -521,8 +495,8 @@ class ClerkAuthService extends ChangeNotifier {
         }
         try {
           await authState.refreshClient();
-        } catch (re) {
-          debugPrint('[ClerkAuthService] refreshClient error: $re');
+        } catch (_) {
+          // Avoid logging OAuth URLs or identity details.
         }
         _applyClerkState(authState);
         if (_userEmail != null && _userEmail!.isNotEmpty) {
@@ -530,14 +504,8 @@ class ClerkAuthService extends ChangeNotifier {
         }
       }
 
-      debugPrint(
-        '[ClerkAuthService] Sign-in cycle checked. Email: $_userEmail, Name: $_userName, SignedIn: $_isSignedIn',
-      );
-      _setLoading(false);
-      notifyListeners();
       return _isSignedIn;
     } catch (e) {
-      debugPrint('[ClerkAuthService] Google sign-in failed: $e');
       _errorMessage = e.toString();
       _setLoading(false);
       return false;
@@ -550,15 +518,17 @@ class ClerkAuthService extends ChangeNotifier {
       if (!kIsWeb && hasValidPublishableKey) {
         await ClerkAuth.of(context, listen: false).signOut();
       }
-    } catch (e) {
-      debugPrint('[ClerkAuthService] Sign-out error: $e');
+    } catch (_) {
+      // Avoid logging OAuth URLs or identity details.
     } finally {
       // Clear local completed profile flags on sign out so new sign in can re-evaluate
       try {
         final prefs = await SharedPreferences.getInstance();
         await prefs.remove('profile_completed_general');
         if (_userEmail != null) {
-          await prefs.remove('profile_completed_${_userEmail!.trim().toLowerCase()}');
+          await prefs.remove(
+            'profile_completed_${_userEmail!.trim().toLowerCase()}',
+          );
         }
       } catch (_) {}
 
@@ -607,11 +577,14 @@ class ClerkAuthService extends ChangeNotifier {
 
     // Try extracting current session token asynchronously
     try {
-      authState.sessionToken().then((tokenObj) {
-        if (tokenObj.jwt.isNotEmpty) {
-          _sessionToken = tokenObj.jwt;
-        }
-      }).catchError((_) {});
+      authState
+          .sessionToken()
+          .then((tokenObj) {
+            if (tokenObj.jwt.isNotEmpty) {
+              _sessionToken = tokenObj.jwt;
+            }
+          })
+          .catchError((_) {});
     } catch (_) {}
 
     // If activeSession exists, user IS signed in
@@ -628,7 +601,6 @@ class ClerkAuthService extends ChangeNotifier {
         if (id != null && id.contains('@')) {
           _userEmail = id.trim();
           _isSignedIn = true;
-          debugPrint('[ClerkAuthService] Email from session identifier: $_userEmail');
         }
         final pubFirst = pubData?.firstName;
         if (pubFirst != null && pubFirst.isNotEmpty) {
@@ -648,7 +620,6 @@ class ClerkAuthService extends ChangeNotifier {
             if (e.isNotEmpty) {
               _userEmail = e;
               _isSignedIn = true;
-              debugPrint('[ClerkAuthService] Email from first session emailAddresses: $_userEmail');
             }
           }
         }
@@ -661,14 +632,16 @@ class ClerkAuthService extends ChangeNotifier {
 
     // If user is authenticated, trigger asynchronous sync with backend MongoDB
     if (_isSignedIn && _clerkUserId != null && _userEmail != null) {
-      FormService.instance.syncClerkUser(
-        clerkUserId: _clerkUserId!,
-        email: _userEmail!,
-        fullName: _userName,
-      ).then((_) {}).catchError((err) {
-        debugPrint('[ClerkAuthService] syncClerkUser backend background sync failed: $err');
-        return null;
-      });
+      FormService.instance
+          .syncClerkUser(
+            clerkUserId: _clerkUserId!,
+            email: _userEmail!,
+            fullName: _userName,
+          )
+          .then((_) {})
+          .catchError((err) {
+            return null;
+          });
     }
   }
 
@@ -1344,7 +1317,6 @@ class _AuthHelpScreenState extends State<AuthHelpScreen> {
   final IconData _btnIcon = Icons.arrow_forward_rounded;
   final Color _btnBgColor = AppColors.primaryContainer;
 
-
   @override
   Widget build(BuildContext context) {
     return ResponsiveScaffold(
@@ -1637,29 +1609,43 @@ class _AuthHelpScreenState extends State<AuthHelpScreen> {
                               setState(() => _isConnecting = true);
                               try {
                                 final authService = ClerkAuthService.instance;
-                                final success = await authService.signInWithGoogle(context);
+                                final success = await authService
+                                    .signInWithGoogle(context);
                                 if (!context.mounted) return;
                                 if (success || authService.isSignedIn) {
                                   final email = authService.userEmail;
                                   final name = authService.userName;
                                   bool hasProfile = false;
                                   if (email != null && email.isNotEmpty) {
-                                    hasProfile = await FormService.instance.checkProfile(email);
+                                    hasProfile = await FormService.instance
+                                        .checkProfile(email);
                                   } else {
-                                    hasProfile = await FormService.instance.isProfileCompletedLocally();
+                                    hasProfile = await FormService.instance
+                                        .isProfileCompletedLocally();
                                   }
                                   if (!context.mounted) return;
                                   if (hasProfile) {
-                                    Navigator.of(context).pushNamedAndRemoveUntil('/home', (_) => false, arguments: name);
+                                    Navigator.of(context)
+                                        .pushNamedAndRemoveUntil(
+                                          '/home',
+                                          (_) => false,
+                                          arguments: name,
+                                        );
                                   } else {
                                     Navigator.of(context).pushAndRemoveUntil(
-                                      MaterialPageRoute(builder: (_) => CitizenProfileSetupPage(initialEmail: email)),
+                                      MaterialPageRoute(
+                                        builder: (_) => CitizenProfileSetupPage(
+                                          initialEmail: email,
+                                        ),
+                                      ),
                                       (_) => false,
                                     );
                                   }
                                 }
                               } finally {
-                                if (mounted) setState(() => _isConnecting = false);
+                                if (mounted) {
+                                  setState(() => _isConnecting = false);
+                                }
                               }
                             },
                       borderRadius: BorderRadius.circular(14),
@@ -1944,11 +1930,13 @@ class AuthScreen extends StatefulWidget {
 class _AuthScreenState extends State<AuthScreen> {
   bool _isHindi = false;
   bool _isRedirecting = false;
+  int? _publishedCount;
 
   @override
   void initState() {
     super.initState();
     ClerkAuthService.instance.addListener(_onAuthStateChanged);
+    _loadPublishedCount();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (mounted) {
         await ClerkAuthService.instance.syncUser(context);
@@ -1957,6 +1945,15 @@ class _AuthScreenState extends State<AuthScreen> {
         }
       }
     });
+  }
+
+  Future<void> _loadPublishedCount() async {
+    try {
+      final count = await SchemeService.instance.fetchSchemeCount();
+      if (mounted && count != null && count > 0) {
+        setState(() => _publishedCount = count);
+      }
+    } catch (_) {}
   }
 
   @override
@@ -2001,19 +1998,20 @@ class _AuthScreenState extends State<AuthScreen> {
 
     if (hasProfile) {
       // Returning user: go straight to home dashboard
-      Navigator.of(context).pushNamedAndRemoveUntil(
-        '/home',
-        (_) => false,
-        arguments: name,
-      );
+      Navigator.of(context)
+          .pushNamedAndRemoveUntil('/home', (_) => false, arguments: name);
     } else {
       // First-time user: show form setup
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(
-          builder: (_) => CitizenProfileSetupPage(initialEmail: email),
-        ),
-        (_) => false,
-      );
+      Navigator.of(context)
+          .pushNamedAndRemoveUntil('/form', (_) => false, arguments: email);
+    }
+  }
+
+  void _handleSignInTap() {
+    if (kIsWeb || !ClerkAuthService.instance.hasValidPublishableKey) {
+      Navigator.pushNamed(context, '/login');
+    } else {
+      _navigateToLogin();
     }
   }
 
@@ -2058,20 +2056,19 @@ class _AuthScreenState extends State<AuthScreen> {
       email: auth.userEmail,
       clerkUserId: auth.clerkUserId,
     );
+    if (!mounted) return;
     setState(() {
       _isHindi = target == 'हिन्दी';
     });
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            _isHindi ? 'हिंदी सक्रिय (Hindi Active)' : 'English Active',
-          ),
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 1),
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          _isHindi ? 'हिंदी सक्रिय (Hindi Active)' : 'English Active',
         ),
-      );
-    }
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 1),
+      ),
+    );
   }
 
   @override
@@ -2294,7 +2291,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
             // Quick Sign In Link
             TextButton(
-              onPressed: _navigateToLogin,
+              onPressed: _handleSignInTap,
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
                 minimumSize: Size.zero,
@@ -2452,7 +2449,7 @@ class _AuthScreenState extends State<AuthScreen> {
                                 ),
                               ),
                               Text(
-                                '₹6,000/yr',
+                                'Up to ₹6,000/yr',
                                 style: TextStyle(
                                   fontFamily: 'Plus Jakarta Sans',
                                   fontSize: 11,
@@ -2504,7 +2501,7 @@ class _AuthScreenState extends State<AuthScreen> {
                           ),
                           const SizedBox(width: 5),
                           const Text(
-                            'Beti Padhao',
+                            'Beti Bachao',
                             style: TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 10.5,
@@ -2518,7 +2515,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                 ),
 
-                // Floating Entitlement Pill 3: Mudra Subsidy (Bottom Left)
+                // Floating Entitlement Pill 3: PMMY Mudra Loans (Bottom Left)
                 Positioned(
                   bottom: 12,
                   left: 10,
@@ -2550,7 +2547,7 @@ class _AuthScreenState extends State<AuthScreen> {
                           ),
                           SizedBox(width: 5),
                           Text(
-                            'Mudra Subsidy',
+                            'PMMY Mudra Loans',
                             style: TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 10.5,
@@ -2639,7 +2636,7 @@ class _AuthScreenState extends State<AuthScreen> {
           ),
           const SizedBox(height: 8),
 
-          // Real-time Verified Counter Pill
+          // Live Published Counter / Guidance Pill
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
             decoration: BoxDecoration(
@@ -2663,23 +2660,36 @@ class _AuthScreenState extends State<AuthScreen> {
                   child: RichText(
                     overflow: TextOverflow.ellipsis,
                     maxLines: 1,
-                    text: const TextSpan(
-                      style: TextStyle(
+                    text: TextSpan(
+                      style: const TextStyle(
                         fontFamily: 'Plus Jakarta Sans',
                         fontSize: 12,
                         fontWeight: FontWeight.w500,
                         color: Color(0xFF131B2E),
                       ),
-                      children: [
-                        TextSpan(
-                          text: '3,240+ ',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF3525CD),
-                          ),
-                        ),
-                        TextSpan(text: 'Schemes Verified for FY 2025'),
-                      ],
+                      children: _publishedCount != null
+                          ? [
+                              TextSpan(
+                                text: '$_publishedCount+ ',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFF3525CD),
+                                ),
+                              ),
+                              const TextSpan(
+                                text: 'Published Listings · Reviewed Rules',
+                              ),
+                            ]
+                          : const [
+                              TextSpan(
+                                text: 'Published ',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFF3525CD),
+                                ),
+                              ),
+                              TextSpan(text: 'listings & reviewed rules'),
+                            ],
                     ),
                   ),
                 ),
@@ -2740,7 +2750,7 @@ class _AuthScreenState extends State<AuthScreen> {
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 8),
           child: Text(
-            "India's first citizen-friendly AI platform. Uncover eligible welfare, scholarships, and grants tailored to your family within 60 seconds.",
+            "India's citizen-friendly platform. Explore reviewed schemes, check eligible welfare, scholarships, and grants, and see required documents.",
             textAlign: TextAlign.center,
             style: TextStyle(
               fontFamily: 'Plus Jakarta Sans',
@@ -2768,7 +2778,9 @@ class _AuthScreenState extends State<AuthScreen> {
             return Material(
               color: Colors.transparent,
               child: InkWell(
-                onTap: _navigateToLogin,
+                onTap: (kIsWeb || !ClerkAuthService.instance.hasValidPublishableKey)
+                    ? _handleGuestExplore
+                    : _navigateToLogin,
                 borderRadius: BorderRadius.circular(16),
                 child: Container(
                   width: double.infinity,
@@ -2855,7 +2867,7 @@ class _AuthScreenState extends State<AuthScreen> {
         Material(
           color: Colors.transparent,
           child: InkWell(
-            onTap: _handleGuestExplore,
+            onTap: () => Navigator.pushNamed(context, '/schemes'),
             borderRadius: BorderRadius.circular(16),
             child: Container(
               width: double.infinity,
@@ -2868,18 +2880,20 @@ class _AuthScreenState extends State<AuthScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 child: FittedBox(
                   fit: BoxFit.scaleDown,
-                  child: const Row(
+                  child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      Icon(
+                      const Icon(
                         Icons.explore_rounded,
                         size: 17,
                         color: Color(0xFF3525CD),
                       ),
-                      SizedBox(width: 6),
+                      const SizedBox(width: 6),
                       Text(
-                        'Explore 3,200+ Schemes as Guest',
-                        style: TextStyle(
+                        _publishedCount != null
+                            ? 'Explore $_publishedCount+ Schemes as Guest'
+                            : 'Explore Schemes as Guest',
+                        style: const TextStyle(
                           fontFamily: 'Plus Jakarta Sans',
                           fontSize: 13.5,
                           fontWeight: FontWeight.w600,
@@ -2927,7 +2941,7 @@ class _AuthScreenState extends State<AuthScreen> {
               color: Color(0xFF777587),
             ),
             Text(
-              'Digital India Compliant • 256-Bit Bank-Grade Encryption',
+              'Independent guidance. Confirm details with the issuing authority.',
               style: TextStyle(
                 fontFamily: 'Plus Jakarta Sans',
                 fontSize: 10.5,

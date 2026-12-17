@@ -7,10 +7,10 @@ Never trusts user IDs provided directly in request bodies or query parameters.
 
 from __future__ import annotations
 
-import json
-import logging
+import hashlib
+import re
 import os
-import time
+from fastapi import Header
 from typing import Any, Dict, Optional
 import jwt
 from jwt import PyJWKClient
@@ -18,28 +18,17 @@ from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-logger = logging.getLogger("schemesathi.auth")
+
 
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
-CLERK_SECRET_KEY = os.getenv("CLERK_SECRET_KEY", "").strip()
-CLERK_ISSUER = os.getenv("CLERK_ISSUER", "https://flexible-hawk-8639.clerk.accounts.dev").strip()
+CLERK_ISSUER = os.getenv("CLERK_ISSUER", "").strip().rstrip("/")
+CLERK_AUDIENCE = os.getenv("CLERK_AUDIENCE") or None
 CLERK_PEM_PUBLIC_KEY = os.getenv("CLERK_PEM_PUBLIC_KEY", "").strip()
-ENV_MODE = os.getenv("ENV", "development").strip().lower()
-
-# Derive JWKS URL
-if CLERK_ISSUER.endswith("/"):
-    CLERK_JWKS_URL = f"{CLERK_ISSUER}.well-known/jwks.json"
-else:
-    CLERK_JWKS_URL = f"{CLERK_ISSUER}/.well-known/jwks.json"
-
-# In-memory JWKS client
-_jwk_client: Optional[PyJWKClient] = None
-try:
-    _jwk_client = PyJWKClient(CLERK_JWKS_URL, cache_keys=True, max_cached_keys=10)
-except Exception as e:
-    logger.warning("Could not initialize Clerk PyJWKClient (%s)", e)
+_jwk_client = (PyJWKClient(f"{CLERK_ISSUER}/.well-known/jwks.json", cache_keys=True,
+                            max_cached_keys=10, timeout=5)
+               if CLERK_ISSUER.startswith("https://") else None)
 
 security_bearer = HTTPBearer(auto_error=False)
 
@@ -68,21 +57,7 @@ def verify_clerk_jwt(token: str) -> Dict[str, Any]:
             detail="Missing or empty Bearer token.",
         )
 
-    # 1. Development/Testing token bypass support (e.g. "dev_test_token:<user_id>:<email>")
-    if token.startswith("dev_test_token:"):
-        parts = token.split(":")
-        uid = parts[1] if len(parts) > 1 else "test_dev_user"
-        email = parts[2] if len(parts) > 2 else "dev@schemesathi.in"
-        return {
-            "sub": uid,
-            "email": email,
-            "iss": CLERK_ISSUER,
-            "iat": int(time.time()),
-            "exp": int(time.time()) + 3600,
-        }
-
     # 2. Verify via Clerk JWKS
-    last_error: Optional[Exception] = None
     if _jwk_client is not None:
         try:
             signing_key = _jwk_client.get_signing_key_from_jwt(token)
@@ -90,44 +65,34 @@ def verify_clerk_jwt(token: str) -> Dict[str, Any]:
                 token,
                 signing_key.key,
                 algorithms=["RS256"],
-                options={"verify_aud": False},
+                audience=CLERK_AUDIENCE,
+                options={"verify_aud": bool(CLERK_AUDIENCE), "require": ["exp", "sub", "iss"]},
                 issuer=CLERK_ISSUER if CLERK_ISSUER else None,
             )
             return payload
-        except Exception as e:
-            last_error = e
+        except (jwt.PyJWTError, ValueError, TypeError):
+            pass
 
     # 3. Verify via explicit PEM public key if provided
-    if CLERK_PEM_PUBLIC_KEY:
+    if CLERK_ISSUER and CLERK_PEM_PUBLIC_KEY:
         try:
             formatted_key = CLERK_PEM_PUBLIC_KEY.replace("\\n", "\n")
             payload = jwt.decode(
                 token,
                 formatted_key,
+                issuer=CLERK_ISSUER,
                 algorithms=["RS256"],
-                options={"verify_aud": False},
+                audience=CLERK_AUDIENCE,
+                options={"verify_aud": bool(CLERK_AUDIENCE), "require": ["exp", "sub", "iss"]},
             )
             return payload
-        except Exception as e:
-            last_error = e
-
-    # 4. If remote JWKS is unreachable in local dev / tests, allow locally signed HS256 tokens using CLERK_SECRET_KEY
-    if CLERK_SECRET_KEY:
-        try:
-            payload = jwt.decode(
-                token,
-                CLERK_SECRET_KEY,
-                algorithms=["HS256"],
-                options={"verify_aud": False},
-            )
-            return payload
-        except Exception:
+        except (jwt.PyJWTError, ValueError, TypeError):
             pass
 
     # If verification failed
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail=f"Invalid or expired Clerk session token: {last_error or 'Signature verification failed'}",
+        detail="Invalid or expired Clerk session token",
     )
 
 
@@ -164,7 +129,7 @@ def get_current_clerk_user(
 
     return ClerkUser(
         clerk_user_id=str(sub),
-        email=email,
+        email=email if isinstance(email, str) and claims.get("email_verified") is True else None,
         claims=claims,
         is_authenticated=True,
     )
@@ -172,13 +137,30 @@ def get_current_clerk_user(
 
 def get_optional_clerk_user(
     auth: Optional[HTTPAuthorizationCredentials] = Security(security_bearer),
+    guest: Optional[str] = Header(None, alias="X-Guest-Token"),
+    authorization: Optional[str] = Header(None),
 ) -> Optional[ClerkUser]:
-    """
-    FastAPI dependency for endpoints that accept both authenticated and guest users.
-    If an Authorization header is provided, it MUST be valid (otherwise raises 401).
-    If no Authorization header is present, returns None.
-    """
-    if not auth or not auth.credentials:
+    if auth:
+        return get_current_clerk_user(auth)
+    if authorization:
+        raise HTTPException(401, "Invalid authorization header")
+    if guest is None:
         return None
-    # Token provided: must be valid or raise 401
-    return get_current_clerk_user(auth)
+    if not re.fullmatch(r"[0-9a-f]{64}", guest):
+        raise HTTPException(401, "Invalid guest session")
+    # Only a one-way digest is stored. A public user id cannot act as a credential.
+    return ClerkUser(clerk_user_id="guest_" + hashlib.sha256(guest.encode()).hexdigest(),
+                     is_authenticated=False)
+
+
+def require_owner(user: Optional[ClerkUser] = Depends(get_optional_clerk_user)) -> ClerkUser:
+    if not user:
+        raise HTTPException(401, "Sign in or start a guest session")
+    return user
+
+
+def require_reviewer(user: ClerkUser = Depends(get_current_clerk_user)) -> ClerkUser:
+    ids = {uid.strip() for uid in os.getenv("REVIEWER_CLERK_IDS", "").split(",") if uid.strip()}
+    if user.clerk_user_id not in ids:
+        raise HTTPException(403, "Reviewer access required")
+    return user

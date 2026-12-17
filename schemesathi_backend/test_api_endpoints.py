@@ -13,7 +13,39 @@ from fastapi.testclient import TestClient
 from main import app, schemes_collection, form_collection
 
 
-client = TestClient(app)
+import pytest
+import auth_security
+import evidence
+from test_eligibility import create_vedavyasa_scheme
+
+client = TestClient(app, headers={"Authorization": "Bearer fixture"})
+
+
+@pytest.fixture(autouse=True)
+def identity(monkeypatch):
+    def decode(token):
+        if token == "fixture":
+            return {"sub": "reviewer", "email": "reviewer@example.org", "email_verified": True}
+        if token.startswith("fixture:"):
+            _, sub, email = token.split(":")
+            return {"sub": sub, "email": email, "email_verified": True}
+        raise auth_security.HTTPException(401, "Invalid or expired Clerk session token")
+    monkeypatch.setattr(auth_security, "verify_clerk_jwt", decode)
+    monkeypatch.setattr(evidence, "text_of", lambda url: {None: "Official sample eligibility and documents."})
+    setup_sample_scheme()
+
+
+def approve():
+    rules = create_vedavyasa_scheme()
+    rules.scheme_key = "ap_vedavyasa_sample"
+    passage = dict(title="Test", authority="Fixture", reference="1", section="Eligibility",
+                   quote="Official sample eligibility and documents.", valid_until="2099-01-01",
+                   url=rules.source_url, rule_ids=[c.rule_id for c in rules.root_group.conditions],
+                   documents=[d.doc_name for d in rules.required_documents])
+    return client.post("/admin/schemes/ap_vedavyasa_sample/review",
+                       json={"action": "approve", "structured_rules": rules.model_dump(mode="json"),
+                             "evidence": [passage]})
+
 
 
 def setup_sample_scheme():
@@ -43,6 +75,8 @@ def setup_sample_scheme():
         upsert=True,
     )
 
+    assert approve().status_code == 200
+
 
 def test_health():
     res = client.get("/")
@@ -66,10 +100,7 @@ def test_eligibility_check_endpoint():
     setup_sample_scheme()
 
     # Approve the rules first so public citizen can match
-    review_res = client.post(
-        "/admin/schemes/ap_vedavyasa_sample/review",
-        json={"action": "approve", "admin_name": "Senior Officer", "notes": "Verified by admin"},
-    )
+    review_res = approve()
     assert review_res.status_code == 200
 
     # 1. Fully eligible citizen
@@ -156,8 +187,8 @@ def test_admin_review_and_pending():
 import time
 
 def test_clerk_user_sync_and_profile_flow():
-    test_clerk_id = f"user_clerk_test_{int(time.time() * 1000)}"
-    test_email = f"citizen.{int(time.time())}@schemesathi.in"
+    test_clerk_id = "reviewer"
+    test_email = "reviewer@example.org"
 
     # 1. Sync Clerk User
     sync_payload = {
@@ -250,7 +281,7 @@ def test_clerk_authentication_security():
     # 2. Verified JWT token derives clerk_user_id from token, never client payload
     verified_uid = f"user_clerk_verified_{int(time.time() * 1000)}"
     verified_email = f"verified.{int(time.time())}@schemesathi.in"
-    auth_header = {"Authorization": f"Bearer dev_test_token:{verified_uid}:{verified_email}"}
+    auth_header = {"Authorization": f"Bearer fixture:{verified_uid}:{verified_email}"}
 
     # Sync using verified token
     sync_res = client.post("/users/sync", json={"clerk_user_id": "malicious_fake_id", "email": "fake@bad.com"}, headers=auth_header)
@@ -275,7 +306,7 @@ def test_complete_citizen_journey():
     """
     journey_uid = f"user_journey_{int(time.time() * 1000)}"
     journey_email = f"citizen.journey_{int(time.time())}@schemesathi.in"
-    auth_header = {"Authorization": f"Bearer dev_test_token:{journey_uid}:{journey_email}"}
+    auth_header = {"Authorization": f"Bearer fixture:{journey_uid}:{journey_email}"}
 
     # Step 1: Sign in & sync user
     sync_res = client.post(
@@ -302,10 +333,7 @@ def test_complete_citizen_journey():
 
     # Step 3: Run recommendations -> scheme returned under needs_more_information
     setup_sample_scheme()
-    client.post(
-        "/admin/schemes/ap_vedavyasa_sample/review",
-        json={"action": "approve", "admin_name": "Officer"},
-    )
+    assert approve().status_code == 200
 
     check_res1 = client.post(
         "/eligibility/check",
@@ -351,15 +379,3 @@ def test_complete_citizen_journey():
     assert len(data2["passed_conditions"]) >= 3
     assert data2["source_url"] is not None
     print(f"[PASS Journey 5] Updated eligibility: {data2['status'].upper()} ({data2['match_percentage']}% Match, {len(data2['passed_conditions'])} criteria verified)")
-
-
-if __name__ == "__main__":
-    test_health()
-    test_scheme_rules_endpoint()
-    test_eligibility_check_endpoint()
-    test_recommendations_endpoint()
-    test_admin_review_and_pending()
-    test_clerk_user_sync_and_profile_flow()
-    test_clerk_authentication_security()
-    test_complete_citizen_journey()
-    print("\nALL FASTAPI ENDPOINT, CLERK SECURITY & CITIZEN JOURNEY TESTS PASSED SUCCESSFULLY!")
