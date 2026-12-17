@@ -54,6 +54,7 @@ class _CategoriesDirectoryPageState extends State<CategoriesDirectoryPage> {
 
   List<CategoryDetailItem> _allCategories = [];
   bool _isLoading = true;
+  bool _loadFailed = false;
 
   static const Map<String, ({String subtitle, IconData icon, List<String> keywords})>
   _sectorMeta = {
@@ -325,19 +326,36 @@ class _CategoriesDirectoryPageState extends State<CategoriesDirectoryPage> {
     );
   }
 
-  @override
-  void initState() {
-    super.initState();
-    SchemeService.instance.categories().then((items) {
+  Future<void> _loadCategories() async {
+    if (mounted) {
+      setState(() {
+        _isLoading = true;
+        _loadFailed = false;
+      });
+    }
+    try {
+      final items = await SchemeService.instance.categories();
       if (mounted) {
         setState(() {
           _allCategories = items.map(_toDetailItem).toList();
           _isLoading = false;
+          _loadFailed = false;
         });
       }
-    }).catchError((_) {
-      if (mounted) setState(() => _isLoading = false);
-    });
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _loadFailed = true;
+        });
+      }
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadCategories();
     _searchController.addListener(() => setState(() {}));
   }
 
@@ -366,47 +384,79 @@ class _CategoriesDirectoryPageState extends State<CategoriesDirectoryPage> {
     return Scaffold(
       backgroundColor: _bg,
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // ── Header: Back button + Title + Actions ──
-              _buildHeaderRow(),
-              const SizedBox(height: 12),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 960),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // ── Header: Back button + Title + Actions ──
+                  _buildHeaderRow(),
+                  const SizedBox(height: 12),
 
-              // ── Quick Filter Bar ──
-              if (_isSearchVisible) ...[
-                _buildQuickFilterBar(filtered.length),
-                const SizedBox(height: 14),
-              ],
+                  // ── Quick Filter Bar ──
+                  if (_isSearchVisible) ...[
+                    _buildQuickFilterBar(filtered.length),
+                    const SizedBox(height: 14),
+                  ],
 
-              // ── Category List or Empty State ──
-              if (_isLoading)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 48),
-                  child: Center(child: CircularProgressIndicator()),
-                )
-              else if (filtered.isEmpty)
-                _buildEmptyState()
-              else
-                ListView.separated(
-                  physics: const NeverScrollableScrollPhysics(),
-                  shrinkWrap: true,
-                  itemCount: filtered.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 10),
-                  itemBuilder: (context, index) {
-                    final item = filtered[index];
-                    return _buildCategoryCard(item);
-                  },
-                ),
+                  // ── Category List or Error/Empty State ──
+                  if (_isLoading)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 48),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (_loadFailed)
+                    Center(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 40),
+                        child: Column(
+                          children: [
+                            const Icon(Icons.cloud_off_rounded, size: 40, color: _outline),
+                            const SizedBox(height: 10),
+                            const Text(
+                              'Could not load scheme sectors.',
+                              style: TextStyle(
+                                fontFamily: 'Plus Jakarta Sans',
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: _onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            OutlinedButton.icon(
+                              onPressed: _loadCategories,
+                              icon: const Icon(Icons.refresh_rounded, size: 18),
+                              label: const Text('Retry'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  else if (filtered.isEmpty)
+                    _buildEmptyState()
+                  else
+                    ListView.separated(
+                      physics: const NeverScrollableScrollPhysics(),
+                      shrinkWrap: true,
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, _) => const SizedBox(height: 10),
+                      itemBuilder: (context, index) {
+                        final item = filtered[index];
+                        return _buildCategoryCard(item);
+                      },
+                    ),
 
-              const SizedBox(height: 16),
+                  const SizedBox(height: 16),
 
-              // ── Bottom Helper Civic Banner ──
-              _buildCivicBanner(),
-              const SizedBox(height: 40),
-            ],
+                  // ── Bottom Helper Civic Banner ──
+                  _buildCivicBanner(),
+                  const SizedBox(height: 40),
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -520,9 +570,13 @@ class _CategoriesDirectoryPageState extends State<CategoriesDirectoryPage> {
               onTap: () {
                 _searchController.clear();
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Showing all 15 sectors'),
-                    duration: Duration(milliseconds: 900),
+                  SnackBar(
+                    content: Text(
+                      _allCategories.isNotEmpty
+                          ? 'Showing all ${_allCategories.length} sectors'
+                          : 'Showing all sectors',
+                    ),
+                    duration: const Duration(milliseconds: 900),
                   ),
                 );
               },

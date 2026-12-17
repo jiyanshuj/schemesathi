@@ -372,6 +372,77 @@ class _SchemesContentViewState extends State<SchemesContentView> {
     return list;
   }
 
+  void _showSearchSuggestions() {
+    const suggestions = [
+      'Scholarship',
+      'PM Kisan',
+      'Health Insurance',
+      'Pension',
+      'MSME',
+      'Housing',
+      'Disability',
+    ];
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.grey.shade300,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                const Text(
+                  'Quick Search Topics',
+                  style: TextStyle(
+                    fontFamily: 'Plus Jakarta Sans',
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF131B2E),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: suggestions
+                      .map(
+                        (topic) => ActionChip(
+                          avatar: const Icon(Icons.search_rounded, size: 15, color: Color(0xFF3525CD)),
+                          label: Text(topic),
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _searchController.text = topic;
+                          },
+                        ),
+                      )
+                      .toList(),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   void _showSchemeDetails(SchemeItem scheme) async {
     await openGuide(context,'check',key:scheme.id);
     if(mounted && _selectedFilterIndex==1)_loadSchemesFromDb();
@@ -385,20 +456,25 @@ class _SchemesContentViewState extends State<SchemesContentView> {
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
+      backgroundColor: Colors.transparent,
       builder: (ctx) {
         return StatefulBuilder(
           builder: (context, setModalState) {
             return SafeArea(
-              child: DraggableScrollableSheet(
-                initialChildSize: 0.75,
-                minChildSize: 0.5,
-                maxChildSize: 0.9,
-                expand: false,
-                builder: (context, scrollController) {
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 680),
+                  child: Container(
+                    decoration: const BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+                    ),
+                    child: DraggableScrollableSheet(
+                      initialChildSize: 0.75,
+                      minChildSize: 0.5,
+                      maxChildSize: 0.9,
+                      expand: false,
+                      builder: (context, scrollController) {
                   return SingleChildScrollView(
                     controller: scrollController,
                     padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
@@ -620,6 +696,9 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                     ),
                   );
                 },
+                    ),
+                  ),
+                ),
               ),
             );
           },
@@ -987,10 +1066,14 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                         icon: const Icon(Icons.clear_rounded, size: 18, color: Color(0xFF777587)),
                         onPressed: () => _searchController.clear(),
                       )
-                    : const Icon(
-                        Icons.mic_none_rounded,
-                        color: Color(0xFF777587),
-                        size: 20,
+                    : IconButton(
+                        tooltip: 'Quick search topics',
+                        icon: const Icon(
+                          Icons.mic_none_rounded,
+                          color: Color(0xFF777587),
+                          size: 20,
+                        ),
+                        onPressed: _showSearchSuggestions,
                       ),
                 border: InputBorder.none,
                 contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
@@ -1357,17 +1440,22 @@ class _SchemesContentViewState extends State<SchemesContentView> {
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-      child: CustomScrollView(
-        slivers: [
-          header,
-          if (!_isLoading)
-            SliverList.separated(
-              itemCount: schemes.length,
-              separatorBuilder: (_, _) => const SizedBox(height: 10),
-              itemBuilder: (_, index) => _buildSchemeCard(schemes[index]),
-            ),
-          footer,
-        ],
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 960),
+          child: CustomScrollView(
+            slivers: [
+              header,
+              if (!_isLoading)
+                SliverList.separated(
+                  itemCount: schemes.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                  itemBuilder: (_, index) => _buildSchemeCard(schemes[index]),
+                ),
+              footer,
+            ],
+          ),
+        ),
       ),
     );
   }

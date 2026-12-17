@@ -70,6 +70,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   bool _draftSaving = false;
   String? _draftMessage;
   bool _loadFailed = false;
+  bool _docsFailed = false;
 
   final List<String> _statesList = [
     'Andhra Pradesh',
@@ -1433,7 +1434,10 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
               ),
             ),
             Expanded(
-              child: SingleChildScrollView(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 760),
+                  child: SingleChildScrollView(
                 physics: const BouncingScrollPhysics(),
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
@@ -1490,6 +1494,8 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     if (_currentStep == 5) _buildStep5DocumentsReview(),
                     const SizedBox(height: 16),
                   ],
+                ),
+                  ),
                 ),
               ),
             ),
@@ -2957,6 +2963,35 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           ),
         ),
 
+        // ── Inline Document Preview Failure Retry Banner ──
+        if (_docsFailed) ...[
+          Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFEF2F2),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xFFFECACA)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.error_outline_rounded, size: 16, color: Color(0xFFDC2626)),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Could not refresh personalized document requirements.',
+                    style: TextStyle(fontSize: 12, color: Color(0xFF991B1B)),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _loadDocuments,
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        ],
+
         // Styled Review Summary Card
         Container(
           width: double.infinity,
@@ -3040,16 +3075,23 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   }
 
   Future<void> _loadDocuments() async {
+    if (mounted && _docsFailed) setState(() => _docsFailed = false);
     try {
       final res = await FormService.request(
         '/documents/preview',
         post: _formData().toJson(),
       );
       if (mounted) {
-        setState(() => _documents = List<String>.from(res['documents']));
+        setState(() {
+          _documents = List<String>.from(res['documents']);
+          _docsFailed = false;
+        });
       }
     } catch (_) {
-      if (mounted) _showError('Could not load document requirements.');
+      if (mounted) {
+        setState(() => _docsFailed = true);
+        _showError('Could not load document requirements.');
+      }
     }
   }
 
