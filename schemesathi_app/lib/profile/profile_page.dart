@@ -46,9 +46,14 @@ class SchemeSathiProfilePage extends StatelessWidget {
             )
           : null,
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-          child: ProfileContentView(userName: userName),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 960),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+              child: ProfileContentView(userName: userName),
+            ),
+          ),
         ),
       ),
     );
@@ -681,11 +686,17 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 iconColor: ProfileDesignTokens.tertiary,
                 title: label('documents'),
                 subtitle: 'Track self-reported readiness',
-                onTap: ()=>openGuide(context,'documents'),
+                onTap: () => openGuide(context, 'documents'),
               ),
-              _buildMenuItem(icon:Icons.bookmark_outline,iconBg:ProfileDesignTokens.surfaceContainerHigh,
-                iconColor:ProfileDesignTokens.tertiary,title:label('saved'),subtitle:'Your bookmarks and status',
-                onTap:()=>openGuide(context,'saved')),
+              _buildDivider(),
+              _buildMenuItem(
+                icon: Icons.bookmark_outline,
+                iconBg: ProfileDesignTokens.surfaceContainerHigh,
+                iconColor: ProfileDesignTokens.tertiary,
+                title: label('saved'),
+                subtitle: 'Your bookmarks and status',
+                onTap: () => openGuide(context, 'saved'),
+              ),
               _buildDivider(),
               _buildMenuItem(
                 icon: Icons.assignment_turned_in_outlined,
@@ -693,7 +704,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 iconColor: ProfileDesignTokens.tertiary,
                 title: 'My Schemes',
                 subtitle: 'Review matches and missing answers',
-                trailingBadge: null,
+                trailingBadge: 'Check',
                 onTap: () {
                   if (widget.onOpenMySchemes != null) {
                     widget.onOpenMySchemes!();
