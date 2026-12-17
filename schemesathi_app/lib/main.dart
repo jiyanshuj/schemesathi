@@ -156,8 +156,11 @@ class _LoginPageState extends State<LoginPage> {
         ),
       ),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
@@ -408,7 +411,21 @@ class _LoginPageState extends State<LoginPage> {
                   ),
                 ),
               ),
+              if (kIsWeb) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  'Web preview runs with a private guest session; use the link above if Google Sign-In is disabled on web.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: Color(0xFF777587),
+                    fontFamily: 'Plus Jakarta Sans',
+                  ),
+                ),
+              ],
             ],
+          ),
+        ),
           ),
         ),
       ),

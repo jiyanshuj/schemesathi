@@ -649,14 +649,78 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                const Text(
-                  'Add more details to get better recommendations',
-                  style: TextStyle(
-                    fontFamily: 'Plus Jakarta Sans',
-                    fontSize: 12,
-                    fontWeight: FontWeight.w400,
-                    color: ProfileDesignTokens.onSurfaceVariant,
-                  ),
+                Builder(
+                  builder: (context) {
+                    final rawMissing = _citizenProfile?['missing_core_fields'];
+                    final missingFields = rawMissing is List
+                        ? rawMissing
+                            .map((f) => f
+                                .toString()
+                                .split('_')
+                                .where((w) => w.isNotEmpty)
+                                .map((w) => '${w[0].toUpperCase()}${w.substring(1)}')
+                                .join(' '))
+                            .toList()
+                        : <String>[];
+                    if (missingFields.isEmpty) {
+                      return Text(
+                        completionPct >= 100
+                            ? 'All core eligibility fields completed'
+                            : 'Add more details to get better recommendations',
+                        style: TextStyle(
+                          fontFamily: 'Plus Jakarta Sans',
+                          fontSize: 12,
+                          fontWeight: completionPct >= 100 ? FontWeight.w600 : FontWeight.w400,
+                          color: completionPct >= 100
+                              ? ProfileDesignTokens.tertiary
+                              : ProfileDesignTokens.onSurfaceVariant,
+                        ),
+                      );
+                    }
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Missing for full matches (${missingFields.length}):',
+                          style: const TextStyle(
+                            fontFamily: 'Plus Jakarta Sans',
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: ProfileDesignTokens.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: missingFields
+                              .take(5)
+                              .map(
+                                (label) => Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: ProfileDesignTokens.surfaceContainerHigh,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Text(
+                                    label,
+                                    style: const TextStyle(
+                                      fontFamily: 'Plus Jakarta Sans',
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: ProfileDesignTokens.primary,
+                                    ),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ],
             ),
@@ -731,6 +795,15 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 onTap: () {
                   openGuide(context,'reminders').then((_){if(mounted)_fetchReminders();});
                 },
+              ),
+              _buildDivider(),
+              _buildMenuItem(
+                icon: Icons.history_rounded,
+                iconBg: ProfileDesignTokens.surfaceContainerHigh,
+                iconColor: ProfileDesignTokens.primary,
+                title: label('submissions'),
+                subtitle: 'View past citizen profile snapshots',
+                onTap: () => openGuide(context, 'submissions'),
               ),
             ],
           ),
@@ -808,7 +881,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                   showAboutDialog(
                     context: context,
                     applicationName: 'SchemeSathi',
-                    applicationVersion: '1.0.0',
+                    applicationVersion: '2.4.0',
                     applicationLegalese: 'Made with ♥ for Indian Citizens',
                   );
                 },
