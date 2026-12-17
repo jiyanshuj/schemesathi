@@ -46,11 +46,14 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   int _profileCompletionPct = 0;
   List<String> _missingCoreFields = [];
   Set<String> _savedSchemeKeys = {};
-  List<String> _categories=[];
+  List<String> _categories = [];
+  bool _isLoadingCategories = true;
+  bool _categoriesFailed = false;
 
   // Upcoming Milestones state
   List<Map<String, dynamic>> _upcomingMilestones = [];
   bool _isLoadingMilestones = false;
+  bool _milestonesFailed = false;
 
   // Latest Schemes state
   List<SchemeItem> _latestSchemes = [];
@@ -59,14 +62,14 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   // Notifications state
   List<Map<String, dynamic>> _notifications = [];
   bool _isLoadingNotifications = false;
+  bool _notificationsFailed = false;
   int _unreadNotificationsCount = 0;
   String _notificationsFilter = 'All'; // 'All', 'Action Needed', 'New Schemes'
 
   @override
   void initState() {
     super.initState();
-    SchemeService.instance.categories().then((items){if(mounted)setState(()=>_categories=items);}).catchError((_){});
-
+    _loadCategories();
     AppPreferences.instance.addListener(_onPreferencesChanged);
     _resolveUserState();
     _loadPersonalizedEligibility();
@@ -99,8 +102,37 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
     }
   }
 
+  Future<void> _loadCategories() async {
+    if (mounted) {
+      setState(() {
+        _isLoadingCategories = true;
+        _categoriesFailed = false;
+      });
+    }
+    try {
+      final items = await SchemeService.instance.categories();
+      if (!mounted) return;
+      setState(() {
+        _categories = items;
+        _isLoadingCategories = false;
+        _categoriesFailed = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isLoadingCategories = false;
+        _categoriesFailed = true;
+      });
+    }
+  }
+
   Future<void> _loadNotifications() async {
-    if (mounted) setState(() => _isLoadingNotifications = true);
+    if (mounted) {
+      setState(() {
+        _isLoadingNotifications = true;
+        _notificationsFailed = false;
+      });
+    }
     try {
       final auth = ClerkAuthService.instance;
       final res = await SchemeService.instance.fetchNotifications(
@@ -115,13 +147,19 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
           _notifications = list;
           _unreadNotificationsCount = unread;
           _isLoadingNotifications = false;
+          _notificationsFailed = false;
         });
         return;
       }
     } catch (e) {
       debugPrint('[HomePage] Error loading notifications: $e');
     }
-    if (mounted) setState(() => _isLoadingNotifications = false);
+    if (mounted) {
+      setState(() {
+        _isLoadingNotifications = false;
+        _notificationsFailed = true;
+      });
+    }
   }
 
   Future<void> _loadLatestSchemes() async {
@@ -227,9 +265,27 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   }
 
   Future<void> _loadUpcomingMilestones() async {
-    if(mounted)setState(()=>_isLoadingMilestones=true);
-    final items=await SchemeService.instance.fetchUpcomingMilestones();
-    if(mounted)setState((){_upcomingMilestones=items;_isLoadingMilestones=false;});
+    if (mounted) {
+      setState(() {
+        _isLoadingMilestones = true;
+        _milestonesFailed = false;
+      });
+    }
+    try {
+      final items = await SchemeService.instance.fetchUpcomingMilestones();
+      if (!mounted) return;
+      setState(() {
+        _upcomingMilestones = items;
+        _isLoadingMilestones = false;
+        _milestonesFailed = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isLoadingMilestones = false;
+        _milestonesFailed = true;
+      });
+    }
   }
 
   Future<void> _guide(String section,{String? key}) async {
@@ -1084,11 +1140,19 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
     if (visual != null) {
       return _CategoryItem(visual.label, visual.icon, visual.bg, visual.fg, rawName);
     }
+    const fallbackPalettes = [
+      (icon: Icons.account_balance_wallet_rounded, bg: Color(0xFFD1FAE5), fg: Color(0xFF059669)),
+      (icon: Icons.local_hospital_rounded, bg: Color(0xFFFEE2E2), fg: Color(0xFFDC2626)),
+      (icon: Icons.auto_stories_rounded, bg: Color(0xFFE0F2FE), fg: Color(0xFF0284C7)),
+      (icon: Icons.handyman_rounded, bg: Color(0xFFFEF3C7), fg: Color(0xFFD97706)),
+      (icon: Icons.public_rounded, bg: Color(0xFFF3E8FF), fg: Color(0xFF7C3AED)),
+    ];
+    final palette = fallbackPalettes[rawName.hashCode.abs() % fallbackPalettes.length];
     return _CategoryItem(
       _formatCategoryDisplay(rawName),
-      Icons.category_outlined,
-      const Color(0xFFE0F2FE),
-      const Color(0xFF0284C7),
+      palette.icon,
+      palette.bg,
+      palette.fg,
       rawName,
     );
   }
@@ -1154,11 +1218,116 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
           ],
         ),
         const SizedBox(height: 2),
-        GridView.count(
-          crossAxisCount: 4, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
-          crossAxisSpacing: 10, mainAxisSpacing: 10, mainAxisExtent: 112,
-          children: categories.map((c) => _buildCategoryCard(c)).toList(),
-        ),
+        if (_isLoadingCategories)
+          GridView.count(
+            crossAxisCount: 4,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            crossAxisSpacing: 10,
+            mainAxisSpacing: 10,
+            mainAxisExtent: 112,
+            children: List.generate(
+              8,
+              (_) => Container(
+                padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: _border),
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Container(
+                      width: 46,
+                      height: 46,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF1F5F9),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      height: 10,
+                      width: 52,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF1F5F9),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          )
+        else if (_categoriesFailed)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: _border),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.cloud_off_rounded, color: _muted, size: 22),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Text(
+                    'Could not load scheme categories.',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: _dark,
+                      fontFamily: 'Plus Jakarta Sans',
+                    ),
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _loadCategories,
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: const Text('Retry'),
+                ),
+              ],
+            ),
+          )
+        else if (categories.isEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: _border),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.category_outlined, color: _muted, size: 22),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Text(
+                    'No scheme categories available right now.',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: _muted,
+                      fontFamily: 'Plus Jakarta Sans',
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _loadCategories,
+                  child: const Text('Refresh'),
+                ),
+              ],
+            ),
+          )
+        else
+          GridView.count(
+            crossAxisCount: 4, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
+            crossAxisSpacing: 10, mainAxisSpacing: 10, mainAxisExtent: 112,
+            children: categories.map((c) => _buildCategoryCard(c)).toList(),
+          ),
       ],
     );
   }
@@ -1178,9 +1347,45 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Container(
-              width: 46, height: 46,
-              decoration: BoxDecoration(color: c.bgColor, borderRadius: BorderRadius.circular(12)),
-              child: Icon(c.icon, color: c.iconColor, size: 22),
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    c.bgColor,
+                    Color.lerp(c.bgColor, Colors.white, 0.35) ?? c.bgColor,
+                  ],
+                ),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: c.iconColor.withValues(alpha: 0.18)),
+                boxShadow: [
+                  BoxShadow(
+                    color: c.iconColor.withValues(alpha: 0.12),
+                    blurRadius: 8,
+                    offset: const Offset(0, 3),
+                  ),
+                ],
+              ),
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  Positioned(
+                    right: 5,
+                    top: 5,
+                    child: Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Colors.white.withValues(alpha: 0.65),
+                      ),
+                    ),
+                  ),
+                  Icon(c.icon, color: c.iconColor, size: 23),
+                ],
+              ),
             ),
             const SizedBox(height: 6),
             Text(c.label, maxLines:2, overflow:TextOverflow.ellipsis,
@@ -1596,6 +1801,33 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                 ),
               ),
             ),
+        ]
+
+        else if (_milestonesFailed) ...[
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: _border),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.cloud_off_rounded, color: _muted, size: 22),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Text(
+                    'Could not load upcoming milestones.',
+                    style: TextStyle(fontSize: 12.5, color: _dark, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                OutlinedButton(
+                  onPressed: _loadUpcomingMilestones,
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
         ]
 
         // Empty state: no milestones (profile complete, everything in order)
@@ -2057,84 +2289,89 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (_) => DraggableScrollableSheet(
-        initialChildSize: 0.85,
-        minChildSize: 0.5,
-        maxChildSize: 0.95,
-        expand: false,
-        builder: (_, controller) => Container(
-          decoration: const BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-          ),
-          child: Column(
-            children: [
-              const SizedBox(height: 10),
-              Container(
-                width: 44, height: 4,
-                decoration: BoxDecoration(
-                  color: const Color(0xFFE2E8F0),
-                  borderRadius: BorderRadius.circular(99),
-                ),
+      builder: (_) => Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: DraggableScrollableSheet(
+            initialChildSize: 0.85,
+            minChildSize: 0.5,
+            maxChildSize: 0.95,
+            expand: false,
+            builder: (_, controller) => Container(
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
-                child: Row(
-                  children: [
-                    const Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('Upcoming for You',
-                            style: TextStyle(
-                              fontFamily: 'Plus Jakarta Sans',
-                              fontSize: 18,
-                              fontWeight: FontWeight.w800,
-                              color: Color(0xFF0F172A),
-                            ),
-                          ),
-                          SizedBox(height: 2),
-                          Text(
-                            'Personalised milestones based on your profile',
-                            style: TextStyle(
-                              fontFamily: 'Plus Jakarta Sans',
-                              fontSize: 12,
-                              color: Color(0xFF64748B),
-                            ),
-                          ),
-                        ],
-                      ),
+              child: Column(
+                children: [
+                  const SizedBox(height: 10),
+                  Container(
+                    width: 44, height: 4,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFE2E8F0),
+                      borderRadius: BorderRadius.circular(99),
                     ),
-                    GestureDetector(
-                      onTap: () => Navigator.pop(context),
-                      child: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF1F5F9),
-                          borderRadius: BorderRadius.circular(10),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
+                    child: Row(
+                      children: [
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('Upcoming for You',
+                                style: TextStyle(
+                                  fontFamily: 'Plus Jakarta Sans',
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFF0F172A),
+                                ),
+                              ),
+                              SizedBox(height: 2),
+                              Text(
+                                'Personalised milestones based on your profile',
+                                style: TextStyle(
+                                  fontFamily: 'Plus Jakarta Sans',
+                                  fontSize: 12,
+                                  color: Color(0xFF64748B),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                        child: const Icon(Icons.close_rounded, size: 18, color: Color(0xFF64748B)),
-                      ),
+                        GestureDetector(
+                          onTap: () => Navigator.pop(context),
+                          child: Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFF1F5F9),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Icon(Icons.close_rounded, size: 18, color: Color(0xFF64748B)),
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
+                  ),
+                  const Divider(height: 1, color: Color(0xFFF1F5F9)),
+                  Expanded(
+                    child: ListView.builder(
+                      controller: controller,
+                      padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+                      itemCount: _upcomingMilestones.length,
+                      itemBuilder: (_, i) {
+                        final m = _upcomingMilestones[i];
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: _MilestoneTile(milestone: m, expanded: true),
+                        );
+                      },
+                    ),
+                  ),
+                ],
               ),
-              const Divider(height: 1, color: Color(0xFFF1F5F9)),
-              Expanded(
-                child: ListView.builder(
-                  controller: controller,
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
-                  itemCount: _upcomingMilestones.length,
-                  itemBuilder: (_, i) {
-                    final m = _upcomingMilestones[i];
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child: _MilestoneTile(milestone: m, expanded: true),
-                    );
-                  },
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -2305,6 +2542,37 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                     ),
                   ),
                 ),
+            ] else if (_notificationsFailed) ...[
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: _border),
+                ),
+                child: Column(
+                  children: [
+                    const Icon(Icons.cloud_off_rounded, color: _muted, size: 36),
+                    const SizedBox(height: 10),
+                    const Text(
+                      'Could not load notifications.',
+                      style: TextStyle(
+                        fontFamily: 'Plus Jakarta Sans',
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: _dark,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      onPressed: _loadNotifications,
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      label: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
             ] else if (filtered.isEmpty) ...[
               Container(
                 width: double.infinity,

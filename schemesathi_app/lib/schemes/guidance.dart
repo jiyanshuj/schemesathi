@@ -212,24 +212,27 @@ Future<void> openGuide(
     context: context,
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
-    builder: (_) => Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
-        child: DraggableScrollableSheet(
-          initialChildSize: 0.78,
-          minChildSize: 0.45,
-          maxChildSize: 0.94,
-          expand: false,
-          builder: (_, scrollController) => Container(
-            decoration: const BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
-            ),
-            child: Guide(
-              section: section,
-              schemeKey: key,
-              asSheet: true,
-              sheetController: scrollController,
+    builder: (sheetCtx) => Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(sheetCtx).viewInsets.bottom),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: DraggableScrollableSheet(
+            initialChildSize: 0.78,
+            minChildSize: 0.45,
+            maxChildSize: 0.94,
+            expand: false,
+            builder: (_, scrollController) => Container(
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+              ),
+              child: Guide(
+                section: section,
+                schemeKey: key,
+                asSheet: true,
+                sheetController: scrollController,
+              ),
             ),
           ),
         ),
@@ -596,13 +599,34 @@ class _GuideState extends State<Guide> {
     if (mounted) setState(() => asking = false);
   }
 
+  String _cleanText(dynamic raw) {
+    if (raw == null) return '';
+    return raw
+        .toString()
+        .replaceAll('<br>', '\n')
+        .replaceAll('<br/>', '\n')
+        .replaceAll('<br />', '\n')
+        .replaceAll('&amp;', '&')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .trim();
+  }
+
   List<Widget> detail() {
     final info = (details['data'] as Map?) ?? {};
     final supported = (data['citations'] as List?)?.isNotEmpty ?? false;
-    final summary = info['description']?.toString().trim() ?? '';
-    final benefits = info['benefits']?.toString().trim() ?? '';
+    final summary = _cleanText(info['description']);
+    final benefits = _cleanText(info['benefits']);
+    final eligibilityText = _cleanText(info['eligibility']);
+    final docsRequiredText = _cleanText(info['documents_required']);
+    final appProcessText = _cleanText(info['application_process']);
+    final categoriesList = (info['categories'] as List?)
+            ?.map((e) => e.toString().replaceAll(RegExp(r',\s*'), ', ').trim())
+            .where((e) => e.isNotEmpty)
+            .toList() ??
+        const <String>[];
     final sourcePage = details['source_page'];
-    final quote = details['source_quote']?.toString().trim() ?? '';
+    final quote = _cleanText(details['source_quote']);
     final verified = DateTime.tryParse(
       details['verified_at']?.toString() ?? '',
     );
@@ -773,6 +797,17 @@ class _GuideState extends State<Guide> {
       // ── Official Directory Listing Mode ──
       if (officialListing) ...[
         const SizedBox(height: 16),
+        if (categoriesList.isNotEmpty) ...[
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final cat in categoriesList)
+                _pill(cat, _slateSurface, _muted),
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
         _sectionBox(
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -824,25 +859,13 @@ class _GuideState extends State<Guide> {
                     height: 1.45,
                   ),
                 ),
-                const SizedBox(height: 10),
-              ],
-              if (summary.isNotEmpty) ...[
-                Text(
-                  summary,
-                  style: const TextStyle(
-                    fontFamily: 'Plus Jakarta Sans',
-                    fontSize: 13.5,
-                    color: _muted,
-                    height: 1.45,
-                  ),
-                ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
               ],
               const Text(
-                'The scheme name appears in an official source. Eligibility rules and application dates have not been reviewed. Check the source for current details.',
+                'This scheme appears in an official government source. Machine-checked rules and live application dates have not been reviewed.',
                 style: TextStyle(
                   fontFamily: 'Plus Jakarta Sans',
-                  fontSize: 12.5,
+                  fontSize: 12,
                   color: _muted,
                   height: 1.45,
                 ),
@@ -852,10 +875,10 @@ class _GuideState extends State<Guide> {
           bg: const Color(0xFFEFF4FF),
           border: const Color(0xFFCBDDF8),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 12),
         SizedBox(
           width: double.infinity,
-          height: 48,
+          height: 46,
           child: ElevatedButton.icon(
             style: ElevatedButton.styleFrom(
               backgroundColor: _indigo,
@@ -880,6 +903,132 @@ class _GuideState extends State<Guide> {
             ),
           ),
         ),
+        if (summary.isNotEmpty) ...[
+          heading('Scheme Details', icon: Icons.info_outline_rounded),
+          _sectionBox(
+            Text(
+              summary,
+              style: const TextStyle(
+                fontFamily: 'Plus Jakarta Sans',
+                fontSize: 13.5,
+                color: _ink,
+                height: 1.5,
+              ),
+            ),
+          ),
+        ],
+        if (benefits.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: _lavender,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(Icons.currency_rupee_rounded, color: _indigo, size: 20),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Benefits',
+                        style: TextStyle(
+                          fontFamily: 'Plus Jakarta Sans',
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: _soft,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        benefits,
+                        style: const TextStyle(
+                          fontFamily: 'Plus Jakarta Sans',
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: _ink,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        heading('Eligibility Details', icon: Icons.rule_rounded),
+        _sectionBox(
+          Text(
+            eligibilityText.isNotEmpty
+                ? eligibilityText
+                : 'Eligibility criteria for this official directory listing have not been machine-verified yet. Check the official source link below for current eligibility rules.',
+            style: TextStyle(
+              fontFamily: 'Plus Jakarta Sans',
+              fontSize: 13,
+              color: eligibilityText.isNotEmpty ? _ink : _muted,
+              height: 1.5,
+            ),
+          ),
+        ),
+        heading(label('documents'), icon: Icons.description_outlined),
+        _sectionBox(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                docsRequiredText.isNotEmpty
+                    ? docsRequiredText
+                    : 'Document requirements for this listing are published on the issuing portal. Use Track My Documents to keep common citizen records ready (currently ${(profile['documents'] as List?)?.length ?? 0} selected).',
+                style: TextStyle(
+                  fontFamily: 'Plus Jakarta Sans',
+                  fontSize: 13,
+                  color: docsRequiredText.isNotEmpty ? _ink : _muted,
+                  height: 1.5,
+                ),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _indigo,
+                  side: const BorderSide(color: _indigo),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                onPressed: () => openGuide(context, 'documents'),
+                icon: const Icon(Icons.checklist_rounded, size: 16),
+                label: const Text('Track My Documents'),
+              ),
+            ],
+          ),
+        ),
+        if (appProcessText.isNotEmpty) ...[
+          heading('How to Apply (Process)', icon: Icons.directions_walk_rounded),
+          _sectionBox(
+            Text(
+              appProcessText,
+              style: const TextStyle(
+                fontFamily: 'Plus Jakarta Sans',
+                fontSize: 13,
+                color: _ink,
+                height: 1.5,
+              ),
+            ),
+          ),
+        ],
       ] else ...[
         // ── Reviewed Scheme Guidance Mode ──
         const SizedBox(height: 14),
@@ -1159,7 +1308,7 @@ class _GuideState extends State<Guide> {
                     ),
                     const SizedBox(height: 6),
                     TextFormField(
-                      key: ValueKey(q['rule_id']),
+                      key: ValueKey<String>(q['rule_id'].toString()),
                       initialValue: answers[q['rule_id']]?.toString(),
                       style: const TextStyle(fontSize: 13.5, color: _ink),
                       decoration: InputDecoration(
@@ -1278,7 +1427,7 @@ class _GuideState extends State<Guide> {
             'exclusions': 'Exceptions',
             'application_process': 'How to Apply (Process)',
           }.entries)
-            if ((info[pair.key] ?? '').toString().trim().isNotEmpty) ...[
+            if (_cleanText(info[pair.key]).isNotEmpty) ...[
               heading(
                 pair.value,
                 icon: pair.key == 'application_process'
@@ -1287,7 +1436,7 @@ class _GuideState extends State<Guide> {
               ),
               _sectionBox(
                 Text(
-                  info[pair.key].toString(),
+                  _cleanText(info[pair.key]),
                   style: const TextStyle(
                     fontFamily: 'Plus Jakarta Sans',
                     fontSize: 13,
@@ -1311,7 +1460,21 @@ class _GuideState extends State<Guide> {
               ),
             ),
           ),
-          if ((data['checklist'] as List).isEmpty)
+          if (docsRequiredText.isNotEmpty) ...[
+            _sectionBox(
+              Text(
+                docsRequiredText,
+                style: const TextStyle(
+                  fontFamily: 'Plus Jakarta Sans',
+                  fontSize: 13,
+                  height: 1.5,
+                  color: Color(0xFF334155),
+                ),
+              ),
+            ),
+            if ((data['checklist'] as List).isNotEmpty) const SizedBox(height: 10),
+          ],
+          if ((data['checklist'] as List).isEmpty && docsRequiredText.isEmpty)
             _sectionBox(
               const Text(
                 'No reviewed requirements available.',
@@ -1549,7 +1712,9 @@ class _GuideState extends State<Guide> {
                     )
                   : null,
               onChanged: (v) => save({
-                'documents': v == true ? [...have, name] : (have..remove(name)),
+                'documents': v == true
+                    ? (have.contains(name) ? have : [...have, name])
+                    : have.where((d) => d != name).toList(),
               }),
             ),
             if (doc['guidance_url'] != null)
@@ -1733,8 +1898,10 @@ class _GuideState extends State<Guide> {
               IconButton(
                 tooltip: 'Remove bookmark',
                 icon: const Icon(Icons.bookmark_remove_outlined, color: _red),
-                onPressed: () =>
-                    save({'saved_schemes': saved..remove(item['scheme_key'])}),
+                onPressed: () => save({
+                  'saved_schemes':
+                      saved.where((k) => k != item['scheme_key']).toList(),
+                }),
               ),
             ],
           ),
@@ -1838,9 +2005,11 @@ class _GuideState extends State<Guide> {
                   trailing: event['date'] != null
                       ? IconButton(
                           icon: const Icon(Icons.close_rounded, color: _soft),
-                          onPressed: () => save({
-                            'reminder_dates': dates..remove(event['title']),
-                          }),
+                          onPressed: () {
+                            final nextDates = Map<String, dynamic>.from(dates)
+                              ..remove(event['title']);
+                            save({'reminder_dates': nextDates});
+                          },
                         )
                       : null,
                   onTap: event['scheme_slug'] == null
