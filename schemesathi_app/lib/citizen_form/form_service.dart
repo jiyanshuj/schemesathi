@@ -338,4 +338,24 @@ class FormService {
     }
     return null;
   }
+
+  /// Fetches citizen profile submission revisions from `GET /submissions`.
+  Future<List<Map<String, dynamic>>> fetchSubmissions({int limit = 10}) async {
+    final safeLimit = limit.clamp(1, 50);
+    final url = Uri.parse('$baseUrl/submissions?limit=$safeLimit');
+    final response = await http
+        .get(url, headers: await headers())
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode == 200) {
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+      return const [];
+    }
+    throw Exception('Could not load submission history (${response.statusCode}).');
+  }
 }

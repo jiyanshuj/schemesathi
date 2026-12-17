@@ -3,6 +3,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../citizen_form/app_preferences.dart';
 import '../citizen_form/form_service.dart';
+import 'scheme_service.dart';
 
 typedef Json = Map<String, dynamic>;
 
@@ -185,6 +186,14 @@ String label(String key) {
       'રિમાઇન્ડર',
       'நினைவூட்டல்கள்',
     ],
+    'submissions': [
+      'Submission History',
+      'आवेदन इतिहास',
+      'अर्ज इतिहास',
+      'আবেদনের ইতিহাস',
+      'અરજી ઇતિહાસ',
+      'விண்ணப்ப வரலாறு',
+    ],
   };
   final i = AppPreferences.supportedLanguages.indexOf(
     AppPreferences.instance.currentLanguage,
@@ -261,6 +270,8 @@ class _GuideState extends State<Guide> {
   static const Color _redBg = Color(0xFFFEF2F2);
 
   Json profile = {}, data = {}, details = {}, reply = {};
+  Json? rulesMetadata;
+  List<Json> submissions = const [];
   final Json answers = {};
   final TextEditingController _questionController = TextEditingController();
   final TextEditingController _reminderController = TextEditingController();
@@ -319,13 +330,19 @@ class _GuideState extends State<Guide> {
       profile = await FormService.request('/profile');
       if (id.isNotEmpty) {
         reply = {};
+        rulesMetadata = null;
         details = await FormService.request(route);
-        data = officialListing
-            ? {}
-            : await FormService.request(
-                '/eligibility/check',
-                post: {'scheme_key': id, 'answers': answers},
-              );
+        if (officialListing) {
+          data = {};
+        } else {
+          data = await FormService.request(
+            '/eligibility/check',
+            post: {'scheme_key': id, 'answers': answers},
+          );
+          rulesMetadata = await SchemeService.instance.fetchSchemeRules(id);
+        }
+      } else if (section == 'submissions') {
+        submissions = await FormService.instance.fetchSubmissions(limit: 15);
       } else if (section == 'documents') {
         data = await FormService.request('/documents/checklist');
       } else if (section == 'check') {
@@ -546,7 +563,18 @@ class _GuideState extends State<Guide> {
   }
 
   Future<void> ask(String input) async {
-    if (asking || input.trim().length < 2) return;
+    if (asking) return;
+    final trimmed = input.trim();
+    if (trimmed.length < 2) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Please enter at least 2 characters to ask a question.'),
+          ),
+        );
+      }
+      return;
+    }
     setState(() {
       asking = true;
       reply = {};
@@ -554,10 +582,16 @@ class _GuideState extends State<Guide> {
     try {
       reply = await FormService.request(
         '$route/ask',
-        post: {'question': input.trim()},
+        post: {'question': trimmed},
       );
-    } catch (_) {
-      reply = {'mode': 'unavailable'};
+    } catch (e) {
+      final msg = e.toString().contains('429')
+          ? 'Too many requests. Please wait a moment before asking again.'
+          : null;
+      reply = {
+        'mode': 'unavailable',
+        'answer': ?msg,
+      };
     }
     if (mounted) setState(() => asking = false);
   }
@@ -606,6 +640,28 @@ class _GuideState extends State<Guide> {
               details['deadline'].toString().trim().isNotEmpty)
             _pill('Deadline: ${details['deadline']}', const Color(0xFFFFF7ED),
                 const Color(0xFF92400E)),
+          if (!officialListing && rulesMetadata != null) ...[
+            if (rulesMetadata!['rule_version'] != null)
+              _pill(
+                'Rule v${rulesMetadata!['rule_version']}',
+                const Color(0xFFF1F5F9),
+                _muted,
+              ),
+            if ((rulesMetadata!['application_start_date']?.toString().trim().isNotEmpty ?? false) ||
+                (rulesMetadata!['application_end_date']?.toString().trim().isNotEmpty ?? false))
+              _pill(
+                'Window: ${rulesMetadata!['application_start_date'] ?? '?'} – ${rulesMetadata!['application_end_date'] ?? '?'}',
+                const Color(0xFFEFF6FF),
+                const Color(0xFF1D4ED8),
+                icon: Icons.date_range_rounded,
+              ),
+            if (rulesMetadata!['official_expiry_date']?.toString().trim().isNotEmpty ?? false)
+              _pill(
+                'Rules valid till ${rulesMetadata!['official_expiry_date']}',
+                const Color(0xFFF8FAFC),
+                _soft,
+              ),
+          ],
         ],
       ),
       const SizedBox(height: 12),
@@ -1371,39 +1427,75 @@ class _GuideState extends State<Guide> {
           ),
 
           // Official Portal Buttons
-          if (data['is_application_open'] == true &&
-              (details['apply_links'] as List).isNotEmpty) ...[
-            const SizedBox(height: 18),
-            Wrap(
-              spacing: 10,
-              runSpacing: 10,
-              children: [
-                for (final url in details['apply_links'])
-                  SizedBox(
-                    height: 46,
-                    child: ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: _indigo,
-                        foregroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
+          Builder(
+            builder: (context) {
+              final applyLinks = (details['apply_links'] as List?) ?? const [];
+              final canApply = data['is_application_open'] == true && applyLinks.isNotEmpty;
+              final rawSourceUrl = details['source_url']?.toString().trim() ?? '';
+              final showPortalLink = rawSourceUrl.isNotEmpty &&
+                  !applyLinks.any((link) => link.toString().trim() == rawSourceUrl);
+
+              if (!canApply && !showPortalLink) {
+                return const SizedBox.shrink();
+              }
+              return Padding(
+                padding: const EdgeInsets.only(top: 18),
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    if (canApply)
+                      for (final url in applyLinks)
+                        SizedBox(
+                          height: 46,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: _indigo,
+                              foregroundColor: Colors.white,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                            ),
+                            icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                            label: const Text(
+                              'Official portal',
+                              style: TextStyle(
+                                fontFamily: 'Plus Jakarta Sans',
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            onPressed: () => _launchOfficialUrl(url),
+                          ),
+                        ),
+                    if (showPortalLink)
+                      SizedBox(
+                        height: 46,
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: _indigo,
+                            side: const BorderSide(color: _indigo),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                          icon: const Icon(Icons.link_rounded, size: 18),
+                          label: const Text(
+                            'Portal Link',
+                            style: TextStyle(
+                              fontFamily: 'Plus Jakarta Sans',
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          onPressed: () => _launchOfficialUrl(rawSourceUrl),
                         ),
                       ),
-                      icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                      label: const Text(
-                        'Official portal',
-                        style: TextStyle(
-                          fontFamily: 'Plus Jakarta Sans',
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      onPressed: () => _launchOfficialUrl(url),
-                    ),
-                  ),
-              ],
-            ),
-          ],
+                  ],
+                ),
+              );
+            },
+          ),
         ],
       ],
     ];
@@ -1505,6 +1597,115 @@ class _GuideState extends State<Guide> {
             ),
           ),
         for (final doc in data['documents']) document(doc),
+      ];
+    }
+    if (section == 'submissions') {
+      return [
+        _sectionBox(
+          const Row(
+            children: [
+              Icon(Icons.history_rounded, color: _indigo, size: 18),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Chronological record of your citizen profile submissions.',
+                  style: TextStyle(
+                    fontFamily: 'Plus Jakarta Sans',
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: _ink,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          bg: const Color(0xFFEFF4FF),
+          border: const Color(0xFFCBDDF8),
+        ),
+        const SizedBox(height: 14),
+        if (submissions.isEmpty)
+          _sectionBox(
+            const Row(
+              children: [
+                Icon(Icons.assignment_outlined, color: _indigo, size: 22),
+                SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'No submissions recorded yet. Complete the Citizen Form to save your first profile snapshot.',
+                    style: TextStyle(fontSize: 13, color: _muted),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        for (final sub in submissions)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: _sectionBox(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          sub['full_name']?.toString().trim().isNotEmpty == true
+                              ? sub['full_name'].toString()
+                              : 'Citizen Submission',
+                          style: const TextStyle(
+                            fontFamily: 'Plus Jakarta Sans',
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: _ink,
+                          ),
+                        ),
+                      ),
+                      if (sub['profile_completion_percentage'] != null)
+                        _pill(
+                          '${sub['profile_completion_percentage']}% Complete',
+                          _greenBg,
+                          _green,
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    [
+                      if (sub['occupation']?.toString().trim().isNotEmpty ?? false)
+                        sub['occupation'].toString(),
+                      if (sub['district']?.toString().trim().isNotEmpty ?? false)
+                        sub['district'].toString(),
+                      if (sub['state']?.toString().trim().isNotEmpty ?? false)
+                        sub['state'].toString(),
+                    ].join(' · '),
+                    style: const TextStyle(fontSize: 12.5, color: _muted),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      if (sub['submitted_at']?.toString().trim().isNotEmpty ?? false)
+                        _pill(
+                          'Submitted ${sub['submitted_at'].toString().split('T').first}',
+                          Colors.white,
+                          _soft,
+                          icon: Icons.calendar_today_rounded,
+                        ),
+                      if (sub['documents'] is List)
+                        _pill(
+                          '${(sub['documents'] as List).length} documents',
+                          _lavender,
+                          _indigo,
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+              bg: _slateSurface,
+              border: _slateBorder,
+            ),
+          ),
       ];
     }
     if (section == 'saved') {
@@ -1694,7 +1895,16 @@ class _GuideState extends State<Guide> {
 
   Future<void> _pickReminderDate(Map<String, dynamic> dates) async {
     final title = _reminderController.text.trim();
-    if (title.isEmpty) return;
+    if (title.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Enter a reminder title first, then choose a date.'),
+          ),
+        );
+      }
+      return;
+    }
     final day = await showDatePicker(
       context: context,
       firstDate: DateTime.now(),
