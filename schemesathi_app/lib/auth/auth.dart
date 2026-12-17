@@ -2002,12 +2002,16 @@ class _AuthScreenState extends State<AuthScreen> {
           .pushNamedAndRemoveUntil('/home', (_) => false, arguments: name);
     } else {
       // First-time user: show form setup
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(
-          builder: (_) => CitizenProfileSetupPage(initialEmail: email),
-        ),
-        (_) => false,
-      );
+      Navigator.of(context)
+          .pushNamedAndRemoveUntil('/form', (_) => false, arguments: email);
+    }
+  }
+
+  void _handleSignInTap() {
+    if (kIsWeb || !ClerkAuthService.instance.hasValidPublishableKey) {
+      Navigator.pushNamed(context, '/login');
+    } else {
+      _navigateToLogin();
     }
   }
 
@@ -2052,20 +2056,19 @@ class _AuthScreenState extends State<AuthScreen> {
       email: auth.userEmail,
       clerkUserId: auth.clerkUserId,
     );
+    if (!mounted) return;
     setState(() {
       _isHindi = target == 'हिन्दी';
     });
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            _isHindi ? 'हिंदी सक्रिय (Hindi Active)' : 'English Active',
-          ),
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 1),
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          _isHindi ? 'हिंदी सक्रिय (Hindi Active)' : 'English Active',
         ),
-      );
-    }
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 1),
+      ),
+    );
   }
 
   @override
@@ -2288,9 +2291,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
             // Quick Sign In Link
             TextButton(
-              onPressed: kIsWeb
-                  ? () => Navigator.pushNamed(context, '/login')
-                  : _navigateToLogin,
+              onPressed: _handleSignInTap,
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
                 minimumSize: Size.zero,
@@ -2448,7 +2449,7 @@ class _AuthScreenState extends State<AuthScreen> {
                                 ),
                               ),
                               Text(
-                                '₹6,000/yr',
+                                'Up to ₹6,000/yr',
                                 style: TextStyle(
                                   fontFamily: 'Plus Jakarta Sans',
                                   fontSize: 11,
@@ -2500,7 +2501,7 @@ class _AuthScreenState extends State<AuthScreen> {
                           ),
                           const SizedBox(width: 5),
                           const Text(
-                            'Beti Padhao',
+                            'Beti Bachao',
                             style: TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 10.5,
@@ -2514,7 +2515,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                 ),
 
-                // Floating Entitlement Pill 3: Mudra Subsidy (Bottom Left)
+                // Floating Entitlement Pill 3: PMMY Mudra Loans (Bottom Left)
                 Positioned(
                   bottom: 12,
                   left: 10,
@@ -2546,7 +2547,7 @@ class _AuthScreenState extends State<AuthScreen> {
                           ),
                           SizedBox(width: 5),
                           Text(
-                            'Mudra Subsidy',
+                            'PMMY Mudra Loans',
                             style: TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 10.5,
@@ -2676,18 +2677,18 @@ class _AuthScreenState extends State<AuthScreen> {
                                 ),
                               ),
                               const TextSpan(
-                                text: 'Schemes Published & Verified',
+                                text: 'Published Listings · Reviewed Rules',
                               ),
                             ]
                           : const [
                               TextSpan(
-                                text: 'Reviewed ',
+                                text: 'Published ',
                                 style: TextStyle(
                                   fontWeight: FontWeight.w700,
                                   color: Color(0xFF3525CD),
                                 ),
                               ),
-                              TextSpan(text: 'scheme guidance'),
+                              TextSpan(text: 'listings & reviewed rules'),
                             ],
                     ),
                   ),
@@ -2777,7 +2778,9 @@ class _AuthScreenState extends State<AuthScreen> {
             return Material(
               color: Colors.transparent,
               child: InkWell(
-                onTap: kIsWeb ? _handleGuestExplore : _navigateToLogin,
+                onTap: (kIsWeb || !ClerkAuthService.instance.hasValidPublishableKey)
+                    ? _handleGuestExplore
+                    : _navigateToLogin,
                 borderRadius: BorderRadius.circular(16),
                 child: Container(
                   width: double.infinity,

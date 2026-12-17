@@ -47,6 +47,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   String _selectedAreaType = ''; // rural, urban, peri_urban
   String _selectedDomicileStatus = ''; // yes, in_progress, no
   bool _localResidenceOutside = false;
+  bool _localResidenceOutsideTouched = false;
   String _selectedOccupation = '';
   String _studyLevel = '';
   String _selectedCourse = '';
@@ -1052,6 +1053,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
 
           if (profile['local_residence_outside'] != null) {
             _localResidenceOutside = profile['local_residence_outside'] == true;
+            _localResidenceOutsideTouched = true;
           }
 
           if (profile['occupation'] != null) {
@@ -2119,8 +2121,10 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           contentPadding: EdgeInsets.zero,
           value: _localResidenceOutside,
           activeColor: primaryNavy,
-          onChanged: (val) =>
-              setState(() => _localResidenceOutside = val ?? false),
+          onChanged: (val) => setState(() {
+            _localResidenceOutsideTouched = true;
+            _localResidenceOutside = val ?? false;
+          }),
           title: const Text(
             'Current Local Residence Certificate (if residing outside native state)',
             style: TextStyle(
@@ -2769,7 +2773,11 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         return false;
       }
       final val = item.value;
-      if (val == null || val == false) return false;
+      if (val == null) return false;
+      if (val == false) {
+        return item.key == 'local_residence_outside' &&
+            _localResidenceOutsideTouched;
+      }
       return val.toString().trim().isNotEmpty;
     }).toList();
 
@@ -3050,7 +3058,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            item.value == true ? 'Yes' : item.value.toString(),
+                            _formatReviewValue(item.value),
                             style: const TextStyle(
                               fontSize: 12.5,
                               fontWeight: FontWeight.w600,
@@ -3072,6 +3080,18 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         ),
       ],
     );
+  }
+
+  String _formatReviewValue(dynamic value) {
+    if (value == true) return 'Yes';
+    if (value == false) return 'No';
+    final raw = value.toString().trim();
+    return switch (raw) {
+      'yes' => 'Yes',
+      'no' => 'No',
+      'in_progress' => 'Applied / In Progress',
+      _ => raw,
+    };
   }
 
   Future<void> _loadDocuments() async {
