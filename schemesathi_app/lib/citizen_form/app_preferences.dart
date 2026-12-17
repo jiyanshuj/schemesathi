@@ -49,11 +49,11 @@ class AppPreferences extends ChangeNotifier {
     'West Bengal',
     'Delhi (NCT)',
     'Jammu and Kashmir',
-    'Ladakh',
+    'Ladakh','Andaman and Nicobar Islands','Chandigarh','Dadra and Nagar Haveli and Daman and Diu','Lakshadweep','Puducherry',
   ];
 
   String _currentLanguage = 'English';
-  String _currentState = 'Madhya Pradesh';
+  String _currentState = 'All States';
   bool _initialized = false;
 
   String get currentLanguage => _currentLanguage;
@@ -77,7 +77,7 @@ class AppPreferences extends ChangeNotifier {
       }
 
       // Check remote profile if user is logged in
-      if ((email != null && email.isNotEmpty) || (clerkUserId != null && clerkUserId.isNotEmpty)) {
+      {
         final profile = await FormService.instance.fetchFullProfile(
           clerkUserId: clerkUserId,
           email: email,
@@ -116,7 +116,7 @@ class AppPreferences extends ChangeNotifier {
       await prefs.setString('app_language', language);
 
       // Sync with backend if user has session or email
-      if ((email != null && email.isNotEmpty) || (clerkUserId != null && clerkUserId.isNotEmpty)) {
+      {
         await FormService.instance.updateProfile({
           if (clerkUserId != null && clerkUserId.isNotEmpty) 'clerk_user_id': clerkUserId,
           if (email != null && email.isNotEmpty) 'email': email,
@@ -140,7 +140,7 @@ class AppPreferences extends ChangeNotifier {
       await prefs.setString('user_state', stateName);
 
       // Sync with backend
-      if ((email != null && email.isNotEmpty) || (clerkUserId != null && clerkUserId.isNotEmpty)) {
+      if(stateName!='All States'){
         await FormService.instance.updateProfile({
           if (clerkUserId != null && clerkUserId.isNotEmpty) 'clerk_user_id': clerkUserId,
           if (email != null && email.isNotEmpty) 'email': email,

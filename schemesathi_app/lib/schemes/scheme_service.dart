@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
-import 'package:flutter_dotenv/flutter_dotenv.dart';
+import '../citizen_form/form_service.dart';
 import 'package:http/http.dart' as http;
 
 import 'scheme_model.dart';
@@ -10,29 +10,15 @@ class SchemeService {
   SchemeService._();
   static final SchemeService instance = SchemeService._();
 
-  static String get baseUrl {
-    if (kIsWeb) {
-      return 'http://127.0.0.1:8001';
-    }
+  static String get baseUrl => FormService.baseUrl;
 
-    final envUrl = dotenv.env['BACKEND_URL'];
-    if (envUrl != null && envUrl.trim().isNotEmpty) {
-      final trimmed = envUrl.trim();
-      return trimmed.endsWith('/')
-          ? trimmed.substring(0, trimmed.length - 1)
-          : trimmed;
-    }
-
-    switch (defaultTargetPlatform) {
-      case TargetPlatform.android:
-        return 'http://10.154.62.106:8001';
-      default:
-        return 'http://127.0.0.1:8001';
-    }
+  Future<List<String>> categories() async {
+    final response = await FormService.request('/schemes/categories');
+    return List<String>.from(response['categories']);
   }
 
   /// Fetches schemes stored in MongoDB via the backend `/schemes` endpoint.
-  /// Falls back to default schemes if the backend is unreachable.
+
   Future<List<SchemeItem>> fetchSchemes({
     String? state,
     String? q,
@@ -63,18 +49,13 @@ class SchemeService {
       final response = await http.get(uri).timeout(const Duration(seconds: 12));
 
       if (response.statusCode == 200) {
-        // Run json decoding in compute background isolate to prevent UI thread frame drops
-        final List<SchemeItem> fetched = await compute(_parseSchemesInBackground, response.bodyBytes);
-        if (fetched.isNotEmpty) {
-          return fetched;
-        }
+        return await _parseSchemes(response.bodyBytes);
       }
     } catch (e) {
       debugPrint('SchemeService.fetchSchemes failed: $e');
     }
 
-    // Graceful fallback to verified schemes if backend server isn't reachable
-    return SchemeItem.getDefaultSchemes();
+    throw Exception('Could not load schemes');
   }
 
   /// Fetches personalized scheme recommendations from /eligibility/recommendations
@@ -88,24 +69,16 @@ class SchemeService {
   }) async {
     try {
       final uri = Uri.parse('$baseUrl/eligibility/recommendations');
-      final headers = <String, String>{
-        'Content-Type': 'application/json',
-      };
-      if (sessionToken != null && sessionToken.isNotEmpty) {
-        headers['Authorization'] = 'Bearer $sessionToken';
-      }
-
+      final headers = await FormService.headers();
       final Map<String, dynamic> body = {
         'limit': limit,
         'allow_unapproved': false,
       };
-      if (clerkUserId != null) body['clerk_user_id'] = clerkUserId;
-      if (email != null) body['email'] = email;
       if (state != null && state != 'All States') body['state'] = state;
 
       final response = await http
           .post(uri, headers: headers, body: jsonEncode(body))
-          .timeout(const Duration(seconds: 15));
+          .timeout(const Duration(seconds: 30));
 
       if (response.statusCode == 200) {
         final Map<String, dynamic> data = jsonDecode(utf8.decode(response.bodyBytes));
@@ -121,7 +94,8 @@ class SchemeService {
           if (list is List) {
             for (final item in list) {
               if (item is Map<String, dynamic>) {
-                result[key]!.add(SchemeItem.fromJson(item));
+                final scheme = SchemeItem.fromJson(item);
+                if (!scheme.isOfficialListing) result[key]!.add(scheme);
               }
             }
           }
@@ -140,13 +114,8 @@ class SchemeService {
     String? clerkUserId,
   }) async {
     try {
-      final queryParams = <String, String>{};
-      if (email != null && email.isNotEmpty) queryParams['email'] = email;
-      if (clerkUserId != null && clerkUserId.isNotEmpty) queryParams['clerk_user_id'] = clerkUserId;
-
-      final uri = Uri.parse('$baseUrl/upcoming-milestones').replace(queryParameters: queryParams);
-      final response = await http.get(uri).timeout(const Duration(seconds: 10));
-
+      final uri = Uri.parse('$baseUrl/upcoming-milestones');
+      final response = await http.get(uri, headers: await FormService.headers()).timeout(const Duration(seconds: 30));
       if (response.statusCode == 200) {
         final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
         final raw = data['milestones'];
@@ -174,10 +143,7 @@ class SchemeService {
       final response = await http.get(uri).timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200) {
-        final List<SchemeItem> fetched = await compute(_parseSchemesInBackground, response.bodyBytes);
-        if (fetched.isNotEmpty) {
-          return fetched;
-        }
+        return await _parseSchemes(response.bodyBytes);
       }
     } catch (e) {
       debugPrint('SchemeService.fetchLatestSchemes failed: $e');
@@ -185,32 +151,24 @@ class SchemeService {
     return [];
   }
 
-  static List<SchemeItem> _parseSchemesInBackground(Uint8List bodyBytes) {
-    try {
-      final Map<String, dynamic> body = jsonDecode(utf8.decode(bodyBytes));
-      final dynamic rawList = body['schemes'];
-      if (rawList is List && rawList.isNotEmpty) {
-        final List<SchemeItem> fetched = [];
-        for (final item in rawList) {
-          if (item is Map<String, dynamic>) {
-            try {
-              fetched.add(SchemeItem.fromJson(item));
-            } catch (_) {}
-          }
-        }
-        return fetched;
-      }
-    } catch (e) {
-      debugPrint('Error parsing schemes in background: $e');
-    }
-    return [];
+  static Future<List<SchemeItem>> _parseSchemes(Uint8List bytes) async {
+    // Avoid starting an isolate for a short search result.
+    if (bytes.length < 16 * 1024) return _decodeSchemes(bytes);
+    return compute(_decodeSchemes, bytes);
+  }
+
+  static List<SchemeItem> _decodeSchemes(Uint8List bodyBytes) {
+    // A partial page would corrupt the offset used for the next request.
+    final Map<String, dynamic> body = jsonDecode(utf8.decode(bodyBytes));
+    final rows = body['schemes'] as List;
+    return rows.cast<Map<String, dynamic>>().map(SchemeItem.fromJson).toList();
   }
 
   /// Fetches the list of states present in the database.
   Future<List<String>> fetchStates() async {
     try {
       final uri = Uri.parse('$baseUrl/schemes/states');
-      final response = await http.get(uri).timeout(const Duration(seconds: 5));
+      final response = await http.get(uri).timeout(const Duration(seconds: 12));
       if (response.statusCode == 200) {
         final body = jsonDecode(utf8.decode(response.bodyBytes));
         final dynamic rawStates = body['states'];
@@ -229,16 +187,8 @@ class SchemeService {
     String? state,
   }) async {
     try {
-      final queryParams = <String, String>{};
-      if (email != null && email.isNotEmpty) queryParams['email'] = email;
-      if (clerkUserId != null && clerkUserId.isNotEmpty) queryParams['clerk_user_id'] = clerkUserId;
-      if (state != null && state.isNotEmpty && state.toLowerCase() != 'all') {
-        queryParams['state'] = state;
-      }
-
-      final uri = Uri.parse('$baseUrl/notifications').replace(queryParameters: queryParams);
-      final response = await http.get(uri).timeout(const Duration(seconds: 8));
-
+      final uri = Uri.parse('$baseUrl/notifications');
+      final response = await http.get(uri, headers: await FormService.headers()).timeout(const Duration(seconds: 30));
       if (response.statusCode == 200) {
         final Map<String, dynamic> body = jsonDecode(utf8.decode(response.bodyBytes));
         return body;
@@ -271,7 +221,7 @@ class SchemeService {
         queryParams['level'] = level.trim();
       }
       final uri = Uri.parse('$baseUrl/schemes/count').replace(queryParameters: queryParams);
-      final response = await http.get(uri).timeout(const Duration(seconds: 5));
+      final response = await http.get(uri).timeout(const Duration(seconds: 12));
       if (response.statusCode == 200) {
         final body = jsonDecode(response.body);
         return body['count'] as int?;

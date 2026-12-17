@@ -1,4 +1,9 @@
+import 'dart:math';
+
+import '../auth/auth.dart';
+
 import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
@@ -42,6 +47,7 @@ class CitizenFormData {
   final String? email;
   final String? clerkUserId;
   final String? annualIncome;
+  final int? householdSize;
   final String? tenthBoard;
   final String? tenthMarks;
   final String? twelfthBoard;
@@ -51,30 +57,31 @@ class CitizenFormData {
   CitizenFormData({
     required this.fullName,
     required this.dob,
-    this.gender = 'Male',
-    this.maritalStatus = 'Never Married',
-    this.state = 'Madhya Pradesh',
-    this.district = 'Bhopal',
+    this.gender = '',
+    this.maritalStatus = '',
+    this.state = '',
+    this.district = '',
     this.tehsil = '',
-    this.areaType = 'rural',
-    this.domicileStatus = 'yes',
+    this.areaType = '',
+    this.domicileStatus = '',
     this.localResidenceOutside = false,
     this.familyId = '',
     required this.occupation,
-    this.studyLevel = 'College / University',
-    this.educationCourse = 'Undergraduate Year 2 (B.Tech / B.Sc / B.A / B.Com)',
-    this.institutionType = 'Government',
+    this.studyLevel = '',
+    this.educationCourse = '',
+    this.institutionType = '',
     this.schoolOrCollegeName = '',
-    this.socialCategory = 'General (Unreserved)',
-    this.casteCertificateStatus = 'Yes (Available)',
-    this.pwdStatus = 'No',
-    this.minorityStatus = 'No',
-    this.incomeCertificateStatus = 'Yes (Available & Valid)',
+    this.socialCategory = '',
+    this.casteCertificateStatus = '',
+    this.pwdStatus = '',
+    this.minorityStatus = '',
+    this.incomeCertificateStatus = '',
     this.documents = const [],
-    this.language = 'EN',
+    this.language = '',
     this.email,
     this.clerkUserId,
     this.annualIncome,
+    this.householdSize,
     this.tenthBoard,
     this.tenthMarks,
     this.twelfthBoard,
@@ -94,7 +101,7 @@ class CitizenFormData {
       'area_type': areaType,
       'domicile_status': domicileStatus,
       'local_residence_outside': localResidenceOutside,
-      'family_id': familyId,
+      'household_size': householdSize,
       'occupation': occupation,
       'study_level': studyLevel,
       'education_course': educationCourse,
@@ -108,7 +115,8 @@ class CitizenFormData {
       'documents': documents,
       'language': language,
       if (email != null && email!.isNotEmpty) 'email': email,
-      if (clerkUserId != null && clerkUserId!.isNotEmpty) 'clerk_user_id': clerkUserId,
+      if (clerkUserId != null && clerkUserId!.isNotEmpty)
+        'clerk_user_id': clerkUserId,
       if (annualIncome != null) 'annual_income': annualIncome,
       if (tenthBoard != null) 'tenth_board': tenthBoard,
       if (tenthMarks != null) 'tenth_marks': tenthMarks,
@@ -123,150 +131,108 @@ class FormService {
   FormService._();
   static final FormService instance = FormService._();
 
-  static const String defaultLocalHost = '10.154.62.106';
-
-  /// In-memory cache of the user's selected state from the form submission
   static String? cachedUserState;
-
   static String get baseUrl {
-    if (kIsWeb) {
-      return 'http://127.0.0.1:8001';
+    const build = String.fromEnvironment('BACKEND_URL');
+    final configured = build.isNotEmpty
+        ? build
+        : (dotenv.isInitialized ? dotenv.maybeGet('BACKEND_URL') : null);
+    if (configured != null && configured.trim().isNotEmpty) {
+      return configured.trim().replaceFirst(RegExp(r'/+$'), '');
     }
-
-    final envUrl = dotenv.env['BACKEND_URL'];
-    if (envUrl != null && envUrl.trim().isNotEmpty) {
-      final trimmed = envUrl.trim();
-      return trimmed.endsWith('/')
-          ? trimmed.substring(0, trimmed.length - 1)
-          : trimmed;
-    }
-
-    switch (defaultTargetPlatform) {
-      case TargetPlatform.android:
-        return 'http://10.154.62.106:8001';
-      default:
-        return 'http://127.0.0.1:8001';
-    }
+    return !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+        ? 'http://10.0.2.2:8001'
+        : 'http://127.0.0.1:8001';
   }
 
-  /// Checks whether a citizen profile already exists for [email] or locally.
-  Future<bool> checkProfile(String email) async {
-    // 1. Check local persistent storage for this specific email or any completed profile
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final hasCompletedEmail = prefs.getBool('profile_completed_${email.trim().toLowerCase()}');
-      if (hasCompletedEmail == true) {
-        return true;
-      }
-      final hasCompletedGeneral = prefs.getBool('profile_completed_general');
-      if (hasCompletedGeneral == true) {
-        return true;
-      }
-    } catch (_) {}
-
-    // 2. Check remote backend MongoDB
-    final url = Uri.parse('$baseUrl/profile').replace(
-      queryParameters: {'email': email.trim().toLowerCase()},
-    );
-
-    try {
-      final res = await http.get(url).timeout(const Duration(seconds: 4));
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body);
-        final exists = body['exists'] == true;
-        if (exists) {
-          // Cache locally for future instant checks
-          markProfileCompletedLocally(email: email, state: body['state']);
-        }
-        return exists;
-      }
-      return false;
-    } catch (_) {
-      // If network fails, check if we have any cached state or local profile indicator
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        return prefs.getString('user_state') != null || prefs.getBool('profile_completed_general') == true;
-      } catch (_) {
-        return false;
-      }
+  static Future<String>? _guest;
+  static Future<String> _guestToken() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString('guest_session');
+    if (saved != null) return saved;
+    final random = Random.secure();
+    final token = List.generate(
+      32,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    if (!await prefs.setString('guest_session', token)) {
+      throw StateError('Session storage unavailable');
     }
+    return token;
   }
 
-  /// Mark the profile completed in SharedPreferences so form never shows again
-  Future<void> markProfileCompletedLocally({String? email, String? state}) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool('profile_completed_general', true);
-      if (email != null && email.trim().isNotEmpty) {
-        await prefs.setBool('profile_completed_${email.trim().toLowerCase()}', true);
-      }
-      if (state != null && state.trim().isNotEmpty) {
-        await prefs.setString('user_state', state.trim());
-        cachedUserState = state.trim();
-      }
-    } catch (_) {}
+  static Future<void> clearSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('guest_session');
+    await prefs.remove('user_state');
+    cachedUserState = null;
+    _guest = null;
   }
 
-  /// Quick check if profile was completed locally on this device
+  static Future<Map<String, String>> headers() async {
+    final auth = ClerkAuthService.instance;
+    return {
+      'Content-Type': 'application/json',
+      if (auth.isSignedIn || auth.clerkUserId != null)
+        'Authorization': 'Bearer ${await auth.currentToken()}'
+      else
+        'X-Guest-Token': await (_guest ??= _guestToken()),
+    };
+  }
+
+  static Future<Map<String, dynamic>> request(
+    String path, {
+    Map<String, dynamic>? post,
+  }) async {
+    final url = Uri.parse('$baseUrl$path');
+    final h = await headers();
+    final response =
+        await (post == null
+                ? http.get(url, headers: h)
+                : http.post(url, headers: h, body: jsonEncode(post)))
+            .timeout(Duration(seconds: path.endsWith('/ask') ? 120 : 30));
+    if (response.statusCode != 200) {
+      throw Exception(
+        'Service unavailable (${response.statusCode}). Please retry.',
+      );
+    }
+    return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+  }
+
+  Future<bool> checkProfile(String email) => isProfileCompletedLocally(email);
+
   Future<bool> isProfileCompletedLocally([String? email]) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      if (email != null && email.trim().isNotEmpty) {
-        final emailCompleted = prefs.getBool('profile_completed_${email.trim().toLowerCase()}');
-        return emailCompleted == true;
-      }
-      return false;
+      return (await request('/profile'))['exists'] == true;
     } catch (_) {
       return false;
     }
   }
 
-  /// Fetches the user profile state from backend (or fallback to cached/last submitted state).
-  Future<String?> fetchUserProfileState({String? email, String? name}) async {
-    final queryParams = <String, String>{};
-    if (email != null && email.trim().isNotEmpty) {
-      queryParams['email'] = email.trim();
-    } else if (name != null && name.trim().isNotEmpty) {
-      queryParams['name'] = name.trim();
-    }
-
-    final url = Uri.parse('$baseUrl/profile').replace(queryParameters: queryParams);
-
-    try {
-      final res = await http.get(url).timeout(const Duration(seconds: 5));
-      if (res.statusCode == 200) {
-        final body = jsonDecode(res.body);
-        final state = body['state'];
-        if (state is String && state.trim().isNotEmpty) {
-          return state.trim();
-        }
-      }
-    } catch (_) {}
-    return null;
-  }
+  Future<String?> fetchUserProfileState({String? email, String? name}) async =>
+      (await fetchFullProfile())?['state']?.toString();
 
   /// Submits the citizen profile data to the backend.
   Future<Map<String, dynamic>> submitCitizenProfile(
-      CitizenFormData data) async {
+    CitizenFormData data,
+  ) async {
     final url = Uri.parse('$baseUrl/submit');
 
     final response = await http
-        .post(
-          url,
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode(data.toJson()),
-        )
+        .post(url, headers: await headers(), body: jsonEncode(data.toJson()))
         .timeout(
           const Duration(seconds: 10),
           onTimeout: () => throw Exception(
-              'Connection timed out. Check if backend is running at $baseUrl.'),
+            'Connection timed out. Check if backend is running at $baseUrl.',
+          ),
         );
 
     if (response.statusCode >= 200 && response.statusCode < 300) {
-      return jsonDecode(response.body) as Map<String, dynamic>;
+      return jsonDecode(utf8.decode(response.bodyBytes))
+          as Map<String, dynamic>;
     } else {
       throw Exception(
-        'Server returned ${response.statusCode}: ${response.body}',
+        'Profile could not be saved. Check the fields and try again.',
       );
     }
   }
@@ -280,20 +246,23 @@ class FormService {
   }) async {
     try {
       final url = Uri.parse('$baseUrl/users/sync');
-      final response = await http.post(
-        url,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'clerk_user_id': clerkUserId,
-          'email': email,
-          'full_name': fullName,
-          'avatar_url': avatarUrl,
-          'provider': 'google',
-        }),
-      ).timeout(const Duration(seconds: 10));
+      final response = await http
+          .post(
+            url,
+            headers: await headers(),
+            body: jsonEncode({
+              'clerk_user_id': clerkUserId,
+              'email': email,
+              'full_name': fullName,
+              'avatar_url': avatarUrl,
+              'provider': 'google',
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
-        return jsonDecode(response.body) as Map<String, dynamic>;
+        return jsonDecode(utf8.decode(response.bodyBytes))
+            as Map<String, dynamic>;
       }
     } catch (e) {
       debugPrint('[CitizenFormService] syncClerkUser error: $e');
@@ -307,16 +276,13 @@ class FormService {
     String? email,
   }) async {
     try {
-      final queryParams = <String, String>{};
-      if (clerkUserId != null && clerkUserId.trim().isNotEmpty) {
-        queryParams['clerk_user_id'] = clerkUserId.trim();
-      } else if (email != null && email.trim().isNotEmpty) {
-        queryParams['email'] = email.trim();
-      }
-      final url = Uri.parse('$baseUrl/profiles/me').replace(queryParameters: queryParams);
-      final response = await http.get(url).timeout(const Duration(seconds: 10));
+      final url = Uri.parse('$baseUrl/profiles/me');
+      final response = await http
+          .get(url, headers: await headers())
+          .timeout(const Duration(seconds: 10));
       if (response.statusCode == 200) {
-        return jsonDecode(response.body) as Map<String, dynamic>;
+        return jsonDecode(utf8.decode(response.bodyBytes))
+            as Map<String, dynamic>;
       }
     } catch (e) {
       debugPrint('[CitizenFormService] fetchFullProfile error: $e');
@@ -325,16 +291,17 @@ class FormService {
   }
 
   /// Partially or fully updates citizen profile fields
-  Future<Map<String, dynamic>?> updateProfile(Map<String, dynamic> updates) async {
+  Future<Map<String, dynamic>?> updateProfile(
+    Map<String, dynamic> updates,
+  ) async {
     try {
       final url = Uri.parse('$baseUrl/profiles/me');
-      final response = await http.put(
-        url,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode(updates),
-      ).timeout(const Duration(seconds: 10));
+      final response = await http
+          .put(url, headers: await headers(), body: jsonEncode(updates))
+          .timeout(const Duration(seconds: 10));
       if (response.statusCode >= 200 && response.statusCode < 300) {
-        return jsonDecode(response.body) as Map<String, dynamic>;
+        return jsonDecode(utf8.decode(response.bodyBytes))
+            as Map<String, dynamic>;
       }
     } catch (e) {
       debugPrint('[CitizenFormService] updateProfile error: $e');
@@ -359,13 +326,12 @@ class FormService {
       if (email != null) body['email'] = email;
       if (state != null) body['state'] = state;
 
-      final response = await http.post(
-        url,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode(body),
-      ).timeout(const Duration(seconds: 15));
+      final response = await http
+          .post(url, headers: await headers(), body: jsonEncode(body))
+          .timeout(const Duration(seconds: 15));
       if (response.statusCode == 200) {
-        return jsonDecode(response.body) as Map<String, dynamic>;
+        return jsonDecode(utf8.decode(response.bodyBytes))
+            as Map<String, dynamic>;
       }
     } catch (e) {
       debugPrint('[CitizenFormService] fetchRecommendations error: $e');

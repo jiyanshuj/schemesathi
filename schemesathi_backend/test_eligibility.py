@@ -234,13 +234,13 @@ def test_missing_documents_non_mandatory_stays_eligible():
     print("[PASS] test_missing_documents_non_mandatory_stays_eligible")
 
 
-def test_mandatory_document_at_application_missing_causes_ineligibility():
+def test_mandatory_document_at_application_is_readiness_only():
     engine = EligibilityEngine()
 
     scheme = StructuredSchemeRules(
         scheme_key="special_grant",
         approval_status=ApprovalStatus.APPROVED,
-        root_group=ConditionGroup(operator=RuleOperator.AND, conditions=[]),
+        root_group=ConditionGroup(conditions=[Criterion(rule_id="age", condition_type="age", field_name="age", description="Adult", min_value=18)]),
         required_documents=[
             DocumentRequirement(
                 doc_name="Caste Certificate",
@@ -251,11 +251,11 @@ def test_mandatory_document_at_application_missing_causes_ineligibility():
         is_active=True,
     )
 
-    citizen = CitizenProfile(documents=["Aadhaar Card"])
+    citizen = CitizenProfile(age=25, documents=["Aadhaar Card"])
     result = engine.evaluate(scheme, citizen)
-    assert result.status == EvaluationStatus.INELIGIBLE
+    assert result.status == EvaluationStatus.ELIGIBLE
     assert "Caste Certificate" in result.mandatory_documents_missing
-    print("[PASS] test_mandatory_document_at_application_missing_causes_ineligibility")
+    print("[PASS] test_mandatory_document_at_application_is_readiness_only")
 
 
 def test_expired_or_inactive_schemes_never_recommended():
@@ -292,13 +292,13 @@ def test_active_scheme_with_closed_application_window():
     scheme = StructuredSchemeRules(
         scheme_key="annual_scholarship",
         approval_status=ApprovalStatus.APPROVED,
-        root_group=ConditionGroup(operator=RuleOperator.AND, conditions=[]),
+        root_group=ConditionGroup(operator=RuleOperator.AND, conditions=[Criterion(rule_id="age", condition_type="age", field_name="age", description="Adult", min_value=18)]),
         is_active=True,
         application_status=ApplicationStatus.CLOSED,
         application_end_date=yesterday,
     )
 
-    citizen = CitizenProfile()
+    citizen = CitizenProfile(age=25)
     result = engine.evaluate(scheme, citizen)
     assert result.status == EvaluationStatus.ELIGIBLE  # Citizen qualifies
     assert result.is_active is True                    # Scheme is active policy
@@ -371,7 +371,7 @@ if __name__ == "__main__":
     test_age_out_of_range_ineligible()
     test_or_conditions_evaluation()
     test_missing_documents_non_mandatory_stays_eligible()
-    test_mandatory_document_at_application_missing_causes_ineligibility()
+    test_mandatory_document_at_application_is_readiness_only()
     test_expired_or_inactive_schemes_never_recommended()
     test_active_scheme_with_closed_application_window()
     test_unapproved_rules_cannot_participate_in_matching()
