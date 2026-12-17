@@ -1,5 +1,6 @@
 import '../schemes/guidance.dart';
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 
 import '../auth/auth.dart';
@@ -32,8 +33,10 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   String _userState = AppPreferences.instance.currentState;
   String? _schemesInitialSearchQuery; // For unified search bar
 
-  // Search controller for top bar
+  // Search controller & Hero Carousel
   final TextEditingController _topSearchController = TextEditingController();
+  final PageController _heroPageController = PageController();
+  int _heroPageIndex = 0;
 
   // Personalized Eligibility & Recommendations state
   List<SchemeItem> _recommendedSchemes = [];
@@ -41,6 +44,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   bool _recommendationsFailed = false;
   int _eligibleCount = 0;
   int _profileCompletionPct = 0;
+  List<String> _missingCoreFields = [];
+  Set<String> _savedSchemeKeys = {};
   List<String> _categories=[];
 
   // Upcoming Milestones state
@@ -74,6 +79,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   void dispose() {
     AppPreferences.instance.removeListener(_onPreferencesChanged);
     _topSearchController.dispose();
+    _heroPageController.dispose();
     super.dispose();
   }
 
@@ -169,11 +175,19 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
           clerkUserId: uid,
           email: email,
         );
-        if (profile != null && profile['profile_completion_percentage'] != null) {
+        if (profile != null && mounted) {
           final pct = profile['profile_completion_percentage'];
-          if (pct is num && mounted) {
-            setState(() => _profileCompletionPct = pct.toInt());
-          }
+          final rawMissing = profile['missing_core_fields'];
+          final rawSaved = profile['saved_schemes'];
+          setState(() {
+            if (pct is num) _profileCompletionPct = pct.toInt();
+            _missingCoreFields = rawMissing is List
+                ? rawMissing.map((e) => e.toString()).toList()
+                : [];
+            _savedSchemeKeys = rawSaved is List
+                ? rawSaved.map((e) => e.toString()).toSet()
+                : {};
+          });
         }
       }
 
@@ -228,10 +242,61 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
 
   void _navigateToEligibleSchemes()=>_guide('check');
 
+  Future<void> _toggleSavedScheme(SchemeItem scheme) async {
+    final key = scheme.id;
+    if (key.isEmpty) return;
+    final wasSaved = _savedSchemeKeys.contains(key);
+    final updated = Set<String>.from(_savedSchemeKeys);
+    if (wasSaved) {
+      updated.remove(key);
+    } else {
+      updated.add(key);
+    }
+    setState(() => _savedSchemeKeys = updated);
+    final res = await FormService.instance.updateProfile({
+      'saved_schemes': updated.toList(),
+    });
+    if (!mounted) return;
+    if (res == null) {
+      // Revert optimistic toggle if backend save failed.
+      setState(() {
+        if (wasSaved) {
+          _savedSchemeKeys.add(key);
+        } else {
+          _savedSchemeKeys.remove(key);
+        }
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not update saved schemes. Please retry.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          wasSaved
+              ? 'Removed "${scheme.title}" from saved'
+              : 'Saved "${scheme.title}"',
+        ),
+        backgroundColor: _dark,
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
   void _openCategory(String category) {
     setState(() {
-      _selectedCategoryFilter = category;
-      _schemesInitialFilterIndex = null;
+      if (category.trim().toLowerCase() == 'eligible') {
+        _selectedCategoryFilter = null;
+        _schemesInitialFilterIndex = 1;
+      } else {
+        _selectedCategoryFilter = category;
+        _schemesInitialFilterIndex = null;
+      }
       _selectedTab = 1;
     });
   }
@@ -556,9 +621,12 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                         constraints: const BoxConstraints(),
                       );
                     }
-                    return const Padding(
-                      padding: EdgeInsets.only(right: 12),
-                      child: Icon(Icons.mic_none_rounded, size: 18, color: _muted),
+                    return IconButton(
+                      tooltip: 'Quick search suggestions',
+                      icon: const Icon(Icons.mic_none_rounded, size: 18, color: _muted),
+                      onPressed: _showQuickSearchSuggestions,
+                      padding: const EdgeInsets.only(right: 8),
+                      constraints: const BoxConstraints(),
                     );
                   },
                 ),
@@ -641,6 +709,45 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
 
   // ── Hero Banner ───────────────────────────────────────────────────────────
   Widget _buildHeroBanner() {
+    final slides = [
+      (
+        title: 'Government Schemes\nMade Simple for Everyone',
+        subtitle:
+            'Find schemes, check eligibility, know required documents and get official links — all in one place.',
+        cta: _eligibleCount > 0
+            ? 'Check My Eligibility ($_eligibleCount Eligible)'
+            : 'Check My Eligibility',
+        onPressed: _navigateToEligibleSchemes,
+        icon: Icons.verified_user_rounded,
+      ),
+      (
+        title: 'Prepare Your Documents\nBefore Applying',
+        subtitle:
+            'Review required certificates and mark what you already have ready for faster verification.',
+        cta: 'Open Document Checklist',
+        onPressed: () => _guide('documents'),
+        icon: Icons.folder_copy_rounded,
+      ),
+      (
+        title: 'Bookmark & Compare\nYour Shortlisted Schemes',
+        subtitle:
+            'Keep track of saved schemes, personal application status, and cited official sources.',
+        cta: _savedSchemeKeys.isNotEmpty
+            ? 'View Saved (${_savedSchemeKeys.length})'
+            : 'View Saved Schemes',
+        onPressed: () => _guide('saved'),
+        icon: Icons.bookmark_rounded,
+      ),
+      (
+        title: 'Stay Ahead of Deadlines\n& Renewal Dates',
+        subtitle:
+            'Manage custom reminders and monitor upcoming application windows for your profile.',
+        cta: 'Manage My Reminders',
+        onPressed: () => _guide('reminders'),
+        icon: Icons.event_available_rounded,
+      ),
+    ];
+
     return Container(
       decoration: BoxDecoration(
         gradient: const LinearGradient(
@@ -668,80 +775,126 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 14),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Expanded(
-                      child: Column(
+                SizedBox(
+                  height: 176,
+                  child: PageView.builder(
+                    controller: _heroPageController,
+                    itemCount: slides.length,
+                    onPageChanged: (index) => setState(() => _heroPageIndex = index),
+                    itemBuilder: (context, index) {
+                      final slide = slides[index];
+                      return Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Text(
-                            'Government Schemes\nMade Simple for Everyone',
-                            style: TextStyle(
-                              fontSize: 17, fontWeight: FontWeight.w800,
-                              color: Color(0xFF0F172A), height: 1.3,
-                              fontFamily: 'Plus Jakarta Sans',
-                            ),
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      slide.title,
+                                      style: const TextStyle(
+                                        fontSize: 17, fontWeight: FontWeight.w800,
+                                        color: Color(0xFF0F172A), height: 1.3,
+                                        fontFamily: 'Plus Jakarta Sans',
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      slide.subtitle,
+                                      maxLines: 3,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 11.5, color: Color(0xFF475569),
+                                        height: 1.45, fontFamily: 'Plus Jakarta Sans',
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              index == 0
+                                  ? CustomPaint(
+                                      size: const Size(80, 64),
+                                      painter: _ParliamentPainter(),
+                                    )
+                                  : Container(
+                                      width: 68,
+                                      height: 64,
+                                      decoration: BoxDecoration(
+                                        color: Colors.white.withValues(alpha: 0.78),
+                                        borderRadius: BorderRadius.circular(18),
+                                        border: Border.all(
+                                          color: const Color(0xFFFDE68A),
+                                        ),
+                                      ),
+                                      child: Icon(
+                                        slide.icon,
+                                        color: const Color(0xFFD97706),
+                                        size: 32,
+                                      ),
+                                    ),
+                            ],
                           ),
-                          SizedBox(height: 8),
-                          Text(
-                            'Find schemes, check eligibility, know required documents and get official links — all in one place.',
-                            style: TextStyle(
-                              fontSize: 11.5, color: Color(0xFF475569),
-                              height: 1.5, fontFamily: 'Plus Jakarta Sans',
+                          ElevatedButton.icon(
+                            onPressed: slide.onPressed,
+                            icon: const Text('', style: TextStyle(fontSize: 0)),
+                            label: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  slide.cta,
+                                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                                ),
+                                const SizedBox(width: 6),
+                                const Icon(Icons.arrow_forward_rounded, size: 14),
+                              ],
+                            ),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: _dark, foregroundColor: Colors.white,
+                              elevation: 4,
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
                             ),
                           ),
                         ],
-                      ),
-                    ),
-                    // Parliament SVG placeholder
-                    const SizedBox(width: 12),
-                    CustomPaint(
-                      size: const Size(80, 64),
-                      painter: _ParliamentPainter(),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                ElevatedButton.icon(
-                  onPressed: _navigateToEligibleSchemes,
-                  icon: const Text('', style: TextStyle(fontSize: 0)),
-                  label: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _eligibleCount > 0
-                            ? 'Check My Eligibility ($_eligibleCount Eligible)'
-                            : 'Check My Eligibility',
-                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
-                      ),
-                      const SizedBox(width: 6),
-                      const Icon(Icons.arrow_forward_rounded, size: 14),
-                    ],
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: _dark, foregroundColor: Colors.white,
-                    elevation: 4,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
-                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                      );
+                    },
                   ),
                 ),
-                const SizedBox(height: 14),
-                // Dots
+                const SizedBox(height: 10),
+                // Clickable interactive dots
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
-                  children: List.generate(4, (i) => Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 2),
-                    width: i == 0 ? 8 : 6, height: i == 0 ? 8 : 6,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: i == 0 ? _dark : const Color(0xFFCBD5E1),
-                    ),
-                  )),
+                  children: List.generate(slides.length, (i) {
+                    final active = i == _heroPageIndex;
+                    return GestureDetector(
+                      onTap: () {
+                        _heroPageController.animateToPage(
+                          i,
+                          duration: const Duration(milliseconds: 280),
+                          curve: Curves.easeOut,
+                        );
+                      },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 200),
+                        margin: const EdgeInsets.symmetric(horizontal: 3),
+                        width: active ? 16 : 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(99),
+                          color: active ? _dark : const Color(0xFFCBD5E1),
+                        ),
+                      ),
+                    );
+                  }),
                 ),
               ],
             ),
@@ -803,8 +956,13 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                     ),
                   ),
                   const SizedBox(height: 4),
-                  const Text('Get more accurate scheme recommendations',
-                    style: TextStyle(fontSize: 10.5, color: _muted, fontFamily: 'Plus Jakarta Sans'),
+                  Text(
+                    _missingCoreFields.isNotEmpty
+                        ? 'Missing: ${_missingCoreFields.take(3).map((f) => f.replaceAll('_', ' ')).join(', ')}'
+                        : (pct >= 100
+                            ? 'All core eligibility fields ready'
+                            : 'Get more accurate scheme recommendations'),
+                    style: const TextStyle(fontSize: 10.5, color: _muted, fontFamily: 'Plus Jakarta Sans'),
                     overflow: TextOverflow.ellipsis,
                   ),
                 ],
@@ -1137,8 +1295,43 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             ),
           )
         else ...[
-          if(_selectedFilter != 3 && _recommendationsFailed) OutlinedButton(onPressed:_loadPersonalizedEligibility,child:const Text('Could not load matches. Retry'))
-          else if(schemesToShow.isEmpty) const Text('No matching published schemes yet.'),
+          if (_selectedFilter != 3 && _recommendationsFailed)
+            OutlinedButton.icon(
+              onPressed: _loadPersonalizedEligibility,
+              icon: const Icon(Icons.refresh_rounded, size: 16),
+              label: const Text('Could not load matches. Retry'),
+            )
+          else if (schemesToShow.isEmpty)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: _border),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.filter_list_off_rounded, color: _muted, size: 20),
+                  const SizedBox(width: 10),
+                  const Expanded(
+                    child: Text(
+                      'No schemes matched this filter yet.',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: _muted,
+                        fontFamily: 'Plus Jakarta Sans',
+                      ),
+                    ),
+                  ),
+                  if (_selectedFilter != 0)
+                    TextButton(
+                      onPressed: () => setState(() => _selectedFilter = 0),
+                      child: const Text('Show All'),
+                    ),
+                ],
+              ),
+            ),
           for (int idx = 0; idx < schemesToShow.take(3).length; idx++) ...[
             _buildSchemeCardFromItem(schemesToShow[idx]),
             if (idx < schemesToShow.take(3).length - 1) const SizedBox(height: 12),
@@ -1174,6 +1367,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
       ));
     }
 
+    final isSaved = _savedSchemeKeys.contains(scheme.id);
     return _buildSchemeCard(
       badge: badge,
       badgeColor: badgeColor,
@@ -1185,6 +1379,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
       imageIcon: scheme.iconFallback,
       imageColor: scheme.iconBg,
       buttonLabel: 'View Details →',
+      isSaved: isSaved,
+      onToggleSave: () => _toggleSavedScheme(scheme),
       onTap: () => _showSchemeDetails(scheme),
     );
   }
@@ -1202,6 +1398,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
     required IconData imageIcon,
     required Color imageColor,
     required String buttonLabel,
+    bool isSaved = false,
+    VoidCallback? onToggleSave,
     VoidCallback? onTap,
     bool showDots = false,
   }) {
@@ -1237,7 +1435,17 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                   ],
                 ),
               ),
-              const Icon(Icons.favorite_border_rounded, size: 20, color: _muted),
+              IconButton(
+                tooltip: isSaved ? 'Remove bookmark' : 'Save scheme',
+                onPressed: onToggleSave,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(),
+                icon: Icon(
+                  isSaved ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                  size: 20,
+                  color: isSaved ? const Color(0xFFDC2626) : _muted,
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 12),
@@ -1473,6 +1681,374 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             ),
         ],
       ],
+    );
+  }
+
+  void _showQuickSearchSuggestions() {
+    const suggestions = [
+      'Scholarship',
+      'PM Kisan',
+      'Health Insurance',
+      'Education Loan',
+      'Pension',
+      'MSME',
+      'Housing',
+      'Disability',
+    ];
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) => Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+            decoration: const BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFE2E8F0),
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                const Text(
+                  'Quick Search Topics',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: _dark,
+                    fontFamily: 'Plus Jakarta Sans',
+                  ),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Tap a topic to search across published government schemes:',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: _muted,
+                    fontFamily: 'Plus Jakarta Sans',
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: suggestions
+                      .map(
+                        (topic) => ActionChip(
+                          avatar: const Icon(Icons.search_rounded, size: 15, color: _navy),
+                          label: Text(
+                            topic,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: _dark,
+                              fontFamily: 'Plus Jakarta Sans',
+                            ),
+                          ),
+                          backgroundColor: const Color(0xFFF8FAFC),
+                          side: const BorderSide(color: Color(0xFFE2E8F0)),
+                          onPressed: () {
+                            Navigator.pop(sheetCtx);
+                            _topSearchController.text = topic;
+                            setState(() {
+                              _schemesInitialSearchQuery = topic;
+                              _selectedCategoryFilter = null;
+                              _schemesInitialFilterIndex = 0;
+                              _selectedTab = 1;
+                            });
+                          },
+                        ),
+                      )
+                      .toList(),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showHomeAIAssistantModal() {
+    final candidates = <SchemeItem>[
+      ..._recommendedSchemes.where((s) => !s.isOfficialListing),
+      for (final s in _latestSchemes)
+        if (!s.isOfficialListing && !_recommendedSchemes.any((r) => r.id == s.id)) s,
+    ];
+    final questionCtrl = TextEditingController();
+    SchemeItem? selectedScheme = candidates.isNotEmpty ? candidates.first : null;
+    bool asking = false;
+    Map<String, dynamic> reply = {};
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (context, setModalState) {
+          Future<void> submitQuestion([String? override]) async {
+            final q = (override ?? questionCtrl.text).trim();
+            if (override != null) questionCtrl.text = q;
+            if (selectedScheme == null || asking) return;
+            if (q.length < 2) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Enter at least 2 characters to ask.')),
+              );
+              return;
+            }
+            setModalState(() {
+              asking = true;
+              reply = {};
+            });
+            try {
+              final res = await FormService.request(
+                '/schemes/${Uri.encodeComponent(selectedScheme!.id)}/ask',
+                post: {'question': q},
+              );
+              if (context.mounted) {
+                setModalState(() => reply = res);
+              }
+            } catch (e) {
+              if (context.mounted) {
+                setModalState(() {
+                  reply = {
+                    'answer': e.toString().contains('429')
+                        ? 'Too many questions right now. Please wait a moment and retry.'
+                        : 'Reviewed AI guidance is temporarily unavailable for this scheme.',
+                  };
+                });
+              }
+            } finally {
+              if (context.mounted) {
+                setModalState(() => asking = false);
+              }
+            }
+          }
+
+          return Padding(
+            padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 680),
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+                  decoration: const BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+                  ),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 40,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFE2E8F0),
+                              borderRadius: BorderRadius.circular(99),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF2F3FF),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: const Icon(Icons.smart_toy_rounded, color: Color(0xFF3525CD)),
+                            ),
+                            const SizedBox(width: 12),
+                            const Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Sathi Official-Source Q&A',
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w800,
+                                      color: _dark,
+                                      fontFamily: 'Plus Jakarta Sans',
+                                    ),
+                                  ),
+                                  Text(
+                                    'Ask questions answered directly from reviewed official sources',
+                                    style: TextStyle(fontSize: 11.5, color: _muted),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.close_rounded, color: _muted),
+                              onPressed: () => Navigator.pop(sheetCtx),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 14),
+                        if (candidates.isEmpty) ...[
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(16),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFF8FAFC),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: const Color(0xFFE2E8F0)),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'Browse the Schemes tab to pick a reviewed scheme and ask questions about its official criteria.',
+                                  style: TextStyle(fontSize: 13, color: _muted),
+                                ),
+                                const SizedBox(height: 12),
+                                ElevatedButton(
+                                  onPressed: () {
+                                    Navigator.pop(sheetCtx);
+                                    setState(() => _selectedTab = 1);
+                                  },
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: _navy,
+                                    foregroundColor: Colors.white,
+                                  ),
+                                  child: const Text('Browse Schemes'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ] else ...[
+                          DropdownButtonFormField<SchemeItem>(
+                            initialValue: selectedScheme,
+                            isExpanded: true,
+                            decoration: InputDecoration(
+                              labelText: 'Select reviewed scheme',
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            ),
+                            items: candidates
+                                .take(15)
+                                .map(
+                                  (s) => DropdownMenuItem<SchemeItem>(
+                                    value: s,
+                                    child: Text(s.title, overflow: TextOverflow.ellipsis),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: (val) => setModalState(() {
+                              selectedScheme = val;
+                              reply = {};
+                            }),
+                          ),
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              'Who is eligible?',
+                              'What documents are needed?',
+                              'What is the benefit amount?',
+                            ]
+                                .map(
+                                  (prompt) => ActionChip(
+                                    label: Text(prompt, style: const TextStyle(fontSize: 11.5)),
+                                    onPressed: asking ? null : () => submitQuestion(prompt),
+                                  ),
+                                )
+                                .toList(),
+                          ),
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: questionCtrl,
+                            maxLength: 300,
+                            textInputAction: TextInputAction.send,
+                            onSubmitted: (_) => submitQuestion(),
+                            decoration: InputDecoration(
+                              hintText: 'Ask a question about this scheme...',
+                              helperText: 'Do not include personal information.',
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                              suffixIcon: IconButton(
+                                icon: const Icon(Icons.send_rounded, color: Color(0xFF3525CD)),
+                                onPressed: asking ? null : () => submitQuestion(),
+                              ),
+                            ),
+                          ),
+                          if (asking) ...[
+                            const SizedBox(height: 8),
+                            const LinearProgressIndicator(),
+                          ],
+                          if (reply.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF2F3FF),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: const Color(0xFFD6E3FF)),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (reply['highlight'] != null)
+                                    Padding(
+                                      padding: const EdgeInsets.only(bottom: 4),
+                                      child: Text(
+                                        'Local model excerpt · ${reply["highlight"]}',
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: Color(0xFF3525CD),
+                                        ),
+                                      ),
+                                    ),
+                                  SelectableText(
+                                    reply['answer']?.toString() ?? 'Reviewed evidence unavailable',
+                                    style: const TextStyle(fontSize: 13, color: _dark, height: 1.45),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 12),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton.icon(
+                              onPressed: () {
+                                final s = selectedScheme;
+                                Navigator.pop(sheetCtx);
+                                if (s != null) _showSchemeDetails(s);
+                              },
+                              icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                              label: const Text('Open full scheme details'),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -1738,29 +2314,40 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                   borderRadius: BorderRadius.circular(20),
                   border: Border.all(color: const Color(0xFF6EE7B7)),
                 ),
-                child: const Column(
+                child: Column(
                   children: [
-                    Icon(Icons.mark_email_read_rounded, color: Color(0xFF059669), size: 48),
-                    SizedBox(height: 12),
+                    const Icon(Icons.mark_email_read_rounded, color: Color(0xFF059669), size: 48),
+                    const SizedBox(height: 12),
                     Text(
-                      'All Caught Up!',
-                      style: TextStyle(
+                      _notifications.isNotEmpty
+                          ? 'No $_notificationsFilter Alerts'
+                          : 'All Caught Up!',
+                      style: const TextStyle(
                         fontFamily: 'Plus Jakarta Sans',
                         fontSize: 16,
                         fontWeight: FontWeight.w800,
                         color: Color(0xFF064E3B),
                       ),
                     ),
-                    SizedBox(height: 6),
+                    const SizedBox(height: 6),
                     Text(
-                      'No new notifications right now. Check back when updates or schemes release.',
+                      _notifications.isNotEmpty
+                          ? 'Try viewing all notifications to inspect other scheme updates.'
+                          : 'No new notifications right now. Check back when updates or schemes release.',
                       textAlign: TextAlign.center,
-                      style: TextStyle(
+                      style: const TextStyle(
                         fontFamily: 'Plus Jakarta Sans',
                         fontSize: 13,
                         color: Color(0xFF047857),
                       ),
                     ),
+                    if (_notifications.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      TextButton(
+                        onPressed: () => setState(() => _notificationsFilter = 'All'),
+                        child: const Text('Show All Notifications'),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -1796,45 +2383,53 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         const Text('Quick Actions',
           style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: _dark, fontFamily: 'Plus Jakarta Sans')),
         const SizedBox(height: 10),
-        GridView.count(
-          crossAxisCount: 2, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(),
-          crossAxisSpacing: 10, mainAxisSpacing: 10, childAspectRatio: 2.3,
-          children: actions.map((a) => GestureDetector(
-            onTap: () {
-              if (a.label.contains('Eligibility')) {
-                _navigateToEligibleSchemes();
-              } else if (a.label.contains('Documents')) {
-                _guide('documents');
-              } else if (a.label.contains('Reminders')) {
-                _guide('reminders');
-              } else {
-                setState(()=>_selectedTab=1);
-                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Choose a scheme to ask about its official sources.')));
-              }
-            },
-            child: Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Colors.white, borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: _border),
-                boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.02), blurRadius: 6)],
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 38, height: 38,
-                    decoration: BoxDecoration(color: a.iconBg, borderRadius: BorderRadius.circular(10)),
-                    child: Icon(a.icon, color: a.iconColor, size: 18),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final isDesktop = constraints.maxWidth >= 720;
+            return GridView.count(
+              crossAxisCount: isDesktop ? 4 : 2,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              crossAxisSpacing: 10,
+              mainAxisSpacing: 10,
+              childAspectRatio: isDesktop ? 2.05 : 2.3,
+              children: actions.map((a) => GestureDetector(
+                onTap: () {
+                  if (a.label.contains('Eligibility')) {
+                    _navigateToEligibleSchemes();
+                  } else if (a.label.contains('Documents')) {
+                    _guide('documents');
+                  } else if (a.label.contains('Reminders')) {
+                    _guide('reminders');
+                  } else {
+                    _showHomeAIAssistantModal();
+                  }
+                },
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.white, borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: _border),
+                    boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.02), blurRadius: 6)],
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(a.label,
-                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: _dark, height: 1.35, fontFamily: 'Plus Jakarta Sans')),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 38, height: 38,
+                        decoration: BoxDecoration(color: a.iconBg, borderRadius: BorderRadius.circular(10)),
+                        child: Icon(a.icon, color: a.iconColor, size: 18),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(a.label,
+                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: _dark, height: 1.35, fontFamily: 'Plus Jakarta Sans')),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ),
-          )).toList(),
+                ),
+              )).toList(),
+            );
+          },
         ),
         const SizedBox(height: 12),
         // Updates banner
@@ -2400,17 +2995,26 @@ class _NotificationCard extends StatelessWidget {
           ),
           const Divider(height: 1, indent: 14, endIndent: 14, color: Color(0xFFF1F5F9)),
           InkWell(
-            onTap: () {
+            onTap: () async {
               if (schemeSlug.isNotEmpty) {
                 onSchemeTap(schemeSlug, title);
               } else if (actionUrl.isNotEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text('Opening portal: $actionUrl'),
-                    backgroundColor: const Color(0xFF131B2E),
-                    behavior: SnackBarBehavior.floating,
-                  ),
-                );
+                final uri = Uri.tryParse(actionUrl);
+                if (uri != null &&
+                    uri.scheme == 'https' &&
+                    (uri.host.endsWith('.gov.in') || uri.host.endsWith('.nic.in'))) {
+                  final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+                  if (ok || !context.mounted) return;
+                }
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Official government portal link could not be opened.'),
+                      backgroundColor: Color(0xFF131B2E),
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                }
               } else {
                 onSchemeTap('', title);
               }
@@ -2654,10 +3258,22 @@ class _MilestoneTile extends StatelessWidget {
           ] else if (!expanded) ...[
             const Divider(height: 1, indent: 14, endIndent: 14, color: Color(0xFFF1F5F9)),
             InkWell(
-              onTap: () {
-                if (actionUrl != null && actionUrl.isNotEmpty) {
-                  openGuide(context,'check',key:milestone['scheme_slug']);
-                } else {openGuide(context,'reminders');}
+              onTap: () async {
+                final slug = milestone['scheme_slug']?.toString().trim() ?? '';
+                if (slug.isNotEmpty) {
+                  openGuide(context, 'check', key: slug);
+                } else if (actionUrl != null && actionUrl.isNotEmpty) {
+                  final uri = Uri.tryParse(actionUrl);
+                  if (uri != null &&
+                      uri.scheme == 'https' &&
+                      (uri.host.endsWith('.gov.in') || uri.host.endsWith('.nic.in'))) {
+                    await launchUrl(uri, mode: LaunchMode.externalApplication);
+                    return;
+                  }
+                  openGuide(context, 'reminders');
+                } else {
+                  openGuide(context, 'reminders');
+                }
               },
               borderRadius: const BorderRadius.vertical(bottom: Radius.circular(18)),
               child: Padding(
