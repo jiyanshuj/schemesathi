@@ -52,17 +52,292 @@ class _CategoriesDirectoryPageState extends State<CategoriesDirectoryPage> {
   static const Color _outline = Color(0xFF74777F);
   static const Color _border = Color(0xFFE2E8F0);
 
-  // Exact 15 government entitlement sectors from code.html
-  List<CategoryDetailItem> _allCategories=[];
+  List<CategoryDetailItem> _allCategories = [];
+  bool _isLoading = true;
+
+  static const Map<String, ({String subtitle, IconData icon, List<String> keywords})>
+  _sectorMeta = {
+    'agriculture, rural & environment': (
+      subtitle:
+          'Agriculture, farmers, rural development, irrigation, livestock, environment and natural resources.',
+      icon: Icons.eco_outlined,
+      keywords: [
+        'agriculture',
+        'rural',
+        'environment',
+        'farmers',
+        'farming',
+        'irrigation',
+        'livestock',
+        'natural resources',
+        'kisan',
+        'krishi',
+      ],
+    ),
+    'banking, financial services and insurance': (
+      subtitle:
+          'Banking, financial inclusion, insurance, pensions, savings and financial assistance.',
+      icon: Icons.account_balance_outlined,
+      keywords: [
+        'banking',
+        'financial',
+        'insurance',
+        'pensions',
+        'savings',
+        'assistance',
+        'inclusion',
+        'loan',
+        'bima',
+        'pension',
+      ],
+    ),
+    'business & entrepreneurship': (
+      subtitle:
+          'MSME, startups, self-employment, business loans and entrepreneurship support.',
+      icon: Icons.business_center_outlined,
+      keywords: [
+        'business',
+        'entrepreneurship',
+        'msme',
+        'startups',
+        'self employment',
+        'loans',
+        'funding',
+        'enterprise',
+        'mudra',
+        'udyog',
+      ],
+    ),
+    'education & learning': (
+      subtitle:
+          'Scholarships, school education, higher education, fellowships and student assistance.',
+      icon: Icons.school_outlined,
+      keywords: [
+        'education',
+        'learning',
+        'scholarships',
+        'school',
+        'higher education',
+        'fellowships',
+        'student',
+        'coaching',
+        'college',
+        'shiksha',
+      ],
+    ),
+    'health & wellness': (
+      subtitle:
+          'Healthcare, medical assistance, health insurance, maternity care and wellness.',
+      icon: Icons.favorite_border_rounded,
+      keywords: [
+        'health',
+        'wellness',
+        'healthcare',
+        'medical assistance',
+        'insurance',
+        'maternity care',
+        'hospital',
+        'clinic',
+        'ayushman',
+        'aarogya',
+      ],
+    ),
+    'housing & shelter': (
+      subtitle:
+          'Affordable housing, housing subsidies, home construction and shelter assistance.',
+      icon: Icons.home_outlined,
+      keywords: [
+        'housing',
+        'shelter',
+        'affordable housing',
+        'subsidies',
+        'home construction',
+        'pmay',
+        'awas',
+        'ghar',
+      ],
+    ),
+    'public safety, law & justice': (
+      subtitle:
+          'Public safety, legal assistance, justice-related support and protection schemes.',
+      icon: Icons.verified_user_outlined,
+      keywords: [
+        'public safety',
+        'law',
+        'justice',
+        'legal assistance',
+        'support',
+        'protection',
+        'police',
+        'court',
+        'nyay',
+        'rights',
+      ],
+    ),
+    'science, it & communications': (
+      subtitle:
+          'Science, technology, innovation, IT, research and digital communication.',
+      icon: Icons.devices_outlined,
+      keywords: [
+        'science',
+        'it',
+        'communications',
+        'technology',
+        'innovation',
+        'research',
+        'digital',
+        'internet',
+        'telecom',
+        'computer',
+      ],
+    ),
+    'skills & employment': (
+      subtitle:
+          'Skill development, vocational training, employment, apprenticeships and job assistance.',
+      icon: Icons.settings_outlined,
+      keywords: [
+        'skills',
+        'employment',
+        'skill development',
+        'vocational training',
+        'apprenticeships',
+        'job',
+        'rozgar',
+        'work',
+        'kaushal',
+      ],
+    ),
+    'social welfare & empowerment': (
+      subtitle:
+          'SC/ST/OBC welfare, senior citizens, persons with disabilities, pensions and social assistance.',
+      icon: Icons.diversity_3_outlined,
+      keywords: [
+        'social welfare',
+        'empowerment',
+        'sc',
+        'st',
+        'obc',
+        'senior citizens',
+        'disabilities',
+        'pensions',
+        'assistance',
+        'kalyan',
+      ],
+    ),
+    'sports & culture': (
+      subtitle:
+          'Sports scholarships, athlete support, cultural activities and arts promotion.',
+      icon: Icons.emoji_events_outlined,
+      keywords: [
+        'sports',
+        'culture',
+        'athletic',
+        'athlete',
+        'tournament',
+        'art promotion',
+        'heritage',
+        'khel',
+      ],
+    ),
+    'transport & infrastructure': (
+      subtitle:
+          'Transport facilities, infrastructure development and mobility-related assistance.',
+      icon: Icons.directions_bus_outlined,
+      keywords: [
+        'transport',
+        'infrastructure',
+        'mobility',
+        'roads',
+        'vehicles',
+        'driving licence',
+        'bus',
+        'railway',
+        'transit',
+      ],
+    ),
+    'travel & tourism': (
+      subtitle:
+          'Tourism promotion, travel assistance and tourism-related development schemes.',
+      icon: Icons.explore_outlined,
+      keywords: [
+        'travel',
+        'tourism',
+        'promotion',
+        'travel assistance',
+        'tourist development',
+        'heritage',
+        'yatra',
+      ],
+    ),
+    'utility & sanitation': (
+      subtitle:
+          'Water supply, sanitation, electricity, essential utilities and cleanliness.',
+      icon: Icons.bolt_outlined,
+      keywords: [
+        'utility',
+        'sanitation',
+        'water supply',
+        'electricity',
+        'power',
+        'cleanliness',
+        'essential utilities',
+        'swachh',
+        'jal',
+      ],
+    ),
+    'women and child': (
+      subtitle:
+          'Women empowerment, maternity benefits, child nutrition, childcare and girl-child welfare.',
+      icon: Icons.child_care_outlined,
+      keywords: [
+        'women',
+        'child',
+        'women and child',
+        'maternity benefits',
+        'child nutrition',
+        'childcare',
+        'girl welfare',
+        'poshan',
+        'mahila',
+        'balika',
+      ],
+    ),
+  };
+
+  /// Format API category names cleanly for display while keeping [query] exact.
+  static String formatCategoryTitle(String raw) {
+    final spaced = raw.replaceAll(RegExp(r',\s*'), ', ').trim();
+    if (spaced.toLowerCase() == 'social welfare & empowerment') {
+      return 'Social Welfare & Empowerment';
+    }
+    return spaced;
+  }
+
+  CategoryDetailItem _toDetailItem(String rawName) {
+    final displayTitle = formatCategoryTitle(rawName);
+    final meta = _sectorMeta[displayTitle.toLowerCase()];
+    return CategoryDetailItem(
+      title: displayTitle,
+      subtitle: meta?.subtitle ?? 'Browse published schemes in $displayTitle.',
+      icon: meta?.icon ?? Icons.category_outlined,
+      query: rawName,
+      keywords: meta?.keywords ?? [rawName, displayTitle],
+    );
+  }
+
   @override
-  void initState(){
+  void initState() {
     super.initState();
-    SchemeService.instance.categories().then((items){
-      if(mounted) {
-        setState(()=>_allCategories=items.map((name)=>CategoryDetailItem(title:name,
-        subtitle:'Browse published schemes',icon:Icons.category_outlined,query:name,keywords:[name])).toList());
+    SchemeService.instance.categories().then((items) {
+      if (mounted) {
+        setState(() {
+          _allCategories = items.map(_toDetailItem).toList();
+          _isLoading = false;
+        });
       }
-    }).catchError((_){});
+    }).catchError((_) {
+      if (mounted) setState(() => _isLoading = false);
+    });
     _searchController.addListener(() => setState(() {}));
   }
 
@@ -107,7 +382,12 @@ class _CategoriesDirectoryPageState extends State<CategoriesDirectoryPage> {
               ],
 
               // ── Category List or Empty State ──
-              if (filtered.isEmpty)
+              if (_isLoading)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 48),
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else if (filtered.isEmpty)
                 _buildEmptyState()
               else
                 ListView.separated(
@@ -165,11 +445,11 @@ class _CategoriesDirectoryPageState extends State<CategoriesDirectoryPage> {
                 ),
               ),
               const SizedBox(width: 12),
-              const Expanded(
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
+                    const Text(
                       'All Categories',
                       style: TextStyle(
                         fontFamily: 'Plus Jakarta Sans',
@@ -181,8 +461,10 @@ class _CategoriesDirectoryPageState extends State<CategoriesDirectoryPage> {
                       overflow: TextOverflow.ellipsis,
                     ),
                     Text(
-                      '15 government entitlement sectors',
-                      style: TextStyle(
+                      _allCategories.isNotEmpty
+                          ? '${_allCategories.length} government entitlement sectors'
+                          : 'Government entitlement sectors',
+                      style: const TextStyle(
                         fontFamily: 'Plus Jakarta Sans',
                         fontSize: 11.5,
                         color: _onSurfaceVariant,
