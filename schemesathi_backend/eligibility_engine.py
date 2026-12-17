@@ -9,6 +9,7 @@ active vs application-open distinctions, rule verification, and LLM extraction a
 from __future__ import annotations
 
 import re
+import math
 from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -71,6 +72,7 @@ class Criterion(BaseModel):
     # Value constraints
     min_value: Optional[float] = None
     max_value: Optional[float] = None
+    nearest_birthday_upper_bound: bool = False
     allowed_values: Optional[List[str]] = None
     excluded_values: Optional[List[str]] = None
     min_date: Optional[date] = None
@@ -527,7 +529,7 @@ class EligibilityEngine:
             if t == ConditionType.DOCUMENTS:
                 # Document criteria require an explicit answer, never infer from possession.
                 value = answer
-            if value is None or _norm(value) in ("", "unknown", "not provided"):
+            if value is None or _norm(value) in ("", "unknown", "not provided", "not sure", "prefer not to disclose", "peri_urban"):
                 return unknown()
             ok = True
             if t == ConditionType.DATE:
@@ -540,6 +542,8 @@ class EligibilityEngine:
                 try:
                     number = float(value)
                 except (TypeError, ValueError):
+                    return unknown()
+                if not math.isfinite(number):
                     return unknown()
                 ok &= (c.min_value is None or number >= c.min_value) and (c.max_value is None or number <= c.max_value)
             if c.allowed_values:
@@ -572,6 +576,22 @@ class EligibilityEngine:
                     None,
                     None,
                 )
+            if c.nearest_birthday_upper_bound and age == c.max_value:
+                # Some policies use completed years for entry but the nearest
+                # birthday for the upper age. An age in years alone is ambiguous.
+                dob = p.birth_date()
+                today = date.today()
+                try:
+                    last = dob.replace(year=dob.year + age)
+                    upcoming = last.replace(year=last.year + 1)
+                    if not last <= today < upcoming or today - last == upcoming - today:
+                        raise ValueError
+                except (AttributeError, ValueError, OverflowError):
+                    return E.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
+                        rule_id=c.rule_id, field_name="dob", description=c.description,
+                        question="Provide a full birth date (YYYY-MM-DD) or confirm the age boundary with the provider."), None
+                if upcoming - today < today - last:
+                    return E.INELIGIBLE, f"Nearest birthday exceeds the age limit ({c.description})", None, None
             if c.max_value is not None and age > c.max_value:
                 return (
                     EvaluationStatus.INELIGIBLE,

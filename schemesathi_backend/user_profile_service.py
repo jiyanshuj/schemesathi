@@ -320,9 +320,13 @@ class UserProfileService:
         scheme_answers_update = update_dict.pop("scheme_answers", None)
 
         set_payload = {**update_dict}
+        unset = {}
         if scheme_answers_update:
             for k, v in scheme_answers_update.items():
-                set_payload[f"scheme_answers.{k}"] = v
+                if v is None:
+                    unset[f"scheme_answers.{k}"] = ""
+                else:
+                    set_payload[f"scheme_answers.{k}"] = v
 
         # Fetch current to recompute completion percentage
         current = profiles_collection.find_one(query) or {}
@@ -345,6 +349,7 @@ class UserProfileService:
             query,
             {
                 "$set": set_payload,
+                **({"$unset": unset} if unset else {}),
                 "$setOnInsert": {"created_at": now},
             },
             upsert=True,

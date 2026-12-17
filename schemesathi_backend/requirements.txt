@@ -10,3 +10,4 @@ redis
 httpx
 pyjwt[crypto]
 pypdf>=5
+truststore>=0.10.1,<1

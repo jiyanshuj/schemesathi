@@ -2834,7 +2834,7 @@ class _AuthScreenState extends State<AuthScreen> {
         Material(
           color: Colors.transparent,
           child: InkWell(
-            onTap: _handleGuestExplore,
+            onTap: () => Navigator.pushNamed(context, '/schemes'),
             borderRadius: BorderRadius.circular(16),
             child: Container(
               width: double.infinity,

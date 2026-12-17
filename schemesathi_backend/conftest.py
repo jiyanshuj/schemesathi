@@ -15,3 +15,10 @@ def cleanup():
     yield
     from database import client
     client.drop_database(name)
+
+
+@pytest.fixture(autouse=True)
+def reset_request_window():
+    """Each test simulates an independent API session."""
+    import main
+    main._requests.clear()

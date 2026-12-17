@@ -8,7 +8,10 @@ from functools import lru_cache
 from threading import Lock
 from urllib.parse import urlsplit
 
-import requests
+import ssl
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+
+import truststore
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 
@@ -41,27 +44,36 @@ def official(url):
         return False
 
 
+class _DirectOnly(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
 def text_of(url):
-    """Only reviewer submissions trigger downloads. No redirects or credentials."""
+    """Use the system trust store, including intermediate CA discovery on Windows."""
     if not official(url):
         raise ValueError("Use a direct HTTPS government source")
-    with requests.Session() as session:
-        session.trust_env = False
-        with session.get(url, timeout=(4, 10), stream=True, allow_redirects=False) as r:
-            if r.status_code != 200:
-                raise ValueError("Source unavailable")
-            content = bytearray()
-            for block in r.iter_content(65536):
-                content.extend(block)
-                if len(content) > 8_000_000:
-                    raise ValueError("Source too large")
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    opener = build_opener(ProxyHandler({}), _DirectOnly(), HTTPSHandler(context=context))
+    request = Request(url, headers={"User-Agent": "SchemeSathi/1.0 (official scheme catalogue verification)"})
+    with opener.open(request, timeout=15) as response:
+        if response.status != 200:
+            raise ValueError("Source unavailable")
+        content = response.read(8_000_001)
+        if len(content) > 8_000_000:
+            raise ValueError("Source too large")
     if content.startswith(b"%PDF"):
         from pypdf import PdfReader
         pdf = PdfReader(io.BytesIO(content))
         if len(pdf.pages) > 200:
             raise ValueError("Document too long")
         return {n: page.extract_text() for n, page in enumerate(pdf.pages, 1)}
-    return {None: BeautifulSoup(bytes(content), "html.parser").get_text(" ", strip=True)}
+    soup = BeautifulSoup(content, "html.parser")
+    text = soup.get_text(" ", strip=True)
+    if urlsplit(url).hostname in {"pib.gov.in", "www.pib.gov.in"}:
+        # PIB appends a dynamic counter and site timestamp after the release.
+        text = re.split(r"(?:Visitor Counter|आगंतुक पटल)\s*:", text, maxsplit=1, flags=re.I)[0].rstrip()
+    return {None: text}
 
 
 def criteria(group):
@@ -135,6 +147,12 @@ def verified(doc, rules):
 def guidance(doc, rules, profile):
     engine = EligibilityEngine()
     citations = verified(doc, rules)
+    # Versioned, scheme-specific follow-ups must never leak into other checks.
+    prefix = f"{rules.scheme_key}:{rules.rule_version}:"
+    local_answers = {key[len(prefix):]: value for key, value in profile.scheme_answers.items()
+                     if key.startswith(prefix) and value is not None}
+    if local_answers:
+        profile = profile.model_copy(update={"scheme_answers": {**local_answers, **profile.scheme_answers}})
     result = engine.evaluate(rules, profile).model_dump(mode="json")
     result["citations"] = citations
     result["rule_version"] = rules.rule_version
@@ -151,6 +169,8 @@ def guidance(doc, rules, profile):
         status, _, _, _ = engine._evaluate_criterion(rule, profile)
         result["criteria"].append(dict(rule_id=rule.rule_id, description=rule.description,
                                        status=status.value, mandatory=rule.is_mandatory,
+                                       can_save_answer=rule.condition_type.value in ("custom", "date", "documents")
+                                       and rule.field_name not in type(profile).model_fields,
                                        references=[i for i, p in enumerate(citations, 1) if rule.rule_id in p["rule_ids"]]))
     for d in rules.required_documents:
         result["checklist"].append(dict(name=d.doc_name, available=d.doc_name in result["available_documents"],

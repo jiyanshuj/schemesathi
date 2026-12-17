@@ -1088,9 +1088,14 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                     ),
                   ),
                   const SizedBox(height: 4),
-                  const Text(
-                    'Try another keyword or filter',
-                    style: TextStyle(
+                  Text(
+                    _failed
+                        ? 'Check the connection and try again.'
+                        : _selectedFilterIndex == 1
+                        ? 'Open a scheme under All and answer its questions to check for a match.'
+                        : 'Try another keyword or filter',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
                       fontFamily: 'Plus Jakarta Sans',
                       fontSize: 13,
                       color: Color(0xFF777587),

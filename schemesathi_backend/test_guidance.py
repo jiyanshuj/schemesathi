@@ -120,6 +120,9 @@ def test_dynamic_publication_and_evidence(candidate):
     client.post("/submit", headers=headers, json={"state": "Goa", "occupation": "Farmer"})
     check = lambda: client.post("/eligibility/check", headers=headers, json={"scheme_key": key}).json()
     assert check()["status"] == "needs_more_information"
+    followup = client.post("/eligibility/check", headers=headers, json={
+        "scheme_key": key, "answers": {"age": "1990-04-20", "dob": "1990-04-20"}})
+    assert followup.status_code == 200 and followup.json()["status"] == "eligible"
     assert client.get("/notifications", headers=headers).json()["total"] == 0
     client.put("/profiles/me", headers=headers, json={"dob": "1990-01-01", "reminders_enabled": True,
         "saved_schemes": [key], "recorded_status": {key: "Preparing"}, "documents": ["Land record"]})
@@ -246,3 +249,82 @@ def test_signed_session_and_reviewer_permissions(monkeypatch):
     assert client.get(url, headers=headers(iss="https://other.example")).status_code == 401
     assert client.get(url, headers=headers(aud="other")).status_code == 401
     assert client.post("/admin/schemes/candidates", headers=guest(), json={}).status_code == 401
+
+
+def test_official_publication_requires_matching_snapshot(candidate, tmp_path, monkeypatch):
+    import json
+    import publish_catalogue
+    key, body = candidate
+    path = tmp_path / "test.json"
+    listing = {"kind": "scheme", "title": "Renamed fixture", "state": "Goa", "level": "State",
+               "categories": ["Fixture"], "url": body["evidence"][0]["url"],
+               "description": "Testing", "eligibility": "Check minimum age."}
+    path.write_text(json.dumps([{"scheme_key": key, "expected_hash": "sample", "expected_revision": 0,
+                                 "listing": listing, "decision": body}]))
+    stamp = publish_catalogue.run(path, "test")
+    assert client.get(f"/schemes/{key}").status_code == 404
+    quote = body["evidence"][0]["quote"]
+    monkeypatch.setattr(evidence, "text_of", lambda url: {None: quote + " New condition."})
+    with pytest.raises(ValueError, match="changed"):
+        publish_catalogue.run(path, "test", stamp)
+    assert client.get(f"/schemes/{key}").status_code == 404
+    monkeypatch.setattr(evidence, "text_of", lambda url: {None: quote})
+    publish_catalogue.run(path, "test", stamp)
+    assert client.get(f"/schemes/{key}").json()["name"] == listing["title"]
+    with pytest.raises(ValueError, match="no longer pending"):
+        publish_catalogue.run(path, "test", stamp)
+    stored = main.schemes_collection.find_one({"scheme_key": key})
+    assert stored["history"][0]["previous"]["name"] == key
+    assert stored["import_hash"] == "sample"
+    assert stored["content_hash"] == stored["citations"][0]["content_hash"]
+
+
+def test_recommendation_followups_are_versioned_and_clearable(candidate):
+    key, body = candidate
+    r = rule("question", "custom").model_dump(mode="json")
+    body["structured_rules"]["root_group"]["conditions"] = [r]
+    body["evidence"][0]["rule_ids"] = ["question"]
+    route = f"/admin/schemes/{key}/review"
+    assert client.post(route, json=body).status_code == 200
+    h = guest()
+    assert client.post("/submit", headers=h, json={"state": "Goa"}).status_code == 200
+
+    def answer(name, value):
+        res = client.put("/profiles/me", headers=h, json={"scheme_answers": {name: value}})
+        assert res.status_code == 200
+        return res.json()["scheme_answers"]
+
+    def group():
+        res = client.post("/eligibility/recommendations", json={}, headers=h).json()
+        return next(category for category in ("eligible", "needs_more_information", "ineligible")
+                    if any(item["scheme_key"] == key for item in res[category]))
+
+    name = f"{key}:1:question"
+    answer("other:1:question", "yes")
+    assert group() == "needs_more_information"
+    answer(name, "yes")
+    assert group() == "eligible"
+    answer(name, "no")
+    assert group() == "ineligible"
+    assert name not in answer(name, None)
+    assert group() == "needs_more_information"
+    answer(name, "yes")
+    assert client.post(route, json=body).status_code == 200
+    assert group() == "needs_more_information"
+
+
+def test_nearest_birthday_upper_age(monkeypatch):
+    import eligibility_engine
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 5, 10)
+
+    monkeypatch.setattr(eligibility_engine, "date", FixedDate)
+    group = ConditionGroup(conditions=[rule(min_value=21, max_value=44, nearest_birthday_upper_bound=True)])
+    assert evaluate(group, dob="2005-05-11").status == "ineligible"
+    assert evaluate(group, dob="1982-04-18").status == "eligible"
+    assert evaluate(group, dob="1981-07-24").status == "ineligible"
+    assert evaluate(group, age=44).status == "needs_more_information"
+    assert evaluate(group, dob="1981-07-24", age=44).status == "ineligible"

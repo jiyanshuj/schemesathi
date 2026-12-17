@@ -68,6 +68,77 @@ void main() {
     },
   );
 
+  testWidgets('save follow-ups only for this scheme and rule version', (
+    tester,
+  ) async {
+    final saved = <String, dynamic>{};
+    await http.runWithClient(
+      () async {
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: Guide(section: 'check', schemeKey: 'item'),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final question = find.byType(TextFormField);
+        await tester.ensureVisible(question);
+        await tester.enterText(question, 'yes');
+        await tester.pumpAndSettle();
+        final save = find.text('Save answers for recommendations');
+        await tester.ensureVisible(save);
+        await tester.tap(save);
+        await tester.pumpAndSettle();
+        expect(saved, {'item:4:condition': 'yes'});
+        final clear = find.text('Clear saved answers for this scheme');
+        await tester.ensureVisible(clear);
+        await tester.tap(clear);
+        await tester.pumpAndSettle();
+        expect(saved, {'item:4:condition': null});
+      },
+      () => MockClient((request) async {
+        if (request.method == 'PUT') {
+          saved.addAll(jsonDecode(request.body)['scheme_answers']);
+        }
+        final response = switch (request.url.path) {
+          '/profile' => {'scheme_answers': saved},
+          '/schemes/item' => {'data': {}, 'apply_links': []},
+          '/eligibility/check' => {
+            'status': 'needs_more_information',
+            'rule_version': 4,
+            'citations': [
+              {
+                'title': 'Sample',
+                'url': 'https://example.gov.in/',
+                'quote': 'Sample quote',
+              },
+            ],
+            'criteria': [
+              {
+                'rule_id': 'condition',
+                'description': 'Condition',
+                'status': 'needs_more_information',
+                'references': [1],
+                'can_save_answer': true,
+              },
+            ],
+            'failed_conditions': [],
+            'passed_conditions': [],
+            'checklist': [],
+            'missing_information': [
+              {
+                'question': 'Confirm?',
+                'rule_id': 'condition',
+                'field_name': 'other',
+              },
+            ],
+          },
+          _ => <String, dynamic>{},
+        };
+        return http.Response(jsonEncode(response), 200);
+      }),
+    );
+  });
+
   testWidgets('readiness toggle persists the selected document', (
     tester,
   ) async {

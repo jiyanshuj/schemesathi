@@ -636,10 +636,10 @@ class SchemeUpdater:
         existing: Dict[str, Optional[str]] = {}
         for chunk in _chunks(docs.keys(), LOOKUP_CHUNK):
             cursor = self.collection.find(
-                {"scheme_key": {"$in": chunk}}, {"scheme_key": 1, "content_hash": 1}
+                {"scheme_key": {"$in": chunk}}, {"scheme_key": 1, "content_hash": 1, "import_hash": 1}
             )
             for row in cursor:
-                existing[row["scheme_key"]] = row.get("content_hash")
+                existing[row["scheme_key"]] = row.get("import_hash") or row.get("content_hash")
 
         now = datetime.now(timezone.utc)
         ops: List[UpdateOne] = []
@@ -678,6 +678,7 @@ class SchemeUpdater:
                 "state": doc.state,
                 "source_url": source_url,
                 "content_hash": doc.content_hash,
+                "import_hash": doc.content_hash,
                 "data": doc.data,
                 "published": False,
                 "citations": [],

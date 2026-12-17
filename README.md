@@ -65,7 +65,7 @@ flutter build web --no-pub --no-web-resources-cdn --no-wasm-dry-run
 python -m http.server 8080 --bind 127.0.0.1 --directory build/web
 ```
 
-Open [SchemeSathi](http://127.0.0.1:8080/). Use `BACKEND_URL=http://127.0.0.1:8001` for this build. Rebuild after changing client configuration. Flutter assets are public. Only put the API URL and optional Clerk **publishable** key there. Android Google login also needs the correct Clerk instance and registered callback. Use the emulator host alias `10.0.2.2` or a reachable HTTPS host on a device.
+Open [SchemeSathi](http://127.0.0.1:8080/). **Explore Schemes as Guest** opens the [published catalogue](http://127.0.0.1:8080/#/schemes) directly. **Get Started** opens the profile flow. After submitting, choose **My eligibility** and a scheme. Save optional follow-up answers to refresh recommendations. Answers apply to that scheme and rule version and can be cleared. Use `BACKEND_URL=http://127.0.0.1:8001` for this build. Rebuild after changing client configuration. Flutter assets are public. Only put the API URL and optional Clerk **publishable** key there. Android Google login also needs the correct Clerk instance and registered callback. Use the emulator host alias `10.0.2.2` or a reachable HTTPS host on a device.
 
 ### Catalogue and review
 
@@ -75,6 +75,15 @@ An empty database displays an empty catalogue. The API requires a signed reviewe
 2. For existing records lacking structured rules run `POST /admin/schemes/seed-rules`. Inspect `GET /admin/schemes/pending-review`. Check scope, dates, exceptions, documents, descriptions, application links and all extracted conditions against the issuing authority.
 3. Submit `POST /admin/schemes/{scheme_key}/review` with the corrected structured rules, application status and action `approve`. Each rule ID and document name needs coverage in the evidence array. Provide a direct HTTPS government HTML or PDF URL, title, authority, version reference, section, exact quote, valid-until date and a one-based page for PDFs. Check that the text supports the rule. Quote matching alone cannot establish meaning.
 4. Use action `withdraw` to remove a record. A changed import requires review again. Run `python evidence.py` periodically to flag changed or unavailable source snapshots. Schedule it separately from catalogue updates. Read the pending queue again to resolve flagged items.
+
+### Reviewing multiple existing candidates
+
+An authorized database operator can also use `publish_catalogue.py` from the backend directory. This local command has the write permissions of the configured MongoDB user. HTTP review routes still require a signed reviewer. Keep review files outside the repository.
+
+1. Run `python publish_catalogue.py --schema` for the JSON array format. Each item identifies a pending candidate with `scheme_key`, `expected_hash` and `expected_revision` (zero for an unversioned record). Provide a corrected `listing` and an explicit review `decision` with structured rules and source passages. Verify the full listing and links against the issuing authority. Matching text cannot by itself establish the meaning of a condition.
+2. Run `python publish_catalogue.py <file> --operator <audit-label>` to download the official sources and check the batch without publishing. This uses the same evidence checks as the review API. On Windows, certificate validation uses the operating system trust store.
+3. Inspect the file and retrieved sources. To commit the reviewed batch, repeat the command with `--publish <digest>`. The digest binds the operator label, input and source snapshots. A changed snapshot stops publication. Writes are atomic per scheme. If a concurrent update interrupts a batch, review only the remaining pending entries again.
+4. The previous imported data and the decision are retained in MongoDB history. Run `python evidence.py` for periodic checks and review any flagged or expiring snapshots through the reviewer workflow.
 
 ### Optional offline language model
 

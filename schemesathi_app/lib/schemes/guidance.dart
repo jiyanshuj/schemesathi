@@ -225,6 +225,27 @@ class _GuideState extends State<Guide> {
   Map<String, dynamic> get statuses =>
       Map<String, dynamic>.from(profile['recorded_status'] ?? {});
 
+  String get answerPrefix => '$id:${data['rule_version']}:';
+
+  Iterable<String> get storedFollowUps =>
+      Map<String, dynamic>.from(profile['scheme_answers'] ?? {}).keys
+          .where((key) => key.startsWith(answerPrefix));
+
+  Json get followUps {
+    final saved = Map<String, dynamic>.from(profile['scheme_answers'] ?? {});
+    final result = <String, dynamic>{};
+    for (final rule in data['criteria'] ?? []) {
+      final key = '$answerPrefix${rule['rule_id']}';
+      final value = answers[rule['rule_id']];
+      if (rule['can_save_answer'] == true &&
+          value != null &&
+          saved[key] != value) {
+        result[key] = value;
+      }
+    }
+    return result;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -419,24 +440,45 @@ class _GuideState extends State<Guide> {
               '${label(rule["status"])} · [${rule["references"].join(", ")}]',
             ),
           ),
-        for (final q in data['missing_information'])
-          TextField(
-            decoration: InputDecoration(
-              label: Text(q['question'], maxLines: 3),
+        for (final q in data['missing_information']) ...[
+          Text(q['question']),
+          TextFormField(
+            key: ValueKey(q['rule_id']),
+            initialValue: answers[q['rule_id']]?.toString(),
+            decoration: const InputDecoration(
               helperText: 'Optional · recheck this scheme only',
             ),
             onChanged: (v) {
-              if (v.trim().isEmpty) {
-                answers.remove(q['rule_id']);
-                answers.remove(q['field_name']);
-              } else {
-                answers[q['rule_id']] = v.trim();
-                answers[q['field_name']] = v.trim();
-              }
+              final value = v.trim();
+              setState(() {
+                for (final field in [q['rule_id'], q['field_name']]) {
+                  if (value.isEmpty) {
+                    answers.remove(field);
+                  } else {
+                    answers[field] = value;
+                  }
+                }
+              });
             },
           ),
+        ],
         if ((data['missing_information'] as List).isNotEmpty)
           FilledButton(onPressed: load, child: Text(label('recheck'))),
+        if (followUps.isNotEmpty)
+          OutlinedButton(
+            onPressed: () => save({'scheme_answers': followUps}),
+            child: const Text('Save answers for recommendations'),
+          ),
+        if (storedFollowUps.isNotEmpty)
+          TextButton(
+            onPressed: () {
+              answers.clear();
+              save({
+                'scheme_answers': {for (final k in storedFollowUps) k: null},
+              });
+            },
+            child: const Text('Clear saved answers for this scheme'),
+          ),
         for (final pair in {
           'description': 'About',
           'benefits': 'Benefits',

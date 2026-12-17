@@ -145,6 +145,10 @@ def _build_citizen_profile(req, user):
     else:
         profile = CitizenProfile()
     for field, value in (req.answers or {}).items():
+        # Flutter sends both the rule ID and the requested field. A rule named
+        # "age" can request a full date of birth, which is not an integer age.
+        if field == "age" and "dob" in req.answers and req.answers["dob"] == value:
+            continue
         if field in {"age", "dob", "state", "gender", "occupation", "annual_income",
                      "social_category", "community", "disability_percentage", "pwd_status",
                      "education_course", "household_size"}:
@@ -860,6 +864,13 @@ def review(scheme_key: str, body: AdminReviewRequest, reviewer: ClerkUser = Depe
     doc = schemes_collection.find_one({"scheme_key": scheme_key})
     if not doc:
         raise HTTPException(404, "Scheme not found")
+    fields, event = prepare_review(doc, body, reviewer.clerk_user_id)
+    return save_review(doc, fields, event)
+
+
+def prepare_review(doc, body: AdminReviewRequest, actor: str):
+    """Validate the decision against its exact source snapshot before changing MongoDB."""
+    scheme_key = doc["scheme_key"]
     now = datetime.now(timezone.utc)
     try:
         rules = (StructuredSchemeRules.model_validate(body.structured_rules)
@@ -872,7 +883,7 @@ def review(scheme_key: str, body: AdminReviewRequest, reviewer: ClerkUser = Depe
                                  "withdraw": ApprovalStatus.REJECTED}.get(body.action, ApprovalStatus.NEEDS_ADMIN_REVIEW)
         approved = body.action == "approve"
         rules.approved_at = now if approved else None
-        rules.approved_by = reviewer.clerk_user_id if approved else None
+        rules.approved_by = actor if approved else None
         rules.approval_notes = body.notes
         rules.is_active = body.action != "withdraw"
         if body.application_status:
@@ -892,7 +903,7 @@ def review(scheme_key: str, body: AdminReviewRequest, reviewer: ClerkUser = Depe
     except Exception:
         raise HTTPException(422, "Review failed. Check rule IDs, dates, sources, versions and exact quotations.") from None
 
-    event = {"action": body.action, "reviewer": reviewer.clerk_user_id, "at": now,
+    event = {"action": body.action, "reviewer": actor, "at": now,
              "revision": version, "structured_rules": rules.model_dump(mode="json"), "citations": citations}
     fields = {"approval_status": rules.approval_status.value, "structured_rules": event["structured_rules"],
               "revision": version, "published": approved, "citations": citations,
@@ -901,13 +912,18 @@ def review(scheme_key: str, body: AdminReviewRequest, reviewer: ClerkUser = Depe
               "evidence_conflict": False, "evidence_unavailable": False}
     if approved:
         fields.update(source_url=rules.source_url, published_at=now, last_verified_at=now)
+    return fields, event
+
+
+def save_review(doc, fields, event):
     # Compare-and-set guards against a scraper refresh or concurrent review during retrieval.
     result = schemes_collection.update_one(
         {"_id": doc["_id"], "revision": doc.get("revision"), "content_hash": doc.get("content_hash")},
         {"$set": fields, "$push": {"history": event}})
     if not result.matched_count:
         raise HTTPException(409, "Scheme changed during review. Review the current version.")
-    return {"status": "success", "scheme_key": scheme_key, "revision": version, "published": approved}
+    return {"status": "success", "scheme_key": doc["scheme_key"], "revision": fields["revision"],
+            "published": fields["published"]}
 
 
 @app.get("/schemes/{scheme_key}/rules")
