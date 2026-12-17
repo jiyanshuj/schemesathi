@@ -87,6 +87,14 @@ class _SchemesContentViewState extends State<SchemesContentView> {
     'State',
   ];
 
+  static String _formatCategoryLabel(String raw) {
+    final spaced = raw.replaceAll(RegExp(r',\s*'), ', ').trim();
+    if (spaced.toLowerCase() == 'social welfare & empowerment') {
+      return 'Social Welfare & Empowerment';
+    }
+    return spaced;
+  }
+
   List<String> _categories = ['All'];
   bool _failed=false;
   @override
@@ -553,7 +561,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                           children: _categories.map((c) {
                             final isSel = c == tempCategory;
                             return ChoiceChip(
-                              label: Text(c),
+                              label: Text(_formatCategoryLabel(c)),
                               selected: isSel,
                               selectedColor: const Color(0xFF0F1D36),
                               backgroundColor: Colors.grey.shade100,
@@ -621,17 +629,141 @@ class _SchemesContentViewState extends State<SchemesContentView> {
   }
 
   void _showAIAssistant() {
-    final reviewed = _filteredSchemes.where((s) => !s.isOfficialListing);
+    final reviewed = _filteredSchemes.where((s) => !s.isOfficialListing).toList();
     if (reviewed.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('No reviewed sources available for these filters.')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No reviewed sources available for these filters.'),
+        ),
+      );
       return;
     }
-    showModalBottomSheet(context:context,builder:(ctx)=>SafeArea(child:ListView(children:[
-      const ListTile(title:Text('Choose a source to ask about')),
-      for(final item in reviewed)ListTile(title:Text(item.title),onTap:(){
-        Navigator.pop(ctx);_showSchemeDetails(item);
-      }),
-    ])));
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      backgroundColor: Colors.white,
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.grey.shade300,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF3525CD),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Icon(
+                        Icons.smart_toy_rounded,
+                        color: Colors.white,
+                        size: 24,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Sathi AI Scheme Advisor',
+                            style: TextStyle(
+                              fontFamily: 'Plus Jakarta Sans',
+                              fontSize: 17,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF131B2E),
+                            ),
+                          ),
+                          Text(
+                            'Choose a reviewed scheme to ask about its official sources',
+                            style: TextStyle(
+                              fontFamily: 'Plus Jakarta Sans',
+                              fontSize: 12,
+                              color: Color(0xFF777587),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 320),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: reviewed.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
+                    itemBuilder: (_, idx) {
+                      final item = reviewed[idx];
+                      return InkWell(
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _showSchemeDetails(item);
+                        },
+                        borderRadius: BorderRadius.circular(14),
+                        child: Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF2F3FF),
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                item.iconFallback,
+                                color: const Color(0xFF3525CD),
+                                size: 20,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  item.title,
+                                  style: const TextStyle(
+                                    fontFamily: 'Plus Jakarta Sans',
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFF131B2E),
+                                  ),
+                                ),
+                              ),
+                              const Icon(
+                                Icons.chevron_right_rounded,
+                                color: Color(0xFF3525CD),
+                                size: 20,
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -956,7 +1088,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                           const Icon(Icons.category_rounded, size: 12, color: Color(0xFF0F1D36)),
                           const SizedBox(width: 4),
                           Text(
-                            _selectedCategory,
+                            _formatCategoryLabel(_selectedCategory),
                             style: const TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 11.5,
@@ -1335,7 +1467,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Text(
-                          scheme.category,
+                          _formatCategoryLabel(scheme.category),
                           style: const TextStyle(
                             fontFamily: 'Plus Jakarta Sans',
                             fontSize: 11,
