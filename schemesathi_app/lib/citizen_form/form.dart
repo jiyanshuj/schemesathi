@@ -30,6 +30,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   static const Color textMain = Color(0xFF0F172A);
   static const Color textMuted = Color(0xFF475569);
   static const Color textSoft = Color(0xFF64748B);
+  static const Color accentBlue = Color(0xFF005DB7);
 
   // STEP 1 CONTROLLERS & STATE
   final TextEditingController _fullNameController = TextEditingController();
@@ -1367,17 +1368,69 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         child: Column(
           children: [
             _buildProgressBar(),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                if (_draftMessage != null)
-                  Flexible(child: Text(_draftMessage!)),
-                TextButton.icon(
-                  onPressed: _isSubmitting || _draftSaving ? null : _saveDraft,
-                  icon: const Icon(Icons.save_outlined),
-                  label: Text(label('draft')),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                border: Border(
+                  bottom: BorderSide(color: slateBorder.withValues(alpha: 0.45)),
                 ),
-              ],
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Expanded(
+                    child: _draftMessage != null
+                        ? Row(
+                            children: [
+                              Icon(
+                                _draftMessage!.contains('saved')
+                                    ? Icons.check_circle_outline_rounded
+                                    : Icons.error_outline_rounded,
+                                size: 15,
+                                color: _draftMessage!.contains('saved')
+                                    ? const Color(0xFF15803D)
+                                    : Colors.redAccent,
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: Text(
+                                  _draftMessage!,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: _draftMessage!.contains('saved')
+                                        ? const Color(0xFF15803D)
+                                        : Colors.redAccent,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          )
+                        : const Text(
+                            'Optional fields — progress can be saved anytime',
+                            style: TextStyle(fontSize: 11.5, color: textSoft),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                  ),
+                  TextButton.icon(
+                    onPressed: _isSubmitting || _draftSaving ? null : _saveDraft,
+                    style: TextButton.styleFrom(
+                      foregroundColor: primaryNavy,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.save_outlined, size: 16),
+                    label: Text(
+                      label('draft'),
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
             ),
             Expanded(
               child: SingleChildScrollView(
@@ -1392,19 +1445,48 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     if (_currentStep == 1) _buildStep1PersonalDetails(),
                     if (_currentStep == 2) _buildStep2ResidenceDetails(),
                     if (_currentStep == 3) _buildStep3OccupationStudy(),
-                    if (_currentStep == 4)
-                      SwitchListTile(
-                        title: const Text(
-                          'Include optional social and disability details',
-                        ),
-                        subtitle: const Text(
-                          'Only share these for matching. Switch off to omit them.',
-                        ),
-                        value: _consent,
-                        onChanged: (v) => setState(() => _consent = v),
+                    if (_currentStep == 4) ...[
+                      _buildStepHeader(
+                        badge: 'Step 4 of 5: Special Eligibility',
+                        title: 'Optional matching details',
+                        subtitle:
+                            'Share only what you want us to use for matching.',
                       ),
-                    if (_currentStep == 4 && _consent)
-                      _buildStep4SpecialEligibility(),
+                      const SizedBox(height: 16),
+                      Material(
+                        color: _consent
+                            ? const Color(0xFFEFF4FF)
+                            : Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          side: BorderSide(
+                            color: _consent ? primaryNavy : slateBorder,
+                            width: _consent ? 1.5 : 1.0,
+                          ),
+                        ),
+                        child: SwitchListTile(
+                          activeThumbColor: primaryNavy,
+                          title: const Text(
+                            'Include optional social and disability details',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: primaryNavyDark,
+                            ),
+                          ),
+                          subtitle: const Text(
+                            'Only share these for matching. Switch off to omit them.',
+                            style: TextStyle(fontSize: 11.5, color: textSoft),
+                          ),
+                          value: _consent,
+                          onChanged: (v) => setState(() => _consent = v),
+                        ),
+                      ),
+                      if (_consent) ...[
+                        const SizedBox(height: 20),
+                        _buildStep4SpecialEligibility(),
+                      ],
+                    ],
                     if (_currentStep == 5) _buildStep5DocumentsReview(),
                     const SizedBox(height: 16),
                   ],
@@ -2344,18 +2426,81 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           const SizedBox(height: 20),
         ],
 
-        TextField(
-          controller: _income,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Annual household income in rupees (optional)',
+        // Annual Household Income & Household Size Card
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: slateBorder),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.currency_rupee_rounded, color: primaryNavy, size: 20),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Annual Family Income & Household Size',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        color: primaryNavyDark,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Optional numeric details used to verify income ceilings and household criteria.',
+                style: TextStyle(fontSize: 12, color: textSoft),
+              ),
+              const SizedBox(height: 14),
+              _buildFieldLabel('Annual household income in rupees (optional)'),
+              const SizedBox(height: 6),
+              _buildTextField(
+                controller: _income,
+                hint: 'e.g., 180000 (leave blank if unsure)',
+                prefixIcon: Icons.currency_rupee_rounded,
+                keyboardType: TextInputType.number,
+              ),
+              const SizedBox(height: 14),
+              _buildFieldLabel('Household size (optional)'),
+              const SizedBox(height: 6),
+              _buildTextField(
+                controller: _household,
+                hint: 'e.g., 4',
+                prefixIcon: Icons.groups_outlined,
+                keyboardType: TextInputType.number,
+              ),
+            ],
           ),
         ),
-        TextField(
-          controller: _household,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Household size (optional)',
+        const SizedBox(height: 16),
+
+        // Sathi Insight note
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: accentBlue.withValues(alpha: 0.06),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: accentBlue.withValues(alpha: 0.2)),
+          ),
+          child: const Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.info_outline, color: accentBlue, size: 20),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Tip: Ensure your income aligns with your official Tehsildar Income Certificate (Niwas/Aay Praman Patra) when applicable.',
+                  style: TextStyle(fontSize: 12, color: primaryNavyDark),
+                ),
+              ),
+            ],
           ),
         ),
       ],
@@ -2369,12 +2514,6 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _buildStepHeader(
-          badge: 'Step 4 of 5: Special Eligibility',
-          title: 'Optional matching details',
-          subtitle: 'Share only what you want us to use for matching.',
-        ),
-        const SizedBox(height: 20),
 
         // Social Category Dropdown
         _buildFieldLabel('Social Category', required: false),
@@ -2556,50 +2695,345 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   // =========================================================================
   // STEP 5: DOCUMENTS & REVIEW
   // =========================================================================
+  static const Map<String, ({String tag, String desc})> _docMetadata = {
+    'Aadhaar Card': (
+      tag: 'COMMON ID',
+      desc: 'Used for identity verification and receiving DBT subsidies.',
+    ),
+    'Aadhaar Card (UIDAI)': (
+      tag: 'COMMON ID',
+      desc: 'Used for identity verification and receiving DBT subsidies.',
+    ),
+    'Enrolment and auto-debit consent form': (
+      tag: 'CONSENT',
+      desc: 'Bank or post office enrolment consent for pension or insurance.',
+    ),
+    'Mobile number': (
+      tag: 'CONTACT',
+      desc: 'Active mobile number for OTP alerts and account updates.',
+    ),
+    'Savings bank account or Jan Dhan account details with IFSC': (
+      tag: 'BANK / DBT',
+      desc: 'Active savings or PMJDY account linked for Direct Benefit Transfer.',
+    ),
+    'Annual Income Certificate': (
+      tag: 'INCOME',
+      desc: 'Tehsildar or revenue authority issued income certificate.',
+    ),
+    'State Domicile / Resident Certificate': (
+      tag: 'RESIDENCE',
+      desc: 'Validates resident eligibility for state welfare programs.',
+    ),
+    'Digital Caste Certificate (SC/ST/OBC)': (
+      tag: 'CATEGORY',
+      desc: 'State revenue barcode-verified community record.',
+    ),
+  };
+
+  static const Map<String, String> _reviewFieldLabels = {
+    'full_name': 'Preferred Name',
+    'dob': 'Date of Birth',
+    'gender': 'Gender',
+    'marital_status': 'Marital Status',
+    'state': 'State / Union Territory',
+    'district': 'District / City',
+    'tehsil': 'Tehsil / Block',
+    'area_type': 'Area Type',
+    'domicile_status': 'State Domicile Certificate',
+    'local_residence_outside': 'Residing Outside Native State',
+    'household_size': 'Household Size',
+    'occupation': 'Primary Occupation',
+    'study_level': 'Education Level',
+    'education_course': 'Current Class / Course',
+    'institution_type': 'Institution Type',
+    'school_or_college_name': 'School / College Name',
+    'annual_income': 'Annual Household Income (₹)',
+    'social_category': 'Social Category',
+    'caste_certificate_status': 'Caste Certificate Status',
+    'pwd_status': 'Person with Disability (PwD)',
+    'minority_status': 'Minority Community Status',
+    'income_certificate_status': 'Income Certificate Status',
+  };
+
   Widget _buildStep5DocumentsReview() {
+    final allDocs = {..._documents, ..._selectedDocuments}.toList();
     final data = _formData().toJson();
+    final reviewEntries = data.entries.where((item) {
+      if (['email', 'clerk_user_id', 'language', 'documents'].contains(item.key)) {
+        return false;
+      }
+      final val = item.value;
+      if (val == null || val == false) return false;
+      return val.toString().trim().isNotEmpty;
+    }).toList();
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          'Document readiness',
-          style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+        _buildStepHeader(
+          badge: 'Step 5 of 5: Documents & Review',
+          title: 'Available Documents & Records',
+          subtitle:
+              'Tick only what you have. No identity numbers or scans are needed. This does not verify documents.',
         ),
-        const Text(
-          'Tick only what you have. No identity numbers or scans are needed. This does not verify documents.',
-        ),
-        if (_documents.isEmpty) const Text('No reviewed requirements loaded.'),
-        for (final doc in {..._documents, ..._selectedDocuments})
-          CheckboxListTile(
-            title: Text(doc),
-            value: _selectedDocuments.contains(doc),
-            onChanged: (on) => setState(() {
-              if (on == true) {
-                _selectedDocuments.add(doc);
-              } else {
-                _selectedDocuments.remove(doc);
-              }
-            }),
+        const SizedBox(height: 16),
+
+        // Info Banner
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: const Color(0xFFEFF4FF),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: const Color(0xFFCBDDF8)),
           ),
-        const Divider(),
-        Text(
-          label('review'),
-          style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+          child: const Row(
+            children: [
+              Icon(Icons.info_outline, color: accentBlue, size: 20),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Mark the ones you know you have, and leave uncertain documents unchecked for provisional matching.',
+                  style: TextStyle(fontSize: 12, color: primaryNavyDark),
+                ),
+              ),
+            ],
+          ),
         ),
-        for (final item in data.entries)
-          if (![
-                'email',
-                'clerk_user_id',
-                'language',
-                'documents',
-              ].contains(item.key) &&
-              item.value.toString().isNotEmpty)
-            ListTile(
-              title: Text(item.key.replaceAll('_', ' ')),
-              subtitle: Text(item.value.toString()),
+        const SizedBox(height: 16),
+
+        // Controls bar: count & select/clear all
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: primaryNavy.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                'Selected Documents: ${_selectedDocuments.length}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: primaryNavy,
+                ),
+              ),
             ),
-        const Text(
-          'Saving this profile does not submit an application. You can edit it later.',
+            if (allDocs.isNotEmpty)
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextButton(
+                    onPressed: () {
+                      setState(() => _selectedDocuments.addAll(allDocs));
+                    },
+                    child: const Text('Select All', style: TextStyle(fontSize: 12)),
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      setState(() => _selectedDocuments.clear());
+                    },
+                    child: const Text(
+                      'Clear All',
+                      style: TextStyle(fontSize: 12, color: Colors.redAccent),
+                    ),
+                  ),
+                ],
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+
+        // Styled Document Checklist Card
+        Padding(
+          padding: const EdgeInsets.only(bottom: 16),
+          child: Material(
+            color: Colors.white,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+              side: const BorderSide(color: slateBorder),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: allDocs.isEmpty
+              ? const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      Icon(Icons.description_outlined, color: textSoft, size: 20),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'No specific document requirements matched your current inputs yet.',
+                          style: TextStyle(fontSize: 12.5, color: textMuted),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : ExpansionTile(
+                  initiallyExpanded: true,
+                  shape: const Border(),
+                  title: const Text(
+                    'Document Readiness Checklist',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: primaryNavyDark,
+                    ),
+                  ),
+                  subtitle: Text(
+                    'Self-reported readiness (${_selectedDocuments.length}/${allDocs.length} selected)',
+                    style: const TextStyle(fontSize: 11, color: textSoft),
+                  ),
+                  children: allDocs.map((doc) {
+                    final isChecked = _selectedDocuments.contains(doc);
+                    final meta = _docMetadata[doc];
+                    return CheckboxListTile(
+                      value: isChecked,
+                      activeColor: primaryNavy,
+                      onChanged: (on) => setState(() {
+                        if (on == true) {
+                          _selectedDocuments.add(doc);
+                        } else {
+                          _selectedDocuments.remove(doc);
+                        }
+                      }),
+                      title: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              doc,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight:
+                                    isChecked ? FontWeight.w700 : FontWeight.w600,
+                                color: textMain,
+                              ),
+                            ),
+                          ),
+                          if (meta != null) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF1F5F9),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                meta.tag,
+                                style: const TextStyle(
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.w700,
+                                  color: textSoft,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      subtitle: meta != null
+                          ? Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: Text(
+                                meta.desc,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: textSoft,
+                                ),
+                              ),
+                            )
+                          : null,
+                      controlAffinity: ListTileControlAffinity.leading,
+                    );
+                  }).toList(),
+                ),
+          ),
+        ),
+
+        // Styled Review Summary Card
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: slateBorder),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.fact_check_outlined,
+                    color: primaryNavy,
+                    size: 18,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    label('review'),
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: primaryNavyDark,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              if (reviewEntries.isEmpty)
+                const Text(
+                  'No optional details entered yet. You can save now and update your profile anytime.',
+                  style: TextStyle(fontSize: 12, color: textSoft),
+                )
+              else
+                ...reviewEntries.map(
+                  (item) => Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 5),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: 140,
+                          child: Text(
+                            _reviewFieldLabels[item.key] ??
+                                item.key.replaceAll('_', ' '),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: textSoft,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            item.value == true ? 'Yes' : item.value.toString(),
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: textMain,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              const Divider(height: 20, color: Color(0xFFE2E8F0)),
+              const Text(
+                'Saving this profile does not submit an application. You can edit it later.',
+                style: TextStyle(fontSize: 11.5, color: textMuted),
+              ),
+            ],
+          ),
         ),
       ],
     );
@@ -2673,6 +3107,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     required TextEditingController controller,
     required String hint,
     IconData? prefixIcon,
+    TextInputType? keyboardType,
   }) {
     return Container(
       decoration: BoxDecoration(
@@ -2682,6 +3117,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       ),
       child: TextField(
         controller: controller,
+        keyboardType: keyboardType,
         style: const TextStyle(fontSize: 14, color: textMain),
         decoration: InputDecoration(
           isDense: true,
