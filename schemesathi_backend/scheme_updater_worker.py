@@ -699,6 +699,7 @@ class SchemeUpdater:
                     {"scheme_key": key},
                     {
                         "$set": set_fields,
+                        "$unset": {"listing": ""},
                         "$setOnInsert": {"created_at": now},
                     },
                     upsert=True,

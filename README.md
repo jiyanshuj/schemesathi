@@ -1,6 +1,6 @@
 # SchemeSathi — Civic AI Platform
 
-SchemeSathi helps citizens explore reviewed Indian welfare schemes and document services. It compares optional answers with published rules, explains missing information, and links to official sources. Authorities decide applications. The app does not issue or verify documents or submit government applications.
+SchemeSathi helps citizens explore Indian welfare schemes and document services. It compares optional answers with published rules, explains missing information, and links to official sources. Authorities decide applications. The app does not issue or verify documents or submit government applications.
 
 See the [implementation report](IMPLEMENTATION_REPORT.md) for the audit, validation results, release dependencies and limits.
 
@@ -75,6 +75,22 @@ An empty database displays an empty catalogue. The API requires a signed reviewe
 2. For existing records lacking structured rules run `POST /admin/schemes/seed-rules`. Inspect `GET /admin/schemes/pending-review`. Check scope, dates, exceptions, documents, descriptions, application links and all extracted conditions against the issuing authority.
 3. Submit `POST /admin/schemes/{scheme_key}/review` with the corrected structured rules, application status and action `approve`. Each rule ID and document name needs coverage in the evidence array. Provide a direct HTTPS government HTML or PDF URL, title, authority, version reference, section, exact quote, valid-until date and a one-based page for PDFs. Check that the text supports the rule. Quote matching alone cannot establish meaning.
 4. Use action `withdraw` to remove a record. A changed import requires review again. Run `python evidence.py` periodically to flag changed or unavailable source snapshots. Schedule it separately from catalogue updates. Read the pending queue again to resolve flagged items.
+
+### Automated directory verification
+
+From `schemesathi_backend`, use the configured Atlas connection and a private local directory for reports. These commands never need a language model or a commercial API.
+
+```powershell
+python verify_catalogue.py
+python verify_catalogue.py --cached-only --publish
+```
+
+The first command previews the run. The second publishes title matches from the last 24 hours. To refresh sources and publish in one run, use `python verify_catalogue.py --publish`. A scheduler can run that command before the 30-day listing window expires. No background schedule is installed. Set `--directory` on both commands to override `~/.schemesathi/verification`. Give only trusted operators write access to this location. Never use a snapshot directory supplied by a third party.
+
+* The verifier checks pending Atlas records against their independent public government links, the directories in `state_directories.py` and one bounded set of same-host directory links. It respects robots restrictions, paces requests per host, checks TLS and reads HTML and text PDFs. It excludes myScheme from bulk page requests. The older importer's optional page fallback requires `MYSCHEME_PAGE_ACCESS_AUTHORIZED=true` and [express written permission from myScheme](https://search.myscheme.gov.in/terms-of-use). Leave that setting off unless authorized.
+* A title match needs a compatible jurisdiction and source, a consistent import hash and a sufficiently specific title. Name comparisons normalize punctuation, case, ampersands, trailing acronyms and state suffixes. Short, ambiguous and duplicate candidates can remain pending. Automated comparison can still miss renamed schemes or match a historical mention. It cannot establish current availability.
+* The operator report includes an outcome for every pending scheme and evidence for every match. The `listing` document stores source, quote, position, snapshot digest, check time and expiry. Concurrent edits block writes. Expiry, rejection, withdrawal, a changed import or a failed recheck hides the listing.
+* Browsing exposes the title, state, catalogue filters and source for `verification_scope=official_listing`. The Flutter app shows the date, matching quote and PDF page where available. Eligibility rules, benefits, application links, reminders and checklists require the full review process. The separate `published` flag is reserved for that process.
 
 ### Reviewing multiple existing candidates
 

@@ -550,6 +550,8 @@ class MySchemeScraper:
         return None
 
     def _detail_page(self, slug: str) -> Optional[Dict]:
+        if os.getenv("MYSCHEME_PAGE_ACCESS_AUTHORIZED", "").lower() != "true":
+            return None
         r = self._get(f'{self.BASE_URL}/schemes/{slug}', retries=2)
         if r is None or r.status_code != 200:
             return None

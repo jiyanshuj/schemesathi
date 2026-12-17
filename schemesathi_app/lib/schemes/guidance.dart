@@ -218,6 +218,8 @@ class _GuideState extends State<Guide> {
   Json profile = {}, data = {}, details = {}, reply = {};
   final Json answers = {};
   bool busy = true, failed = false, asking = false;
+  bool get officialListing =>
+      details['verification_scope'] == 'official_listing';
   String get section => widget.section;
   String get id => widget.schemeKey ?? '';
   String get route => '/schemes/${Uri.encodeComponent(id)}';
@@ -262,10 +264,12 @@ class _GuideState extends State<Guide> {
       if (id.isNotEmpty) {
         reply = {};
         details = await FormService.request(route);
-        data = await FormService.request(
-          '/eligibility/check',
-          post: {'scheme_key': id, 'answers': answers},
-        );
+        data = officialListing
+            ? {}
+            : await FormService.request(
+                '/eligibility/check',
+                post: {'scheme_key': id, 'answers': answers},
+              );
       } else if (section == 'documents') {
         data = await FormService.request('/documents/checklist');
       } else if (section == 'check') {
@@ -341,7 +345,12 @@ class _GuideState extends State<Guide> {
   Widget schemeTile(dynamic item) => ListTile(
     contentPadding: EdgeInsets.zero,
     title: Text(item['scheme_title'] ?? item['name'] ?? item['scheme_key']),
-    subtitle: Text(statuses[item['scheme_key']] ?? item['explanation'] ?? ''),
+    subtitle: Text(
+      statuses[item['scheme_key']] ??
+          (item['verification_scope'] == 'official_listing'
+              ? 'Official listing'
+              : item['explanation'] ?? ''),
+    ),
     trailing: const Icon(Icons.chevron_right),
     onTap: () async {
       await openGuide(context, 'check', key: item['scheme_key']);
@@ -368,9 +377,15 @@ class _GuideState extends State<Guide> {
 
   List<Widget> detail() {
     final info = details['data'] as Map;
-    final supported = (data['citations'] as List).isNotEmpty;
+    final supported = (data['citations'] as List?)?.isNotEmpty ?? false;
+    final summary = info['description']?.toString().trim() ?? '';
+    final sourcePage = details['source_page'];
+    final quote = details['source_quote']?.toString().trim() ?? '';
+    final verified = DateTime.tryParse(
+      details['verified_at']?.toString() ?? '',
+    );
     return [
-      heading(data['scheme_title'] ?? id),
+      heading(data['scheme_title'] ?? details['name'] ?? info['title'] ?? id),
       Text(
         [
           details['authority'],
@@ -413,11 +428,30 @@ class _GuideState extends State<Guide> {
           ),
         ],
       ),
-      heading(label(data['status'])),
-      Text(label('guidance')),
-      if (!supported)
-        Text(label('uncertain'))
-      else ...[
+      if (officialListing) ...[
+        heading('Official listing'),
+        if (verified != null)
+          Text(
+            'Listing checked on ${verified.toIso8601String().split('T').first}',
+          ),
+        if (quote.isNotEmpty) SelectableText('“$quote”'),
+        if (sourcePage is int) Text('PDF page $sourcePage'),
+        if (summary.isNotEmpty) ...[Text(summary), const SizedBox(height: 12)],
+        const Text(
+          'The scheme name appears in an official source. Eligibility rules and application dates have not been reviewed. Check the source for current details.',
+        ),
+        link(
+          'View official source',
+          sourcePage is int
+              ? '${details['source_url']}#page=$sourcePage'
+              : details['source_url'],
+        ),
+      ] else ...[
+        heading(label(data['status'])),
+        Text(label('guidance')),
+      ],
+      if (!officialListing && !supported) Text(label('uncertain')),
+      if (!officialListing && supported) ...[
         Text(
           label(switch (data['status']) {
             'eligible' => 'why_yes',
@@ -640,7 +674,9 @@ class _GuideState extends State<Guide> {
     return [
       Text(label('guidance')),
       if (data['summary']['total_evaluated'] == 0)
-        const Text('No published schemes available yet.'),
+        const Text(
+          'No schemes with reviewed eligibility rules are available yet.',
+        ),
       for (final key in [
         'eligible',
         'needs_more_information',
@@ -658,7 +694,9 @@ class _GuideState extends State<Guide> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text(label(section))),
+    appBar: AppBar(
+      title: Text(officialListing ? 'Scheme details' : label(section)),
+    ),
     body: SafeArea(
       child: Center(
         child: ConstrainedBox(

@@ -49,9 +49,7 @@ class SchemeService {
       final response = await http.get(uri).timeout(const Duration(seconds: 12));
 
       if (response.statusCode == 200) {
-        // Run json decoding in compute background isolate to prevent UI thread frame drops
-        final List<SchemeItem> fetched = await compute(_parseSchemesInBackground, response.bodyBytes);
-        return fetched;
+        return await _parseSchemes(response.bodyBytes);
       }
     } catch (e) {
       debugPrint('SchemeService.fetchSchemes failed: $e');
@@ -96,7 +94,8 @@ class SchemeService {
           if (list is List) {
             for (final item in list) {
               if (item is Map<String, dynamic>) {
-                result[key]!.add(SchemeItem.fromJson(item));
+                final scheme = SchemeItem.fromJson(item);
+                if (!scheme.isOfficialListing) result[key]!.add(scheme);
               }
             }
           }
@@ -144,8 +143,7 @@ class SchemeService {
       final response = await http.get(uri).timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200) {
-        final List<SchemeItem> fetched = await compute(_parseSchemesInBackground, response.bodyBytes);
-        return fetched;
+        return await _parseSchemes(response.bodyBytes);
       }
     } catch (e) {
       debugPrint('SchemeService.fetchLatestSchemes failed: $e');
@@ -153,32 +151,24 @@ class SchemeService {
     return [];
   }
 
-  static List<SchemeItem> _parseSchemesInBackground(Uint8List bodyBytes) {
-    try {
-      final Map<String, dynamic> body = jsonDecode(utf8.decode(bodyBytes));
-      final dynamic rawList = body['schemes'];
-      if (rawList is List && rawList.isNotEmpty) {
-        final List<SchemeItem> fetched = [];
-        for (final item in rawList) {
-          if (item is Map<String, dynamic>) {
-            try {
-              fetched.add(SchemeItem.fromJson(item));
-            } catch (_) {}
-          }
-        }
-        return fetched;
-      }
-    } catch (e) {
-      debugPrint('Error parsing schemes in background: $e');
-    }
-    return [];
+  static Future<List<SchemeItem>> _parseSchemes(Uint8List bytes) async {
+    // Avoid starting an isolate for a short search result.
+    if (bytes.length < 16 * 1024) return _decodeSchemes(bytes);
+    return compute(_decodeSchemes, bytes);
+  }
+
+  static List<SchemeItem> _decodeSchemes(Uint8List bodyBytes) {
+    // A partial page would corrupt the offset used for the next request.
+    final Map<String, dynamic> body = jsonDecode(utf8.decode(bodyBytes));
+    final rows = body['schemes'] as List;
+    return rows.cast<Map<String, dynamic>>().map(SchemeItem.fromJson).toList();
   }
 
   /// Fetches the list of states present in the database.
   Future<List<String>> fetchStates() async {
     try {
       final uri = Uri.parse('$baseUrl/schemes/states');
-      final response = await http.get(uri).timeout(const Duration(seconds: 5));
+      final response = await http.get(uri).timeout(const Duration(seconds: 12));
       if (response.statusCode == 200) {
         final body = jsonDecode(utf8.decode(response.bodyBytes));
         final dynamic rawStates = body['states'];
@@ -231,7 +221,7 @@ class SchemeService {
         queryParams['level'] = level.trim();
       }
       final uri = Uri.parse('$baseUrl/schemes/count').replace(queryParameters: queryParams);
-      final response = await http.get(uri).timeout(const Duration(seconds: 5));
+      final response = await http.get(uri).timeout(const Duration(seconds: 12));
       if (response.statusCode == 200) {
         final body = jsonDecode(response.body);
         return body['count'] as int?;

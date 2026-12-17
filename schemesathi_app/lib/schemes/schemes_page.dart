@@ -136,14 +136,11 @@ class _SchemesContentViewState extends State<SchemesContentView> {
       _searchController.text = widget.initialSearchQuery!.trim();
     }
 
+    _lastSearchedQuery = _searchController.text.trim();
     _searchController.addListener(_onSearchChanged);
     if (widget.dynamicSchemes == null) {
       _loadStates();
-      _loadSchemesFromDb(
-        category: _selectedCategory,
-        state: _selectedState != 'All States' ? _selectedState : null,
-        q: _searchController.text.trim().isNotEmpty ? _searchController.text.trim() : null,
-      );
+      _loadSchemesFromDb();
     }
   }
 
@@ -151,24 +148,24 @@ class _SchemesContentViewState extends State<SchemesContentView> {
   String _lastSearchedQuery = '';
 
   void _onSearchChanged() {
-    setState(() {});
-    if (widget.dynamicSchemes != null) return;
-
     final currentQuery = _searchController.text.trim();
     if (currentQuery == _lastSearchedQuery) return;
-
+    _lastSearchedQuery = currentQuery;
+    if (widget.dynamicSchemes != null) {
+      setState(() {});
+      return;
+    }
+    // Invalidate the previous query immediately, including in-flight pages.
     _searchDebounceTimer?.cancel();
+    setState(() {
+      _activeSearchRequestId++;
+      _isLoading = true;
+      _isLoadingMore = false;
+      _hasMore = false;
+      _totalCount = null;
+    });
     _searchDebounceTimer = Timer(const Duration(milliseconds: 350), () {
-      if (!mounted) return;
-      _lastSearchedQuery = currentQuery;
-      _loadSchemesFromDb(
-        state: _selectedState != 'All States' ? _selectedState : null,
-        q: currentQuery.isNotEmpty ? currentQuery : null,
-        category: _selectedCategory != 'All' ? _selectedCategory : null,
-        level: (_selectedFilterIndex != 0 && !_filters[_selectedFilterIndex].contains('Eligible'))
-            ? _filters[_selectedFilterIndex]
-            : null,
-      );
+      if (mounted) _loadSchemesFromDb();
     });
   }
 
@@ -188,109 +185,109 @@ class _SchemesContentViewState extends State<SchemesContentView> {
     } catch (_) {}
   }
 
+  static const int _pageSize = 100;
   int _activeSearchRequestId = 0;
+  int _nextOffset = 0;
   bool _isLoadingMore = false;
-  bool _hasMore = true;
+  bool _hasMore = false;
 
-  Future<void> _loadSchemesFromDb({
-    String? state,
-    String? q,
-    String? category,
-    String? level,
-  }) async {
-    final int requestId = ++_activeSearchRequestId;
+  String? get _state => _selectedState == 'All States' ? null : _selectedState;
+  String? get _category => _selectedCategory == 'All' ? null : _selectedCategory;
+  String? get _level => _selectedFilterIndex > 1 ? _filters[_selectedFilterIndex] : null;
+
+  Future<List<SchemeItem>> _fetchPage(int skip) =>
+      SchemeService.instance.fetchSchemes(
+        state: _state,
+        q: _searchController.text.trim(),
+        category: _category,
+        level: _level,
+        limit: _pageSize,
+        skip: skip,
+      );
+
+  Future<void> _loadSchemesFromDb() async {
+    _searchDebounceTimer?.cancel();
+    if (widget.dynamicSchemes != null) return;
+    final requestId = ++_activeSearchRequestId;
     setState(() {
       _failed = false;
       _isLoading = true;
-      _hasMore = true;
+      _isLoadingMore = false;
+      _hasMore = false;
+      _totalCount = null;
+      _nextOffset = 0;
     });
     try {
-      final String? stateParam =
-          (state != null && state != 'All States') ? state : null;
-      final String? catParam =
-          (category != null && category != 'All') ? category : null;
-      final String? lvlParam =
-          (level != null && level != 'All' && !level.contains('Eligible')) ? level : null;
-
-      if (_selectedFilterIndex==1) {
-        final results = await SchemeService.instance.fetchPersonalizedRecommendations(state:stateParam,limit:500);
-        if(mounted && requestId==_activeSearchRequestId) {
-          setState((){
-          _allSchemes=results['eligible']??[];
-          _totalCount=_allSchemes.length;
-          _isLoading=false;
-          _hasMore=false;
-          _failed=results.isEmpty;
+      if (_selectedFilterIndex == 1) {
+        final results = await SchemeService.instance.fetchPersonalizedRecommendations(
+          state: _state,
+          limit: 500,
+        );
+        if (!mounted || requestId != _activeSearchRequestId) return;
+        setState(() {
+          _allSchemes = results['eligible'] ?? [];
+          _totalCount = _filteredSchemes.length;
+          _isLoading = false;
+          _failed = results.isEmpty;
         });
-        }
         return;
       }
-      // 100 schemes per batch for instant rendering and minimal memory footprint
-      final results = await SchemeService.instance.fetchSchemes(
-        state: stateParam,
-        q: q,
-        category: catParam,
-        level: lvlParam,
-        limit: 100,
-        skip: 0,
+
+      // A slow count should never delay the first page.
+      final countRequest = SchemeService.instance.fetchSchemeCount(
+        state: _state,
+        q: _searchController.text.trim(),
+        category: _category,
+        level: _level,
       );
-      final count = await SchemeService.instance.fetchSchemeCount(
-        state: stateParam,
-        q: q,
-        category: catParam,
-        level: lvlParam,
-      );
-      if (mounted && requestId == _activeSearchRequestId) {
-        setState(() {
-          _allSchemes = results;
-          _totalCount = count ?? results.length;
-          _hasMore = results.length >= 100;
-          _isLoading = false;
-        });
-      }
+      final results = await _fetchPage(0);
+      if (!mounted || requestId != _activeSearchRequestId) return;
+      setState(() {
+        _allSchemes = results;
+        _nextOffset = results.length;
+        _hasMore = results.length == _pageSize;
+        _isLoading = false;
+      });
+      final count = await countRequest;
+      if (!mounted || requestId != _activeSearchRequestId || count == null) return;
+      setState(() {
+        _totalCount = count;
+        _hasMore = _nextOffset > 0 && _nextOffset < count;
+      });
     } catch (_) {
       if (mounted && requestId == _activeSearchRequestId) {
-        setState(() {_isLoading=false;_failed=true;_allSchemes=[];_totalCount=0;});
+        setState(() {
+          _isLoading = false;
+          _failed = true;
+          _allSchemes = [];
+        });
       }
     }
   }
 
   Future<void> _loadMoreSchemes() async {
     if (_isLoading || _isLoadingMore || !_hasMore || widget.dynamicSchemes != null) return;
+    final requestId = _activeSearchRequestId;
     setState(() => _isLoadingMore = true);
     try {
-      final String? stateParam =
-          (_selectedState != 'All States') ? _selectedState : null;
-      final String? catParam =
-          (_selectedCategory != 'All') ? _selectedCategory : null;
-      final String? lvlParam =
-          (_selectedFilterIndex != 0 && !_filters[_selectedFilterIndex].contains('Eligible'))
-              ? _filters[_selectedFilterIndex]
-              : null;
-      final String? qParam =
-          _searchController.text.trim().isNotEmpty ? _searchController.text.trim() : null;
-
-      final moreResults = await SchemeService.instance.fetchSchemes(
-        state: stateParam,
-        q: qParam,
-        category: catParam,
-        level: lvlParam,
-        limit: 100,
-        skip: _allSchemes.length,
-      );
-      if (mounted) {
-        setState(() {
-          if (moreResults.isEmpty) {
-            _hasMore = false;
-          } else {
-            _allSchemes.addAll(moreResults);
-            _hasMore = moreResults.length >= 100;
-          }
-          _isLoadingMore = false;
-        });
-      }
+      final rows = await _fetchPage(_nextOffset);
+      if (!mounted || requestId != _activeSearchRequestId) return;
+      setState(() {
+        // New publications may shift page boundaries while browsing.
+        final seen = _allSchemes.map((s) => s.id).toSet();
+        _allSchemes.addAll(rows.where((s) => seen.add(s.id)));
+        _nextOffset += rows.length;
+        _hasMore = rows.isNotEmpty && (_totalCount == null
+            ? rows.length == _pageSize
+            : _nextOffset < _totalCount!);
+        _isLoadingMore = false;
+      });
     } catch (_) {
-      if (mounted) setState(() => _isLoadingMore = false);
+      if (!mounted || requestId != _activeSearchRequestId) return;
+      setState(() => _isLoadingMore = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not load more schemes. Try again.')),
+      );
     }
   }
 
@@ -319,7 +316,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
       // 1. Level & Eligibility filter
       if (filter == '✨ Eligible for Me') {
         if (!scheme.isEligible) return false;
-      } else if (filter == 'Central' || filter == 'State') {
+      } else if (widget.dynamicSchemes != null && (filter == 'Central' || filter == 'State')) {
         if (scheme.level.toLowerCase() != filter.toLowerCase()) return false;
       }
 
@@ -357,11 +354,11 @@ class _SchemesContentViewState extends State<SchemesContentView> {
       return true;
     }).toList();
 
-    // 3. Sorting
-    if (_sortByRelevance) {
-      list.sort((a, b) => b.matchPercentage.compareTo(a.matchPercentage));
-    } else {
+    // Keep the API's order for catalogue pages with no match scores.
+    if (!_sortByRelevance) {
       list.sort((a, b) => a.title.compareTo(b.title));
+    } else if (widget.dynamicSchemes != null || _selectedFilterIndex == 1) {
+      list.sort((a, b) => b.matchPercentage.compareTo(a.matchPercentage));
     }
 
     return list;
@@ -369,7 +366,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
 
   void _showSchemeDetails(SchemeItem scheme) async {
     await openGuide(context,'check',key:scheme.id);
-    if(mounted && _selectedFilterIndex==1)_loadSchemesFromDb(state:_selectedState);
+    if(mounted && _selectedFilterIndex==1)_loadSchemesFromDb();
   }
 
   void _showFilterModal() {
@@ -598,14 +595,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                               });
                               Navigator.pop(ctx);
                               if (stateChanged || catChanged || filterChanged) {
-                                _loadSchemesFromDb(
-                                  state: tempState != 'All States' ? tempState : null,
-                                  q: _searchController.text.trim().isNotEmpty ? _searchController.text.trim() : null,
-                                  category: tempCategory != 'All' ? tempCategory : null,
-                                  level: (tempFilterIdx != 0 && !_filters[tempFilterIdx].contains('Eligible'))
-                                      ? _filters[tempFilterIdx]
-                                      : null,
-                                );
+                                _loadSchemesFromDb();
                               }
                             },
                             child: const Text(
@@ -631,13 +621,14 @@ class _SchemesContentViewState extends State<SchemesContentView> {
   }
 
   void _showAIAssistant() {
-    if(_filteredSchemes.isEmpty){
+    final reviewed = _filteredSchemes.where((s) => !s.isOfficialListing);
+    if (reviewed.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('No reviewed sources available for these filters.')));
       return;
     }
     showModalBottomSheet(context:context,builder:(ctx)=>SafeArea(child:ListView(children:[
       const ListTile(title:Text('Choose a source to ask about')),
-      for(final item in _filteredSchemes)ListTile(title:Text(item.title),onTap:(){
+      for(final item in reviewed)ListTile(title:Text(item.title),onTap:(){
         Navigator.pop(ctx);_showSchemeDetails(item);
       }),
     ])));
@@ -647,8 +638,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
   Widget build(BuildContext context) {
     final schemes = _filteredSchemes;
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+    final header = SliverToBoxAdapter(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -701,9 +691,11 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                             overflow: TextOverflow.ellipsis,
                           ),
                           Text(
-                            _totalCount != null && _totalCount! > 0
-                                ? '$_totalCount published schemes'
-                                : 'Browse published schemes',
+                            switch (_totalCount) {
+                              null => 'Browse published schemes',
+                              1 => '1 published scheme',
+                              _ => '$_totalCount published schemes',
+                            },
                             style: const TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 12,
@@ -793,7 +785,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
                           content: Text(
-                            _sortByRelevance ? 'Sorted by Relevance' : 'Sorted by Name (A-Z)',
+                            _sortByRelevance ? 'Default order' : 'Loaded schemes sorted by name (A–Z)',
                           ),
                           duration: const Duration(seconds: 1),
                         ),
@@ -906,12 +898,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                           GestureDetector(
                             onTap: () {
                               setState(() => _selectedFilterIndex = 0);
-                              _loadSchemesFromDb(
-                                state: _selectedState != 'All States' ? _selectedState : null,
-                                q: _searchController.text.trim().isNotEmpty ? _searchController.text.trim() : null,
-                                category: _selectedCategory != 'All' ? _selectedCategory : null,
-                                level: null,
-                              );
+                              _loadSchemesFromDb();
                             },
                             child: const Icon(Icons.close_rounded, size: 14, color: Color(0xFF3525CD)),
                           ),
@@ -946,14 +933,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                           GestureDetector(
                             onTap: () {
                               setState(() => _selectedState = 'All States');
-                              _loadSchemesFromDb(
-                                state: null,
-                                q: _searchController.text.trim().isNotEmpty ? _searchController.text.trim() : null,
-                                category: _selectedCategory != 'All' ? _selectedCategory : null,
-                                level: (_selectedFilterIndex != 0 && !_filters[_selectedFilterIndex].contains('Eligible'))
-                                    ? _filters[_selectedFilterIndex]
-                                    : null,
-                              );
+                              _loadSchemesFromDb();
                             },
                             child: const Icon(Icons.close_rounded, size: 14, color: Color(0xFF3525CD)),
                           ),
@@ -988,14 +968,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                           GestureDetector(
                             onTap: () {
                               setState(() => _selectedCategory = 'All');
-                              _loadSchemesFromDb(
-                                state: _selectedState != 'All States' ? _selectedState : null,
-                                q: _searchController.text.trim().isNotEmpty ? _searchController.text.trim() : null,
-                                category: null,
-                                level: (_selectedFilterIndex != 0 && !_filters[_selectedFilterIndex].contains('Eligible'))
-                                    ? _filters[_selectedFilterIndex]
-                                    : null,
-                              );
+                              _loadSchemesFromDb();
                             },
                             child: const Icon(Icons.close_rounded, size: 14, color: Color(0xFF0F1D36)),
                           ),
@@ -1035,7 +1008,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                   });
                 },
                 child: Text(
-                  _sortByRelevance ? 'Sorted by Relevance' : 'Sorted by Name',
+                  _sortByRelevance ? 'Default order' : 'Loaded schemes by name',
                   style: const TextStyle(
                     fontFamily: 'Plus Jakarta Sans',
                     fontSize: 11.5,
@@ -1092,7 +1065,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                     _failed
                         ? 'Check the connection and try again.'
                         : _selectedFilterIndex == 1
-                        ? 'Open a scheme under All and answer its questions to check for a match.'
+                        ? 'Under All, choose a scheme marked “Check eligibility” to review its requirements.'
                         : 'Try another keyword or filter',
                     textAlign: TextAlign.center,
                     style: const TextStyle(
@@ -1121,18 +1094,13 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                   ),
                 ],
               ),
-            )
-          else
-            ListView.separated(
-              physics: const NeverScrollableScrollPhysics(),
-              shrinkWrap: true,
-              itemCount: schemes.length,
-              separatorBuilder: (context, index) => const SizedBox(height: 10),
-              itemBuilder: (context, index) {
-                final scheme = schemes[index];
-                return _buildSchemeCard(scheme);
-              },
             ),
+        ],
+      ),
+    );
+    final footer = SliverToBoxAdapter(
+      child: Column(
+        children: [
           if (_hasMore && schemes.isNotEmpty) ...[
             const SizedBox(height: 14),
             Center(
@@ -1172,6 +1140,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
           const SizedBox(height: 18),
 
           // ── Ask Sathi AI Card ──
+          if (!_isLoading && schemes.any((s) => !s.isOfficialListing))
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
@@ -1253,6 +1222,22 @@ class _SchemesContentViewState extends State<SchemesContentView> {
         ],
       ),
     );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+      child: CustomScrollView(
+        slivers: [
+          header,
+          if (!_isLoading)
+            SliverList.separated(
+              itemCount: schemes.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 10),
+              itemBuilder: (_, index) => _buildSchemeCard(schemes[index]),
+            ),
+          footer,
+        ],
+      ),
+    );
   }
 
   Widget _buildSchemeCard(SchemeItem scheme) {
@@ -1326,6 +1311,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                           ),
                         ),
                       ),
+                      if (scheme.level.isNotEmpty)
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
                         decoration: BoxDecoration(
@@ -1379,7 +1365,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
 
                   // Description
                   Text(
-                    scheme.description,
+                    scheme.summary,
                     style: const TextStyle(
                       fontFamily: 'Plus Jakarta Sans',
                       fontSize: 12,

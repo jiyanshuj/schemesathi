@@ -911,9 +911,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             Expanded(
               child: Row(
                 children: [
-                  const Text(
-                    'Recommended',
-                    style: TextStyle(
+                  Text(
+                    _selectedFilter == 3 ? 'Latest schemes' : 'Recommended',
+                    style: const TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w800,
                       color: _dark,
@@ -921,7 +921,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  if (_eligibleCount > 0)
+                  if (_selectedFilter != 3 && _eligibleCount > 0)
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                       decoration: BoxDecoration(
@@ -942,7 +942,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
               ),
             ),
             TextButton(
-              onPressed: _navigateToEligibleSchemes,
+              onPressed: _selectedFilter == 3 ? _openCatalogue : _navigateToEligibleSchemes,
               child: const Text(
                 'View All',
                 style: TextStyle(
@@ -986,7 +986,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         ),
         const SizedBox(height: 12),
 
-        if (_isLoadingRecommendations)
+        if (_selectedFilter == 3 ? _isLoadingLatestSchemes : _isLoadingRecommendations)
           const Center(
             child: Padding(
               padding: EdgeInsets.symmetric(vertical: 24),
@@ -994,7 +994,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             ),
           )
         else ...[
-          if(_recommendationsFailed) OutlinedButton(onPressed:_loadPersonalizedEligibility,child:const Text('Could not load matches. Retry'))
+          if(_selectedFilter != 3 && _recommendationsFailed) OutlinedButton(onPressed:_loadPersonalizedEligibility,child:const Text('Could not load matches. Retry'))
           else if(schemesToShow.isEmpty) const Text('No matching published schemes yet.'),
           for (int idx = 0; idx < schemesToShow.take(3).length; idx++) ...[
             _buildSchemeCardFromItem(schemesToShow[idx]),
@@ -1006,7 +1006,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   }
 
   Widget _buildSchemeCardFromItem(SchemeItem scheme) {
-    final badge = scheme.matchBadge.isNotEmpty ? scheme.matchBadge : 'Likely Eligible';
+    final badge = scheme.matchBadge.isNotEmpty ? scheme.matchBadge : 'View details';
     final badgeColor = scheme.matchBadgeBg;
     final badgeTextColor = scheme.matchBadgeTextColor;
 
@@ -1037,7 +1037,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
       badgeTextColor: badgeTextColor,
       badgeDot: scheme.failedConditions.isNotEmpty ? const Color(0xFFD97706) : null,
       title: scheme.title,
-      subtitle: scheme.description,
+      subtitle: scheme.summary,
       tags: tags,
       imageIcon: scheme.iconFallback,
       imageColor: scheme.iconBg,
@@ -1737,6 +1737,15 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   }
 
   // ── Latest Schemes ────────────────────────────────────────────────────────
+  void _openCatalogue() {
+    setState(() {
+      _selectedCategoryFilter = null;
+      _schemesInitialFilterIndex = 0;
+      _schemesInitialSearchQuery = null;
+      _selectedTab = 1;
+    });
+  }
+
   Widget _buildLatestSchemes() {
     final schemes = _latestSchemes.take(4).toList();
     return Column(
@@ -1758,13 +1767,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
               ),
             ),
             TextButton(
-              onPressed: () {
-                setState(() {
-                  _selectedCategoryFilter = null;
-                  _schemesInitialFilterIndex = 0; // Tab 0: All Schemes (ordered by database)
-                  _selectedTab = 1;
-                });
-              },
+              onPressed: _openCatalogue,
               child: const Text(
                 'View All >',
                 style: TextStyle(
@@ -1875,9 +1878,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                                     color: const Color(0xFFDCFCE7),
                                     borderRadius: BorderRadius.circular(6),
                                   ),
-                                  child: const Text(
-                                    'NEW',
-                                    style: TextStyle(
+                                  child: Text(
+                                    s.isOfficialListing ? 'Official listing' : 'NEW',
+                                    style: const TextStyle(
                                       fontFamily: 'Plus Jakarta Sans',
                                       fontSize: 9,
                                       fontWeight: FontWeight.w800,
@@ -1889,7 +1892,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                             ),
                             const SizedBox(height: 3),
                             Text(
-                              s.description,
+                              s.summary,
                               style: const TextStyle(
                                 fontSize: 10.5,
                                 color: _muted,

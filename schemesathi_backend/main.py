@@ -8,6 +8,8 @@ from threading import Lock
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from database import client, db
+from listing_verifier import PENDING
+from official_sources import public_url
 from evidence import Passage, collect, guidance, answer, verified, official, criteria
 from auth_security import require_owner, require_reviewer
 from typing import Any, Dict, List, Optional
@@ -110,7 +112,24 @@ def public_data(doc, supported=True):
     return result
 
 
+def directory_record(doc):
+    proof = doc["listing"]
+    source = public_url(proof["url"])
+    if not source:
+        raise HTTPException(404, "Official source unavailable")
+    data = doc["data"]
+    return {"scheme_key": doc["scheme_key"], "name": doc["name"], "state": doc["state"],
+            "verification_scope": "official_listing", "verified_at": proof["checked_at"],
+            "source_url": source, "authority": proof["authority"],
+            "source_page": proof.get("page"), "source_quote": proof["quote"],
+            "data": {"title": doc["name"], "level": data.get("level"),
+                     "categories": data.get("categories") or [], "description": ""}}
+
+
 def catalogue_record(doc):
+    if doc.get("published") is not True:
+        return directory_record(doc)
+    doc.pop("listing", None)
     current = bool(verified(doc, _get_scheme_rules_from_doc(doc)))
     doc["data"] = public_data(doc, current)
     doc["evidence_available"] = current
@@ -127,8 +146,25 @@ def public_filter():
                                {"official_expiry_date": {"$gte": date.today().isoformat()}}]}]}
 
 
-def lookup(key):
-    doc = schemes_collection.find_one({**public_filter(), "scheme_key": key}, {"_id": 0, "history": 0})
+def catalogue_filter():
+    # Existence on an official site and approval of eligibility rules are separate decisions.
+    now = datetime.now(timezone.utc)
+    directory = {"listing.published": True, "listing.valid_until": {"$gt": now},
+                 "listing.checked_at": {"$lte": now}, "published": {"$ne": True},
+                 "approval_status": {"$in": PENDING}, "is_active": True,
+                 "evidence_conflict": {"$ne": True}, "evidence_unavailable": {"$ne": True},
+                 "$or": [{"official_expiry_date": None},
+                         {"official_expiry_date": {"$gte": date.today().isoformat()}}],
+                 "$expr": {"$and": [{"$eq": ["$content_hash", "$listing.content_hash"]},
+                                   {"$eq": ["$state", "$listing.state"]},
+                                   {"$eq": ["$name", "$listing.name"]},
+                                   {"$eq": [{"$ifNull": ["$revision", 0]}, "$listing.revision"]}]}}
+    return {"$or": [public_filter(), directory]}
+
+
+def lookup(key, include_listing=False):
+    query = catalogue_filter() if include_listing else public_filter()
+    doc = schemes_collection.find_one({**query, "scheme_key": key}, {"_id": 0, "history": 0})
     if not doc:
         raise HTTPException(404, "Published scheme not found")
     return doc
@@ -255,9 +291,68 @@ def my_submissions(limit: int = Query(10, ge=1, le=50), user: ClerkUser = Depend
                 .sort("submitted_at", -1).limit(limit))
 
 
+def catalogue_query(state=None, q=None, category=None, level=None):
+    query_clauses = [catalogue_filter()]
+
+    # 1. State filter: if a citizen selects their state, include their state's schemes
+    # PLUS nationwide Central schemes so central benefits are never hidden!
+    if state and state.strip().lower() != "all states" and state.strip().lower() != "all":
+        escaped_state = re.escape(state.strip())
+        central_regex = re.compile(r"^(all\s*india|national|central)$", re.IGNORECASE)
+        query_clauses.append({
+            "$or": [
+                {"state": re.compile(f"^{escaped_state}$", re.IGNORECASE)},
+                {"state": central_regex},
+                {"data.level": re.compile(r"^central", re.IGNORECASE)},
+            ]
+        })
+
+    # 2. Category filter
+    if category and category.strip().lower() != "all":
+        escaped_cat = re.escape(category.strip())
+        cat_regex = re.compile(escaped_cat, re.IGNORECASE)
+        query_clauses.append({
+            "$or": [
+                {"data.categories": cat_regex},
+                {"published": True, "data.tags": cat_regex},
+            ]
+        })
+
+    # 3. Level filter
+    if level and level.strip().lower() != "all" and "eligible" not in level.strip().lower():
+        lvl = level.strip().lower()
+        if lvl == "central":
+            query_clauses.append({
+                "$or": [
+                    {"data.level": re.compile(r"^central$", re.IGNORECASE)},
+                    {"state": re.compile(r"^central$", re.IGNORECASE)},
+                ]
+            })
+        elif lvl == "state":
+            query_clauses.append({"data.level": re.compile(r"^state", re.IGNORECASE)})
+
+    # 4. Search query tokens: split on whitespace, hyphen, underscore, slash, parenthesis
+    if q and q.strip():
+        clean_q = q.strip()[:100]
+        tokens = [re.escape(t) for t in re.split(r"[\s\-_/()]+", clean_q) if t][:5]
+        for t in tokens:
+            r = re.compile(t, re.IGNORECASE)
+            query_clauses.append({
+                "$or": [
+                    {"name": r},
+                    {"data.title": r},
+                    {"published": True, "data.tags": r},
+                    {"published": True, "data.description": r},
+                    {"published": True, "data.ministry": r},
+                ]
+            })
+
+    return {"$and": query_clauses}
+
+
 @app.get("/schemes/categories")
 def categories():
-    return {"categories": sorted(x for x in schemes_collection.distinct("data.categories", public_filter())
+    return {"categories": sorted(x for x in schemes_collection.distinct("data.categories", catalogue_filter())
                                  if isinstance(x, str) and x.strip())}
 
 
@@ -277,68 +372,7 @@ def get_schemes(
     as well as state, category, and level filtering.
     """
     try:
-        query_clauses = [public_filter()]
-
-        # 1. State filter: if a citizen selects their state, include their state's schemes
-        # PLUS nationwide Central schemes so central benefits are never hidden!
-        if state and state.strip().lower() != "all states" and state.strip().lower() != "all":
-            escaped_state = re.escape(state.strip())
-            central_regex = re.compile(r"^(all\s*india|national|central)$", re.IGNORECASE)
-            query_clauses.append({
-                "$or": [
-                    {"state": re.compile(f"^{escaped_state}$", re.IGNORECASE)},
-                    {"state": central_regex},
-                    {"data.level": re.compile(r"^central", re.IGNORECASE)},
-                ]
-            })
-
-        # 2. Category filter
-        if category and category.strip().lower() != "all":
-            escaped_cat = re.escape(category.strip())
-            cat_regex = re.compile(escaped_cat, re.IGNORECASE)
-            query_clauses.append({
-                "$or": [
-                    {"data.categories": cat_regex},
-                    {"data.tags": cat_regex},
-                ]
-            })
-
-        # 3. Level filter
-        if level and level.strip().lower() != "all" and "eligible" not in level.strip().lower():
-            lvl = level.strip().lower()
-            if lvl == "central":
-                query_clauses.append({
-                    "$or": [
-                        {"data.level": re.compile(r"^central$", re.IGNORECASE)},
-                        {"state": re.compile(r"^central$", re.IGNORECASE)},
-                    ]
-                })
-            elif lvl == "state":
-                query_clauses.append({
-                    "$or": [
-                        {"data.level": re.compile(r"^state", re.IGNORECASE)},
-                        {"state": {"$nin": ["Central", "central", "All India", "National"]}},
-                    ]
-                })
-
-        # 4. Search query tokens: split on whitespace, hyphen, underscore, slash, parenthesis
-        if q and q.strip():
-            clean_q = q.strip()[:100]
-            tokens = [re.escape(t) for t in re.split(r"[\s\-_/()]+", clean_q) if t][:5]
-            for t in tokens:
-                r = re.compile(t, re.IGNORECASE)
-                query_clauses.append({
-                    "$or": [
-                        {"name": r},
-                        {"data.title": r},
-                        {"data.tags": r},
-                        {"data.description": r},
-                        {"data.ministry": r},
-                    ]
-                })
-
-        query: Dict[str, Any] = {"$and": query_clauses} if query_clauses else {}
-
+        query = catalogue_query(state, q, category, level)
         cursor = (
             schemes_collection.find(
                 query,
@@ -351,7 +385,7 @@ def get_schemes(
                     "is_active": 1,
                     "application_status": 1,
                     "official_expiry_date": 1,
-                    "approval_status": 1,
+                    "approval_status": 1, "listing": 1,
                     "data.kind": 1,
                     "data.title": 1,
                     "data.description": 1,
@@ -373,7 +407,7 @@ def get_schemes(
                     "evidence_unavailable": 1, "evidence_conflict": 1,
                 },
             )
-            .sort([("state", 1), ("name", 1)])
+            .sort([("state", 1), ("name", 1), ("scheme_key", 1)])
             .skip(skip)
             .limit(limit)
         )
@@ -392,14 +426,7 @@ def get_latest_schemes(
     Optionally prioritized by citizen state or Central/All India level.
     """
     try:
-        query: Dict[str, Any] = public_filter()
-        if state and state.strip().lower() != "all states" and state.strip().lower() != "all":
-            escaped = re.escape(state.strip())
-            query["$or"] = [
-                {"state": re.compile(f"^{escaped}$", re.IGNORECASE)},
-                {"state": re.compile(r"^(all\s*india|national|central)$", re.IGNORECASE)},
-                {"data.level": re.compile(r"central", re.IGNORECASE)},
-            ]
+        query = catalogue_query(state)
 
         # Fetch more candidates to ensure we return `limit` distinct schemes
         fetch_limit = min(limit * 4, 150)
@@ -415,7 +442,7 @@ def get_latest_schemes(
                     "is_active": 1,
                     "application_status": 1,
                     "official_expiry_date": 1,
-                    "approval_status": 1,
+                    "approval_status": 1, "listing": 1,
                     "created_at": 1,
                     "updated_at": 1,
                     "structured_rules": 1, "citations": 1, "published": 1, "content_hash": 1,
@@ -438,7 +465,7 @@ def get_latest_schemes(
                     "data.apply_links": 1,
                 },
             )
-            .sort([("published_at", -1), ("_id", -1)])
+            .sort([("published_at", -1), ("listing.checked_at", -1), ("_id", -1)])
             .limit(fetch_limit)
         )
 
@@ -473,7 +500,7 @@ def get_latest_schemes(
 def list_states():
     """Return the list of all states that have schemes stored in the database."""
     try:
-        states = schemes_collection.distinct("state", public_filter())
+        states = schemes_collection.distinct("state", catalogue_filter())
         return {"states": sorted(x for x in states if isinstance(x, str) and x.strip())}
     except PyMongoError:
         raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
@@ -488,62 +515,7 @@ def count_schemes(
 ):
     """Return the total number of schemes, optionally filtered by state, query, category, and level."""
     try:
-        query_clauses = [public_filter()]
-
-        if state and state.strip().lower() != "all states" and state.strip().lower() != "all":
-            escaped_state = re.escape(state.strip())
-            central_regex = re.compile(r"^(all\s*india|national|central)$", re.IGNORECASE)
-            query_clauses.append({
-                "$or": [
-                    {"state": re.compile(f"^{escaped_state}$", re.IGNORECASE)},
-                    {"state": central_regex},
-                    {"data.level": re.compile(r"^central", re.IGNORECASE)},
-                ]
-            })
-
-        if category and category.strip().lower() != "all":
-            escaped_cat = re.escape(category.strip())
-            cat_regex = re.compile(escaped_cat, re.IGNORECASE)
-            query_clauses.append({
-                "$or": [
-                    {"data.categories": cat_regex},
-                    {"data.tags": cat_regex},
-                ]
-            })
-
-        if level and level.strip().lower() != "all" and "eligible" not in level.strip().lower():
-            lvl = level.strip().lower()
-            if lvl == "central":
-                query_clauses.append({
-                    "$or": [
-                        {"data.level": re.compile(r"^central$", re.IGNORECASE)},
-                        {"state": re.compile(r"^central$", re.IGNORECASE)},
-                    ]
-                })
-            elif lvl == "state":
-                query_clauses.append({
-                    "$or": [
-                        {"data.level": re.compile(r"^state", re.IGNORECASE)},
-                        {"state": {"$nin": ["Central", "central", "All India", "National"]}},
-                    ]
-                })
-
-        if q and q.strip():
-            clean_q = q.strip()[:100]
-            tokens = [re.escape(t) for t in re.split(r"[\s\-_/()]+", clean_q) if t][:5]
-            for t in tokens:
-                r = re.compile(t, re.IGNORECASE)
-                query_clauses.append({
-                    "$or": [
-                        {"name": r},
-                        {"data.title": r},
-                        {"data.tags": r},
-                        {"data.description": r},
-                        {"data.ministry": r},
-                    ]
-                })
-
-        query: Dict[str, Any] = {"$and": query_clauses} if query_clauses else {}
+        query = catalogue_query(state, q, category, level)
         return {"count": schemes_collection.count_documents(query)}
     except PyMongoError:
         raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
@@ -592,8 +564,15 @@ def check_single_scheme_eligibility(
     Derives clerk_user_id securely from verified session token if provided.
     """
     try:
-        doc = lookup(req.scheme_key)
+        doc = lookup(req.scheme_key, include_listing=True)
         profile = _build_citizen_profile(req, current_user)
+        if doc.get("published") is not True:
+            listing = directory_record(doc)
+            return {"scheme_key": req.scheme_key, "scheme_title": listing["name"],
+                    "verification_scope": listing["verification_scope"], "source_url": listing["source_url"],
+                    "status": "needs_more_information", "criteria": [], "citations": [], "checklist": [],
+                    "missing_information": [], "passed_conditions": [], "failed_conditions": [],
+                    "explanation": "Official listing only. Eligibility rules have not been reviewed."}
         rules = _get_scheme_rules_from_doc(doc)
         result = guidance(doc, rules, profile)
         result["scheme_title"] = doc.get("name") or doc.get("data", {}).get("title") or req.scheme_key
@@ -919,7 +898,7 @@ def save_review(doc, fields, event):
     # Compare-and-set guards against a scraper refresh or concurrent review during retrieval.
     result = schemes_collection.update_one(
         {"_id": doc["_id"], "revision": doc.get("revision"), "content_hash": doc.get("content_hash")},
-        {"$set": fields, "$push": {"history": event}})
+        {"$set": fields, "$unset": {"listing": ""}, "$push": {"history": event}})
     if not result.matched_count:
         raise HTTPException(409, "Scheme changed during review. Review the current version.")
     return {"status": "success", "scheme_key": doc["scheme_key"], "revision": fields["revision"],
@@ -937,7 +916,10 @@ def scheme_rules(scheme_key: str):
 
 @app.get("/schemes/{scheme_key}")
 def details(scheme_key: str):
-    doc = lookup(scheme_key)
+    doc = lookup(scheme_key, include_listing=True)
+    if doc.get("published") is not True:
+        return {**directory_record(doc), "apply_links": [], "citations": [],
+                "application_status": None, "deadline": None}
     rules = _get_scheme_rules_from_doc(doc)
     citations = verified(doc, rules)
     data = doc.get("data", {})

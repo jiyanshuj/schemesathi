@@ -20,6 +20,7 @@ class SchemeItem {
   final Color iconColor;
   final int matchPercentage; // e.g. 95
   final bool isEligible;
+  final bool isOfficialListing;
   final String benefitAmount; // e.g. "₹5 Lakh", "₹6,000/year"
   final List<String> tags;
   final List<String> passedConditions;
@@ -53,6 +54,7 @@ class SchemeItem {
     required this.iconColor,
     this.matchPercentage = 0,
     this.isEligible = false,
+    this.isOfficialListing = false,
     required this.benefitAmount,
     this.tags = const [],
     this.passedConditions = const [],
@@ -70,6 +72,10 @@ class SchemeItem {
     this.isApplicationOpen = true,
     this.explanation,
   });
+
+  String get summary => isOfficialListing && description.trim().isEmpty
+      ? 'Check the official source for eligibility details.'
+      : description;
 
   /// Factory constructor to parse from Backend API JSON response or raw Mongo Scheme doc
   factory SchemeItem.fromJson(Map<String, dynamic> json) {
@@ -98,7 +104,11 @@ class SchemeItem {
 
     // Level normalization
     final String rawLevel = data['level']?.toString() ?? json['level']?.toString() ?? '';
-    final String level = rawLevel.isEmpty ? '' : rawLevel.toLowerCase().contains('central') ? 'Central' : 'State';
+    final level = switch (rawLevel.trim().toLowerCase()) {
+      'central' || 'central scheme' => 'Central',
+      'state' || 'state scheme' => 'State',
+      _ => rawLevel.trim(),
+    };
 
     // Categories parsing
     String category = 'General';
@@ -124,8 +134,32 @@ class SchemeItem {
     if (category != 'General' && !tags.contains(category)) {
       tags.insert(0, category);
     }
-    if (!tags.contains(level)) {
+    if (level.isNotEmpty && !tags.contains(level)) {
       tags.insert(0, level);
+    }
+
+    // Source verification alone says nothing about eligibility or applications.
+    if (json['verification_scope'] == 'official_listing') {
+      return SchemeItem(
+        id: id,
+        title: title,
+        description: description,
+        category: category,
+        level: level,
+        state: state,
+        tags: tags,
+        isOfficialListing: true,
+        officialLink: json['source_url']?.toString(),
+        matchBadge: 'Official listing',
+        matchBadgeBg: const Color(0xFFEFF4FF),
+        matchBadgeTextColor: const Color(0xFF243580),
+        iconFallback: _categoryIcon(category),
+        iconBg: _categoryBg(category),
+        iconColor: _categoryIconColor(category),
+        benefitAmount: '',
+        applicationStatus: 'unknown',
+        isApplicationOpen: false,
+      );
     }
 
     // Benefit amount extraction
