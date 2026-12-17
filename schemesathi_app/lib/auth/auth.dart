@@ -18,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../citizen_form/app_preferences.dart';
 import '../citizen_form/form_service.dart';
 import '../citizen_form/form.dart';
+import '../schemes/scheme_service.dart';
 
 // ============================================================================
 // SchemeSathi - single-file auth module (Clerk, Google-only sign-in).
@@ -1478,7 +1479,7 @@ class _AuthHelpScreenState extends State<AuthHelpScreen> {
                   ),
                   SizedBox(width: 5),
                   Text(
-                    'Passwordless sign-in',
+                    '100% Passwordless & Secure',
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
@@ -1929,11 +1930,13 @@ class AuthScreen extends StatefulWidget {
 class _AuthScreenState extends State<AuthScreen> {
   bool _isHindi = false;
   bool _isRedirecting = false;
+  int? _publishedCount;
 
   @override
   void initState() {
     super.initState();
     ClerkAuthService.instance.addListener(_onAuthStateChanged);
+    _loadPublishedCount();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (mounted) {
         await ClerkAuthService.instance.syncUser(context);
@@ -1942,6 +1945,15 @@ class _AuthScreenState extends State<AuthScreen> {
         }
       }
     });
+  }
+
+  Future<void> _loadPublishedCount() async {
+    try {
+      final count = await SchemeService.instance.fetchSchemeCount();
+      if (mounted && count != null && count > 0) {
+        setState(() => _publishedCount = count);
+      }
+    } catch (_) {}
   }
 
   @override
@@ -2276,14 +2288,16 @@ class _AuthScreenState extends State<AuthScreen> {
 
             // Quick Sign In Link
             TextButton(
-              onPressed: kIsWeb ? _handleGuestExplore : _navigateToLogin,
+              onPressed: kIsWeb
+                  ? () => Navigator.pushNamed(context, '/login')
+                  : _navigateToLogin,
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
                 minimumSize: Size.zero,
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
-              child: Text(
-                kIsWeb ? 'Guest' : 'Sign In',
+              child: const Text(
+                'Sign In',
                 style: TextStyle(
                   fontFamily: 'Plus Jakarta Sans',
                   fontSize: 11,
@@ -2380,7 +2394,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                 ),
 
-                // Category hints
+                // Floating Entitlement Pill 1: PM-Kisan ₹6,000/yr (Top Left)
                 Positioned(
                   top: 8,
                   left: 4,
@@ -2424,7 +2438,7 @@ class _AuthScreenState extends State<AuthScreen> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                'Explore',
+                                'PM-Kisan',
                                 style: TextStyle(
                                   fontFamily: 'Plus Jakarta Sans',
                                   fontSize: 10,
@@ -2434,7 +2448,7 @@ class _AuthScreenState extends State<AuthScreen> {
                                 ),
                               ),
                               Text(
-                                'Agriculture',
+                                '₹6,000/yr',
                                 style: TextStyle(
                                   fontFamily: 'Plus Jakarta Sans',
                                   fontSize: 11,
@@ -2451,6 +2465,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                 ),
 
+                // Floating Entitlement Pill 2: Beti Padhao (Top Right)
                 Positioned(
                   top: 14,
                   right: 8,
@@ -2485,7 +2500,7 @@ class _AuthScreenState extends State<AuthScreen> {
                           ),
                           const SizedBox(width: 5),
                           const Text(
-                            'Education',
+                            'Beti Padhao',
                             style: TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 10.5,
@@ -2499,6 +2514,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                 ),
 
+                // Floating Entitlement Pill 3: Mudra Subsidy (Bottom Left)
                 Positioned(
                   bottom: 12,
                   left: 10,
@@ -2530,7 +2546,7 @@ class _AuthScreenState extends State<AuthScreen> {
                           ),
                           SizedBox(width: 5),
                           Text(
-                            'Business',
+                            'Mudra Subsidy',
                             style: TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 10.5,
@@ -2544,6 +2560,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                 ),
 
+                // Floating Entitlement Pill 4: Ayushman ₹5L Cover (Bottom Right)
                 Positioned(
                   bottom: 12,
                   right: 4,
@@ -2587,7 +2604,7 @@ class _AuthScreenState extends State<AuthScreen> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                'Health',
+                                'Ayushman',
                                 style: TextStyle(
                                   fontFamily: 'Plus Jakarta Sans',
                                   fontSize: 10,
@@ -2597,7 +2614,7 @@ class _AuthScreenState extends State<AuthScreen> {
                                 ),
                               ),
                               Text(
-                                'Benefits',
+                                '₹5L Cover',
                                 style: TextStyle(
                                   fontFamily: 'Plus Jakarta Sans',
                                   fontSize: 11,
@@ -2618,7 +2635,7 @@ class _AuthScreenState extends State<AuthScreen> {
           ),
           const SizedBox(height: 8),
 
-          // Guidance label
+          // Live Published Counter / Guidance Pill
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
             decoration: BoxDecoration(
@@ -2642,23 +2659,36 @@ class _AuthScreenState extends State<AuthScreen> {
                   child: RichText(
                     overflow: TextOverflow.ellipsis,
                     maxLines: 1,
-                    text: const TextSpan(
-                      style: TextStyle(
+                    text: TextSpan(
+                      style: const TextStyle(
                         fontFamily: 'Plus Jakarta Sans',
                         fontSize: 12,
                         fontWeight: FontWeight.w500,
                         color: Color(0xFF131B2E),
                       ),
-                      children: [
-                        TextSpan(
-                          text: 'Reviewed ',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF3525CD),
-                          ),
-                        ),
-                        TextSpan(text: 'scheme guidance'),
-                      ],
+                      children: _publishedCount != null
+                          ? [
+                              TextSpan(
+                                text: '$_publishedCount+ ',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFF3525CD),
+                                ),
+                              ),
+                              const TextSpan(
+                                text: 'Schemes Published & Verified',
+                              ),
+                            ]
+                          : const [
+                              TextSpan(
+                                text: 'Reviewed ',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFF3525CD),
+                                ),
+                              ),
+                              TextSpan(text: 'scheme guidance'),
+                            ],
                     ),
                   ),
                 ),
@@ -2719,7 +2749,7 @@ class _AuthScreenState extends State<AuthScreen> {
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: 8),
           child: Text(
-            "Explore reviewed schemes, check which conditions apply to you and see what documents you may need.",
+            "India's citizen-friendly platform. Explore reviewed schemes, check eligible welfare, scholarships, and grants, and see required documents.",
             textAlign: TextAlign.center,
             style: TextStyle(
               fontFamily: 'Plus Jakarta Sans',
@@ -2847,18 +2877,20 @@ class _AuthScreenState extends State<AuthScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 child: FittedBox(
                   fit: BoxFit.scaleDown,
-                  child: const Row(
+                  child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      Icon(
+                      const Icon(
                         Icons.explore_rounded,
                         size: 17,
                         color: Color(0xFF3525CD),
                       ),
-                      SizedBox(width: 6),
+                      const SizedBox(width: 6),
                       Text(
-                        'Explore Schemes as Guest',
-                        style: TextStyle(
+                        _publishedCount != null
+                            ? 'Explore $_publishedCount+ Schemes as Guest'
+                            : 'Explore Schemes as Guest',
+                        style: const TextStyle(
                           fontFamily: 'Plus Jakarta Sans',
                           fontSize: 13.5,
                           fontWeight: FontWeight.w600,
