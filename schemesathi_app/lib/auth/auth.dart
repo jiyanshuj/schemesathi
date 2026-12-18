@@ -290,11 +290,30 @@ class ClerkAuthService extends ChangeNotifier {
   String? get sessionToken => _sessionToken;
 
   Future<String> currentToken() async {
-    final jwt = (await _lastAuthState?.sessionToken())?.jwt;
+    final jwt =
+        (await _lastAuthState?.sessionToken())?.jwt ?? _testSessionToken;
     if (jwt == null || jwt.isEmpty) {
       throw StateError('Sign in again to access this profile.');
     }
     return jwt;
+  }
+
+  String? _testSessionToken;
+
+  @visibleForTesting
+  void setSessionForTest({
+    bool signedIn = false,
+    String? userId,
+    String? email,
+    String? name,
+    String? token,
+  }) {
+    _isSignedIn = signedIn;
+    _clerkUserId = userId;
+    _userEmail = email;
+    _userName = name ?? 'Citizen';
+    _testSessionToken = token;
+    notifyListeners();
   }
 
   String? get errorMessage => _errorMessage;
@@ -537,6 +556,7 @@ class ClerkAuthService extends ChangeNotifier {
       _userEmail = null;
       _clerkUserId = null;
       _sessionToken = null;
+      _testSessionToken = null;
       _setLoading(false);
     }
   }

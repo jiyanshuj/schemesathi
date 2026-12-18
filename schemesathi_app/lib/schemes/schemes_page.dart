@@ -2,6 +2,7 @@ import 'guidance.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 
+import '../citizen_form/app_strings.dart';
 import 'scheme_model.dart';
 import 'scheme_service.dart';
 
@@ -498,13 +499,13 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            const Row(
+                            Row(
                               children: [
-                                Icon(Icons.tune_rounded, size: 22, color: Color(0xFF3525CD)),
-                                SizedBox(width: 8),
+                                const Icon(Icons.tune_rounded, size: 22, color: Color(0xFF3525CD)),
+                                const SizedBox(width: 8),
                                 Text(
-                                  'Filter Schemes',
-                                  style: TextStyle(
+                                  AppStrings.tr('filter_schemes'),
+                                  style: const TextStyle(
                                     fontFamily: 'Plus Jakarta Sans',
                                     fontSize: 18,
                                     fontWeight: FontWeight.w800,
@@ -521,9 +522,9 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                                   tempCategory = 'All';
                                 });
                               },
-                              child: const Text(
-                                'Reset All',
-                                style: TextStyle(
+                              child: Text(
+                                AppStrings.tr('reset_all'),
+                                style: const TextStyle(
                                   fontFamily: 'Plus Jakarta Sans',
                                   fontSize: 13,
                                   fontWeight: FontWeight.w700,
@@ -682,9 +683,9 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                                 _loadSchemesFromDb();
                               }
                             },
-                            child: const Text(
-                              'Apply Filters',
-                              style: TextStyle(
+                            child: Text(
+                              AppStrings.tr('apply_filters'),
+                              style: const TextStyle(
                                 fontFamily: 'Plus Jakarta Sans',
                                 fontSize: 14,
                                 fontWeight: FontWeight.w700,
@@ -901,9 +902,9 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text(
-                            'Explore Schemes',
-                            style: TextStyle(
+                          Text(
+                            AppStrings.tr('explore_schemes'),
+                            style: const TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 20,
                               fontWeight: FontWeight.w700,
@@ -1316,7 +1317,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
                       });
                       _loadSchemesFromDb();
                     },
-                    child: const Text('Reset Filters'),
+                    child: Text(AppStrings.tr('reset_filters')),
                   ),
                 ],
               ),

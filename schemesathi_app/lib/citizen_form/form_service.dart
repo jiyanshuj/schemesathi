@@ -163,10 +163,66 @@ class FormService {
 
   static Future<void> clearSession() async {
     final prefs = await SharedPreferences.getInstance();
+    final key = await _currentAccountKeyIfAny(prefs);
+    if (key != null) {
+      await prefs.remove('draft_extras::$key');
+    }
     await prefs.remove('guest_session');
     await prefs.remove('user_state');
     cachedUserState = null;
     _guest = null;
+  }
+
+  static Future<String?> _currentAccountKeyIfAny(SharedPreferences prefs) async {
+    final auth = ClerkAuthService.instance;
+    final uid = auth.clerkUserId?.trim();
+    if (uid != null && uid.isNotEmpty) return 'user:$uid';
+    final email = auth.userEmail?.trim().toLowerCase();
+    if ((auth.isSignedIn) && email != null && email.isNotEmpty) {
+      return 'email:$email';
+    }
+    final guest = prefs.getString('guest_session');
+    if (guest != null && guest.isNotEmpty) return 'guest:$guest';
+    return null;
+  }
+
+  /// Unique session key scoping draft-only UI preferences to the active
+  /// signed-in or guest account without cross-account leakage.
+  static Future<String> currentAccountKey() async {
+    final auth = ClerkAuthService.instance;
+    final uid = auth.clerkUserId?.trim();
+    if (uid != null && uid.isNotEmpty) return 'user:$uid';
+    final email = auth.userEmail?.trim().toLowerCase();
+    if (auth.isSignedIn && email != null && email.isNotEmpty) {
+      return 'email:$email';
+    }
+    return 'guest:${await (_guest ??= _guestToken())}';
+  }
+
+  static Future<void> saveDraftExtras(Map<String, dynamic> extras) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = await currentAccountKey();
+    await prefs.setString('draft_extras::$key', jsonEncode(extras));
+  }
+
+  static Future<Map<String, dynamic>?> loadDraftExtras() async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = await currentAccountKey();
+    final raw = prefs.getString('draft_extras::$key');
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<void> clearDraftExtras() async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = await currentAccountKey();
+    await prefs.remove('draft_extras::$key');
   }
 
   static Future<Map<String, String>> headers() async {

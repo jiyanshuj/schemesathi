@@ -660,11 +660,11 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                   child: TextField(
                     controller: _topSearchController,
                     style: const TextStyle(fontSize: 13, fontFamily: 'Plus Jakarta Sans'),
-                    decoration: const InputDecoration(
-                      hintText: 'Search schemes, documents...',
-                      hintStyle: TextStyle(fontSize: 13, color: _muted),
+                    decoration: InputDecoration(
+                      hintText: AppStrings.tr('search_hint'),
+                      hintStyle: const TextStyle(fontSize: 13, color: _muted),
                       border: InputBorder.none,
-                      contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 13),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 13),
                     ),
                     onSubmitted: (query) {
                       if (query.trim().isNotEmpty) {
@@ -779,12 +779,11 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   Widget _buildHeroBanner() {
     final slides = [
       (
-        title: 'Government Schemes\nMade Simple for Everyone',
-        subtitle:
-            'Find schemes, check eligibility, know required documents and get official links — all in one place.',
+        title: AppStrings.tr('hero_title_1'),
+        subtitle: AppStrings.tr('hero_sub_1'),
         cta: _eligibleCount > 0
-            ? 'Check My Eligibility ($_eligibleCount Eligible)'
-            : 'Check My Eligibility',
+            ? '${AppStrings.tr('check_my_eligibility')} ($_eligibleCount)'
+            : AppStrings.tr('check_my_eligibility'),
         onPressed: _navigateToEligibleSchemes,
         icon: Icons.verified_user_rounded,
       ),
@@ -792,7 +791,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         title: 'Prepare Your Documents\nBefore Applying',
         subtitle:
             'Review required certificates and mark what you already have ready for faster verification.',
-        cta: 'Open Document Checklist',
+        cta: AppStrings.tr('open_doc_checklist'),
         onPressed: () => _guide('documents'),
         icon: Icons.folder_copy_rounded,
       ),
@@ -801,8 +800,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         subtitle:
             'Keep track of saved schemes, personal application status, and cited official sources.',
         cta: _savedSchemeKeys.isNotEmpty
-            ? 'View Saved (${_savedSchemeKeys.length})'
-            : 'View Saved Schemes',
+            ? '${AppStrings.tr('saved')} (${_savedSchemeKeys.length})'
+            : AppStrings.tr('view_saved_schemes'),
         onPressed: () => _guide('saved'),
         icon: Icons.bookmark_rounded,
       ),
@@ -810,7 +809,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         title: 'Stay Ahead of Deadlines\n& Renewal Dates',
         subtitle:
             'Manage custom reminders and monitor upcoming application windows for your profile.',
-        cta: 'Manage My Reminders',
+        cta: AppStrings.tr('manage_reminders'),
         onPressed: () => _guide('reminders'),
         icon: Icons.event_available_rounded,
       ),
@@ -1237,8 +1236,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                   ),
                 );
               },
-              child: const Text('See All →',
-                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Color(0xFF2563EB))),
+              child: Text(AppStrings.tr('see_all'),
+                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Color(0xFF2563EB))),
             ),
           ],
         ),
@@ -1479,9 +1478,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             ),
             TextButton(
               onPressed: _selectedFilter == 3 ? _openCatalogue : _navigateToEligibleSchemes,
-              child: const Text(
-                'View All',
-                style: TextStyle(
+              child: Text(
+                AppStrings.tr('view_all'),
+                style: const TextStyle(
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                   color: Color(0xFF2563EB),
@@ -2804,9 +2803,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             ),
             TextButton(
               onPressed: _openCatalogue,
-              child: const Text(
-                'View All >',
-                style: TextStyle(
+              child: Text(
+                '${AppStrings.tr('view_all')} >',
+                style: const TextStyle(
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                   color: Color(0xFF2563EB),
