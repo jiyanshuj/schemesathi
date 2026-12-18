@@ -365,6 +365,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
     if (confirm == true && mounted) {
       try {
         await FormService.clearSession();
+        AppPreferences.instance.resetSessionState();
         if (mounted) await ClerkAuthService.instance.signOut(context);
       } catch (e) {
         debugPrint('[Profile] Logout error: $e');
