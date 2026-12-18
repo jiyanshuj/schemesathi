@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../auth/auth.dart';
 import '../citizen_form/app_preferences.dart';
+import '../citizen_form/app_strings.dart';
 import '../citizen_form/form_service.dart';
 import '../profile/profile_page.dart';
 import '../schemes/scheme_model.dart';
@@ -65,6 +66,11 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   bool _notificationsFailed = false;
   int _unreadNotificationsCount = 0;
   String _notificationsFilter = 'All'; // 'All', 'Action Needed', 'New Schemes'
+
+  int _recsSeq = 0;
+  int _milestonesSeq = 0;
+  int _notificationsSeq = 0;
+  int _latestSeq = 0;
 
   @override
   void initState() {
@@ -127,6 +133,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   }
 
   Future<void> _loadNotifications() async {
+    final seq = ++_notificationsSeq;
     if (mounted) {
       setState(() {
         _isLoadingNotifications = true;
@@ -140,7 +147,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         clerkUserId: auth.clerkUserId,
         state: _userState,
       );
-      if (mounted) {
+      if (mounted && seq == _notificationsSeq) {
         final list = (res['notifications'] as List?)?.cast<Map<String, dynamic>>() ?? [];
         final unread = (res['unread_count'] as int?) ?? list.length;
         setState(() {
@@ -154,7 +161,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
     } catch (e) {
       debugPrint('[HomePage] Error loading notifications: $e');
     }
-    if (mounted) {
+    if (mounted && seq == _notificationsSeq) {
       setState(() {
         _isLoadingNotifications = false;
         _notificationsFailed = true;
@@ -163,13 +170,14 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   }
 
   Future<void> _loadLatestSchemes() async {
+    final seq = ++_latestSeq;
     if (mounted) setState(() => _isLoadingLatestSchemes = true);
     try {
       final list = await SchemeService.instance.fetchLatestSchemes(
         state: _userState,
         limit: 8,
       );
-      if (mounted) {
+      if (mounted && seq == _latestSeq) {
         setState(() {
           _latestSchemes = list;
           _isLoadingLatestSchemes = false;
@@ -179,7 +187,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
     } catch (e) {
       debugPrint('[HomePage] Error loading latest schemes: $e');
     }
-    if (mounted) setState(() => _isLoadingLatestSchemes = false);
+    if (mounted && seq == _latestSeq) {
+      setState(() => _isLoadingLatestSchemes = false);
+    }
   }
 
   Future<void> _resolveUserState() async {
@@ -200,6 +210,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   }
 
   Future<void> _loadPersonalizedEligibility() async {
+    final seq = ++_recsSeq;
     if (mounted) setState(() => _isLoadingRecommendations = true);
     final auth = ClerkAuthService.instance;
     final email = auth.userEmail;
@@ -213,7 +224,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
           clerkUserId: uid,
           email: email,
         );
-        if (profile != null && mounted) {
+        if (profile != null && mounted && seq == _recsSeq) {
           final pct = profile['profile_completion_percentage'];
           final rawMissing = profile['missing_core_fields'];
           final rawSaved = profile['saved_schemes'];
@@ -243,9 +254,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
       final appClosed = recsMap['application_closed'] ?? [];
 
       final combined = [...eligible, ...needsMore, ...appClosed];
-      if (mounted) {
+      if (mounted && seq == _recsSeq) {
         setState(() {
-          _recommendationsFailed=recsMap.isEmpty;
+          _recommendationsFailed = recsMap.isEmpty;
           _recommendedSchemes = combined;
           _eligibleCount = eligible.length;
           _isLoadingRecommendations = false;
@@ -253,9 +264,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
       }
     } catch (e) {
       debugPrint('[HomePage] Error loading personalized eligibility: $e');
-      if (mounted) {
+      if (mounted && seq == _recsSeq) {
         setState(() {
-          _recommendationsFailed=true;
+          _recommendationsFailed = true;
           _recommendedSchemes = [];
           _eligibleCount = 0;
           _isLoadingRecommendations = false;
@@ -265,6 +276,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   }
 
   Future<void> _loadUpcomingMilestones() async {
+    final seq = ++_milestonesSeq;
     if (mounted) {
       setState(() {
         _isLoadingMilestones = true;
@@ -273,14 +285,14 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
     }
     try {
       final items = await SchemeService.instance.fetchUpcomingMilestones();
-      if (!mounted) return;
+      if (!mounted || seq != _milestonesSeq) return;
       setState(() {
         _upcomingMilestones = items;
         _isLoadingMilestones = false;
         _milestonesFailed = false;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || seq != _milestonesSeq) return;
       setState(() {
         _isLoadingMilestones = false;
         _milestonesFailed = true;
@@ -1005,8 +1017,13 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      const Text('Complete Your Profile',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: _dark, fontFamily: 'Plus Jakarta Sans')),
+                      Flexible(
+                        child: Text(
+                          AppStrings.tr('complete_profile'),
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: _dark, fontFamily: 'Plus Jakarta Sans'),
+                        ),
+                      ),
                       Text('$pct%', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: _emerald)),
                     ],
                   ),
@@ -1193,10 +1210,10 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Expanded(
+            Expanded(
               child: Text(
-                'Explore by Category',
-                style: TextStyle(
+                AppStrings.tr('explore_by_category'),
+                style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.w800,
                   color: _dark,
@@ -1425,13 +1442,18 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             Expanded(
               child: Row(
                 children: [
-                  Text(
-                    _selectedFilter == 3 ? 'Latest Schemes' : 'Recommended for You',
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w800,
-                      color: _dark,
-                      fontFamily: 'Plus Jakarta Sans',
+                  Flexible(
+                    child: Text(
+                      _selectedFilter == 3
+                          ? AppStrings.tr('latest_schemes')
+                          : AppStrings.tr('recommended_for_you'),
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                        color: _dark,
+                        fontFamily: 'Plus Jakarta Sans',
+                      ),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -2656,8 +2678,8 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('Quick Actions',
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: _dark, fontFamily: 'Plus Jakarta Sans')),
+        Text(AppStrings.tr('quick_actions'),
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: _dark, fontFamily: 'Plus Jakarta Sans')),
         const SizedBox(height: 10),
         LayoutBuilder(
           builder: (context, constraints) {
@@ -2768,10 +2790,10 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Expanded(
+            Expanded(
               child: Text(
-                'Latest Schemes',
-                style: TextStyle(
+                AppStrings.tr('latest_schemes'),
+                style: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.w800,
                   color: _dark,
