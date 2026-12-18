@@ -7,6 +7,7 @@ import 'package:flutter_application_1/citizen_form/app_strings.dart';
 import 'package:flutter_application_1/citizen_form/form.dart';
 import 'package:flutter_application_1/citizen_form/form_service.dart';
 import 'package:flutter_application_1/home/home_page.dart';
+import 'package:flutter_application_1/main.dart';
 import 'package:flutter_application_1/schemes/guidance.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -911,6 +912,60 @@ void main() {
           if (request.url.path == '/profiles/me' && request.method == 'PUT') {
             putPayloads.add(jsonDecode(request.body) as Map<String, dynamic>);
             return _json({'detail': 'interrupted'}, status: 500);
+          }
+          return _json({});
+        }),
+      );
+    },
+  );
+
+  testWidgets(
+    'Test 11: Direct /documents route renders single AppBar and new profile keys localize across all 6 languages',
+    (tester) async {
+      await AppPreferences.instance.setLanguage('English');
+      addTearDown(() async {
+        await AppPreferences.instance.setLanguage('English');
+      });
+
+      final keys = <String>[
+        'missing_for_full_matches',
+        'declared_word',
+        'self_reported_readiness',
+        'track_self_reported',
+        'check_badge',
+        'upcoming_docs_milestones',
+      ];
+      for (final lang in AppPreferences.supportedLanguages) {
+        await AppPreferences.instance.setLanguage(lang);
+        for (final key in keys) {
+          final translated = AppStrings.tr(key);
+          expect(translated, isNot(equals(key)), reason: '$key missing for $lang');
+          expect(translated.trim(), isNotEmpty);
+        }
+      }
+      await AppPreferences.instance.setLanguage('English');
+
+      await http.runWithClient(
+        () async {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Builder(
+                builder: (ctx) {
+                  final app = const SchemeSathiApp().build(ctx) as MaterialApp;
+                  return app.routes!['/documents']!(ctx);
+                },
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.byType(AppBar), findsOneWidget);
+        },
+        () => MockClient((request) async {
+          if (request.url.path == '/profile') {
+            return _json({'state': 'Madhya Pradesh', 'documents': <String>[]});
+          }
+          if (request.url.path == '/documents/checklist') {
+            return _json({'documents': <dynamic>[], 'available': <String>[]});
           }
           return _json({});
         }),
