@@ -911,11 +911,33 @@ class SchemeUpdater:
         should_stop: Optional[Callable[[], bool]] = None,
         verify_directories: bool = False,
         recheck_evidence: bool = False,
+        auto_publish: bool = False,
+        auto_publish_limit: int = 100,
+        recalculate_users: bool = True,
         reprocess_limit: int = 100,
+        source_fetcher: Optional[Callable[[str], Dict[Any, str]]] = None,
+        dispatcher: Any = None,
     ) -> Dict[str, Any]:
-        """Execute full cycle: Scrape -> Extract/Diff/Expire -> Reprocess -> Verify -> Evidence Check -> Cache."""
+        """
+        Execute full cycle:
+        Scrape -> Extract/Diff/Expire -> Reprocess -> Machine Auto-Publish ->
+        Verify Directories -> Evidence Recheck -> Recalculate Citizen Matches & Notifications -> Telemetry.
+        """
+        cycle_started = datetime.now(timezone.utc)
         summary = self.run_update(states=states, should_stop=should_stop)
         reprocess_stats = self.reprocess_incomplete_schemes(limit=reprocess_limit)
+
+        auto_pub_stats = {"checked": 0, "auto_published": 0, "published_keys": [], "retained_pending": 0, "reasons": {}}
+        if auto_publish:
+            try:
+                from auto_publisher import AutoRulePublisher
+                auto_pub_stats = AutoRulePublisher(
+                    self.collection,
+                    source_fetcher=source_fetcher,
+                ).run_batch(limit=auto_publish_limit)
+            except Exception as exc:
+                logger.warning("Automated rule verification/publication skipped: %s", exc)
+
         verify_stats = None
         if verify_directories:
             try:
@@ -929,6 +951,7 @@ class SchemeUpdater:
                 )
             except Exception as exc:
                 logger.warning("Automated directory verification skipped: %s", exc)
+
         evidence_checked = 0
         if recheck_evidence:
             try:
@@ -941,11 +964,65 @@ class SchemeUpdater:
                     evidence_checked += 1
             except Exception as exc:
                 logger.warning("Automated evidence recheck skipped: %s", exc)
+
+        matcher_stats = {"users_recalculated": 0, "notifications_created": 0}
+        if recalculate_users:
+            try:
+                from eligibility_matcher import BackgroundEligibilityMatcher
+                db_handle = self.collection.database
+                matcher = BackgroundEligibilityMatcher(
+                    schemes_col=self.collection,
+                    profiles_col=db_handle[env_str("PROFILES_COLLECTION", "user_profiles")],
+                    snapshots_col=db_handle[env_str("SNAPSHOTS_COLLECTION", "eligibility_snapshots")],
+                    notifications_col=db_handle[env_str("NOTIFICATIONS_COLLECTION", "notifications")],
+                    dispatcher=dispatcher,
+                )
+                changed_states = set(auto_pub_stats.get("published_keys") or [])
+                # Determine states impacted by auto-published / changed schemes (or run full sweep on birthday/changes)
+                impacted_states: Set[str] = set()
+                if auto_pub_stats.get("auto_published") or summary.changed or summary.new:
+                    for row in self.collection.find(
+                        {"published": True, "is_active": {"$ne": False}},
+                        {"state": 1},
+                    ):
+                        if row.get("state"):
+                            impacted_states.add(row["state"])
+                matcher_stats = matcher.recalculate_affected_users(
+                    changed_states=impacted_states if impacted_states else None
+                )
+            except Exception as exc:
+                logger.warning("Background citizen eligibility recalculation skipped: %s", exc)
+
+        cycle_finished = datetime.now(timezone.utc)
+        telemetry = {
+            "started_at": cycle_started,
+            "finished_at": cycle_finished,
+            "duration_seconds": round((cycle_finished - cycle_started).total_seconds(), 2),
+            "status": "ok" if summary.success and not summary.failed else ("partial" if summary.success else "failed"),
+            "states_ok": summary.states_ok,
+            "states_total": summary.states_total,
+            "failed_states": dict(summary.failed),
+            "new_schemes": summary.new,
+            "changed_schemes": summary.changed,
+            "reprocessed": reprocess_stats,
+            "auto_published": auto_pub_stats.get("auto_published", 0),
+            "users_recalculated": matcher_stats.get("users_recalculated", 0),
+            "notifications_created": matcher_stats.get("notifications_created", 0),
+            "evidence_rechecked": evidence_checked,
+        }
+        try:
+            self.collection.database["worker_runs"].insert_one(dict(telemetry))
+        except PyMongoError as exc:
+            logger.warning("Could not persist worker run telemetry: %s", exc)
+
         return {
             "update_summary": summary,
             "reprocess": reprocess_stats,
+            "auto_publish": auto_pub_stats,
             "directory_verify": verify_stats,
             "evidence_rechecked": evidence_checked,
+            "matcher": matcher_stats,
+            "telemetry": telemetry,
         }
 
     # -- cache ---------------------------------------------------------------- #
@@ -1327,12 +1404,17 @@ def run_cycle(
                     should_stop=stop_cb,
                     verify_directories=env_bool("ENABLE_DIRECTORY_VERIFY", True),
                     recheck_evidence=env_bool("ENABLE_EVIDENCE_RECHECK", True),
+                    auto_publish=env_bool("ENABLE_AUTO_PUBLISH", True),
+                    auto_publish_limit=env_int("AUTO_PUBLISH_LIMIT", 100, minimum=1),
+                    recalculate_users=env_bool("ENABLE_BACKGROUND_MATCHING", True),
                     reprocess_limit=env_int("REPROCESS_LIMIT", 100, minimum=1),
                 )
                 summary = out["update_summary"]
                 logger.info(
-                    "Autonomous pipeline extras: reprocess=%s evidence_rechecked=%s",
+                    "Autonomous pipeline extras: reprocess=%s auto_publish=%s matcher=%s evidence_rechecked=%s",
                     out["reprocess"],
+                    out["auto_publish"].get("auto_published"),
+                    out["matcher"],
                     out["evidence_rechecked"],
                 )
             else:

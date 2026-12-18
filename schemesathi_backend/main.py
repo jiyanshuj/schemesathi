@@ -43,6 +43,20 @@ from auth_security import (
 )
 
 schemes_collection = db[os.getenv("SCHEMES_COLLECTION", "schemes")]
+snapshots_collection = db["eligibility_snapshots"]
+notifications_collection = db["notifications"]
+worker_runs_collection = db["worker_runs"]
+
+
+def _get_matcher():
+    from eligibility_matcher import BackgroundEligibilityMatcher
+    import user_profile_service as ups
+    return BackgroundEligibilityMatcher(
+        schemes_col=schemes_collection,
+        profiles_col=ups.profiles_collection,
+        snapshots_col=snapshots_collection,
+        notifications_col=notifications_collection,
+    )
 
 app = FastAPI(title="SchemeSathi API & Eligibility Engine")
 
@@ -129,6 +143,20 @@ async def invalid_request(request, exc):
 def check_database():
     client.admin.command("ping")
     return {"status": "ok"}
+
+
+@app.get("/health/worker")
+def check_worker_health():
+    try:
+        latest = worker_runs_collection.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
+        if not latest:
+            return {"status": "idle", "last_run": None}
+        for key in ("started_at", "finished_at"):
+            if isinstance(latest.get(key), datetime):
+                latest[key] = latest[key].isoformat()
+        return {"status": latest.get("status", "unknown"), "last_run": latest}
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
 
 
 def public_data(doc, supported=True):
@@ -306,7 +334,21 @@ def update_current_profile(payload: CitizenProfileUpdatePayload, user: ClerkUser
     payload.clerk_user_id = user.clerk_user_id
     payload.email = user.email
     try:
-        return UserProfileService.update_profile(payload)
+        updated = UserProfileService.update_profile(payload)
+        if payload.notifications_read_at is not None:
+            try:
+                notifications_collection.update_many(
+                    {"clerk_user_id": user.clerk_user_id, "is_read": {"$ne": True}},
+                    {"$set": {"is_read": True, "read_at": datetime.now(timezone.utc)}},
+                )
+            except Exception:
+                pass
+        elif payload.draft is None:
+            try:
+                _get_matcher().evaluate_profile_snapshot(updated)
+            except Exception:
+                pass
+        return updated
     except ValueError:
         raise HTTPException(422, "Check profile fields and reminder dates")
 
@@ -315,7 +357,14 @@ def update_current_profile(payload: CitizenProfileUpdatePayload, user: ClerkUser
 def submit_form(data: FormData, user: ClerkUser = Depends(require_owner)):
     data.clerk_user_id = user.clerk_user_id
     data.email = user.email
-    return save_form(data)
+    res = save_form(data)
+    try:
+        saved = UserProfileService.get_profile(clerk_user_id=user.clerk_user_id)
+        if saved:
+            _get_matcher().evaluate_profile_snapshot(saved)
+    except Exception:
+        pass
+    return res
 
 
 @app.get("/profile")
@@ -937,6 +986,19 @@ def reprocess_uncertain_schemes(limit: int = Query(100, ge=1, le=500)):
     except PyMongoError:
         raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
 
+
+@app.post("/admin/schemes/auto-publish", dependencies=[Depends(require_reviewer)])
+def auto_publish_verified_schemes(limit: int = Query(50, ge=1, le=500)):
+    """
+    Machine-validate pending schemes against live official HTTPS government sources
+    and automatically publish only 100% semantically verified eligibility rules.
+    """
+    try:
+        from auto_publisher import AutoRulePublisher
+        return AutoRulePublisher(schemes_collection).run_batch(limit=limit)
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
+
 @app.post("/admin/schemes/{scheme_key}/review")
 def review(scheme_key: str, body: AdminReviewRequest, reviewer: ClerkUser = Depends(require_reviewer)):
     doc = schemes_collection.find_one({"scheme_key": scheme_key})
@@ -1191,10 +1253,34 @@ def notifications(user: ClerkUser = Depends(require_owner)):
     read = saved.get("notifications_read_at")
     profile_updated = saved.get("updated_at")
     events_already_read = bool(read and (profile_updated is None or read >= profile_updated))
-    rows = [dict(e, message=e["subtitle"], category="document",
-                 is_read=events_already_read) for e in events] + updates[:50]
-    return {"notifications": rows, "total": len(rows),
-            "unread_count": sum(not e.get("is_read") for e in rows)}
+    dynamic_rows = [dict(e, message=e["subtitle"], category="document",
+                         is_read=events_already_read) for e in events] + updates[:50]
+
+    persisted_rows: List[Dict[str, Any]] = []
+    if saved.get("reminders_enabled"):
+        try:
+            persisted_rows = list(
+                notifications_collection.find(
+                    {"clerk_user_id": user.clerk_user_id},
+                    {"_id": 0, "dedup_key": 0, "clerk_user_id": 0, "created_at": 0},
+                ).sort("timestamp", -1).limit(50)
+            )
+            if read:
+                for p in persisted_rows:
+                    p["is_read"] = bool(p.get("is_read") or (profile_updated is None or read >= profile_updated))
+        except PyMongoError:
+            persisted_rows = []
+
+    seen = {(r.get("scheme_slug"), r.get("category"), r.get("message")) for r in persisted_rows}
+    merged = list(persisted_rows)
+    for r in dynamic_rows:
+        sig = (r.get("scheme_slug"), r.get("category"), r.get("message"))
+        if sig not in seen:
+            seen.add(sig)
+            merged.append(r)
+
+    return {"notifications": merged, "total": len(merged),
+            "unread_count": sum(not e.get("is_read") for e in merged)}
 
 
 @app.post("/documents/preview")

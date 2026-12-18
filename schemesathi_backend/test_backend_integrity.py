@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
@@ -977,3 +978,216 @@ def test_autonomous_pipeline_expiry_reprocess_and_rich_notifications(monkeypatch
         assert r.json()["status"] == "success"
     finally:
         db.drop_collection(fake_col.name)
+
+
+def test_or_clauses_exceptions_and_semantic_entailment_guard():
+    # OR groups + multiple exclusions + strict income/age checks
+    text = (
+        "Either SC/ST/OBC or BPL families with Small and marginal farmers or landless agricultural labourers "
+        "aged 18 to 55 years are eligible. Serving or retired government employees and institutional landholders are excluded. "
+        "Annual family income below Rs 2.5 lakh."
+    )
+    rules = ee.StructuredRuleExtractor.extract_from_scheme(
+        scheme_key="kisan_or_test",
+        name="State Agriculture & Welfare Support",
+        state="Madhya Pradesh",
+        raw_eligibility=text,
+        raw_documents="Aadhaar Card, Income Certificate",
+        use_local_llm=False,
+    )
+    assert len(rules.root_group.subgroups) == 2
+    assert all(sg.operator == ee.RuleOperator.OR for sg in rules.root_group.subgroups)
+    excl_fields = {c.field_name for c in rules.root_group.conditions if c.excluded_values}
+    assert {"govt_employee", "institutional_landholder"}.issubset(excl_fields)
+
+    eng = ee.EligibilityEngine()
+    approved = rules.model_copy(update={"approval_status": ee.ApprovalStatus.APPROVED})
+    # Passes via BPL + landless labourer alternative
+    ok_res = eng.evaluate(
+        approved,
+        ee.CitizenProfile(
+            state="Madhya Pradesh",
+            age=30,
+            occupation="Tenant Farmer",
+            annual_income=180000,
+            social_category="General",
+            scheme_answers={"bpl_card_status": "Yes", "govt_employee": "No", "institutional_landholder": "No"},
+        ),
+    )
+    assert ok_res.status == ee.EvaluationStatus.ELIGIBLE
+
+    # Rejected if govt employee even when everything else matches
+    rej_res = eng.evaluate(
+        approved,
+        ee.CitizenProfile(
+            state="Madhya Pradesh",
+            age=30,
+            occupation="Farmer",
+            annual_income=180000,
+            social_category="SC",
+            scheme_answers={"govt_employee": "Yes", "institutional_landholder": "No"},
+        ),
+    )
+    assert rej_res.status == ee.EvaluationStatus.INELIGIBLE
+
+    # Semantic entailment checks
+    inc_crit = next(c for c in rules.root_group.conditions if c.condition_type == ee.ConditionType.INCOME)
+    assert evidence.verify_rule_against_passage(inc_crit, "Annual family income below Rs 2.5 lakh.")[0] is True
+    assert evidence.verify_rule_against_passage(inc_crit, "Annual family income up to Rs 2.5 lakh.")[0] is False  # lacks strict 'below'
+    assert evidence.verify_rule_against_passage(inc_crit, "Annual family income below Rs 5 lakh.")[0] is False  # wrong number
+    fem_crit = ee.Criterion(
+        rule_id="g1",
+        condition_type=ee.ConditionType.GENDER,
+        field_name="gender",
+        description="Women only",
+        allowed_values=["Female"],
+    )
+    assert evidence.verify_rule_against_passage(fem_crit, "Scheme is open to both men and women.")[0] is False
+
+
+def test_machine_auto_publish_background_matching_and_dedup_notifications(monkeypatch):
+    from database import db
+    import scheme_updater_worker as suw
+    import auth_security
+    from auto_publisher import AutoRulePublisher
+    from eligibility_matcher import BackgroundEligibilityMatcher, NotificationDispatcher
+
+    col = db["test_autopub_" + uuid4().hex[:8]]
+    prof_col = db["test_aprof_" + uuid4().hex[:8]]
+    snap_col = db["test_asnap_" + uuid4().hex[:8]]
+    notif_col = db["test_anotif_" + uuid4().hex[:8]]
+
+    try:
+        today_year = date.today().year
+        prof_col.insert_one({
+            "clerk_user_id": "citizen_auto_1",
+            "full_name": "Meera Patel",
+            "dob": f"{today_year - 20}-01-10",
+            "state": "Madhya Pradesh",
+            "gender": "Female",
+            "occupation": "Student",
+            "annual_income": 150000,
+            "documents": ["Aadhaar Card"],
+            "reminders_enabled": True,
+            "updated_at": datetime.now(timezone.utc),
+        })
+
+        official_url = "https://mp.gov.in/girl-scholar-2026"
+        official_page_text = (
+            "Residents of Madhya Pradesh who are Female Student applicants aged between 18 and 25 years "
+            "with annual family income up to Rs 2,50,000 are eligible. "
+            "Required documents include Aadhaar Card and Income Certificate. "
+            "Last date to apply is 2028-11-30."
+        )
+
+        # Scheme 1: valid direct .gov.in source -> should machine auto-publish!
+        # Scheme 2: lacks direct .gov.in source -> must stay unverified pending!
+        scraped = [
+            {
+                "slug": "mp-auto-girl-scholar",
+                "title": "MP Girl Scholar Support",
+                "eligibility": (
+                    "Women students aged between 18 and 25 years with annual income up to Rs 2,50,000. "
+                    "Last date 2028-11-30."
+                ),
+                "documents_required": "Aadhaar Card, Income Certificate",
+                "official_link": official_url,
+                "source": "MyScheme API",
+                "scraped_at": "2026-12-18 12:00:00",
+            },
+            {
+                "slug": "mp-unverified-unofficial",
+                "title": "Unofficial Link Scheme",
+                "eligibility": "Students aged 18 to 25 years.",
+                "documents_required": "Aadhaar Card",
+                "official_link": "https://example.com/unofficial",
+                "source": "MyScheme API",
+                "scraped_at": "2026-12-18 12:00:00",
+            },
+        ]
+
+        dispatched = []
+        dispatcher = NotificationDispatcher(
+            webhook_url="https://notify.example.local/hook",
+            post_fn=lambda url, payload: dispatched.append(payload),
+        )
+        cfg = suw.UpdaterConfig(
+            mongo_uri=os.environ["MONGO_URI"],
+            mongo_db=db.name,
+            schemes_collection=col.name,
+            redis_enabled=False,
+            states=("Madhya Pradesh",),
+        )
+        monkeypatch.setenv("PROFILES_COLLECTION", prof_col.name)
+        monkeypatch.setenv("SNAPSHOTS_COLLECTION", snap_col.name)
+        monkeypatch.setenv("NOTIFICATIONS_COLLECTION", notif_col.name)
+        monkeypatch.setattr(main, "schemes_collection", col)
+        monkeypatch.setattr(main, "snapshots_collection", snap_col)
+        monkeypatch.setattr(main, "notifications_collection", notif_col)
+        monkeypatch.setattr(main, "worker_runs_collection", db["worker_runs"])
+        monkeypatch.setattr(ups, "profiles_collection", prof_col)
+
+        with suw.SchemeUpdater(config=cfg, scraper_func=lambda s: scraped) as updater:
+            out = updater.run_autonomous_pipeline(
+                states=["Madhya Pradesh"],
+                auto_publish=True,
+                verify_directories=False,
+                recheck_evidence=False,
+                recalculate_users=True,
+                source_fetcher=lambda url: {None: official_page_text} if url == official_url else {},
+                dispatcher=dispatcher,
+            )
+
+        assert out["auto_publish"]["auto_published"] == 1
+        assert out["matcher"]["users_recalculated"] == 1
+        assert out["matcher"]["notifications_created"] >= 2  # newly_eligible + document_missing
+
+        pub_doc = col.find_one({"name": "MP Girl Scholar Support"})
+        assert pub_doc["published"] is True and pub_doc["approval_status"] == "approved"
+        assert pub_doc["structured_rules"]["approved_by"] == "machine-verifier-v1"
+
+        unpub_doc = col.find_one({"name": "Unofficial Link Scheme"})
+        assert unpub_doc["published"] is False
+
+        snap = snap_col.find_one({"clerk_user_id": "citizen_auto_1"})
+        assert pub_doc["scheme_key"] in snap["eligible_keys"]
+        assert len(dispatched) == out["matcher"]["notifications_created"]
+
+        # Running matcher a second time must create ZERO duplicate notifications!
+        matcher = BackgroundEligibilityMatcher(
+            schemes_col=col,
+            profiles_col=prof_col,
+            snapshots_col=snap_col,
+            notifications_col=notif_col,
+            dispatcher=dispatcher,
+        )
+        repeat = matcher.recalculate_affected_users(changed_states=["Madhya Pradesh"])
+        assert repeat["notifications_created"] == 0
+
+        # Citizen age birthday transition -> newly_eligible automatically triggers on recompute!
+        prof_col.update_one({"clerk_user_id": "citizen_auto_1"}, {"$set": {"dob": f"{today_year - 17}-01-01"}})
+        underage = matcher.evaluate_profile_snapshot(prof_col.find_one({"clerk_user_id": "citizen_auto_1"}))
+        assert pub_doc["scheme_key"] not in underage["snapshot"]["eligible_keys"]
+
+        # Delete prior newly_eligible record cleanly, advance age to 18 -> emits newly_eligible!
+        notif_col.delete_many({"clerk_user_id": "citizen_auto_1", "category": "newly_eligible"})
+        prof_col.update_one({"clerk_user_id": "citizen_auto_1"}, {"$set": {"dob": f"{today_year - 18}-01-01"}})
+        turned_18 = matcher.evaluate_profile_snapshot(prof_col.find_one({"clerk_user_id": "citizen_auto_1"}))
+        assert pub_doc["scheme_key"] in turned_18["snapshot"]["eligible_keys"]
+        assert notif_col.count_documents({"clerk_user_id": "citizen_auto_1", "category": "newly_eligible"}) == 1
+
+        # Verify /health/worker & /admin/schemes/auto-publish endpoints
+        client = TestClient(main.app)
+        hw = client.get("/health/worker")
+        assert hw.status_code == 200 and hw.json()["status"] in ("ok", "partial")
+        assert hw.json()["last_run"]["auto_published"] == 1
+
+        monkeypatch.setenv("REVIEWER_CLERK_IDS", "reviewer_1")
+        monkeypatch.setattr(auth_security, "verify_clerk_jwt", lambda tok: {"sub": "reviewer_1", "email_verified": True})
+        ap = client.post("/admin/schemes/auto-publish?limit=10", headers={"Authorization": "Bearer rev_tok"})
+        assert ap.status_code == 200 and "auto_published" in ap.json()
+    finally:
+        db.drop_collection(col.name)
+        db.drop_collection(prof_col.name)
+        db.drop_collection(snap_col.name)
+        db.drop_collection(notif_col.name)
