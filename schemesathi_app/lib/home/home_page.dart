@@ -964,8 +964,16 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   Widget _buildProfileCompletion() {
     final pct = _profileCompletionPct.clamp(0, 100);
     return GestureDetector(
-      onTap: () {
-        Navigator.of(context).pushNamed('/form', arguments: ClerkAuthService.instance.userEmail);
+      onTap: () async {
+        await Navigator.of(context).pushNamed(
+          '/form',
+          arguments: ClerkAuthService.instance.userEmail,
+        );
+        if (!mounted) return;
+        _resolveUserState();
+        _loadPersonalizedEligibility();
+        _loadUpcomingMilestones();
+        _loadNotifications();
       },
       child: Container(
         padding: const EdgeInsets.all(16),

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../citizen_form/app_preferences.dart';
+import '../citizen_form/document_catalogue.dart';
 import '../citizen_form/form_service.dart';
 import 'scheme_service.dart';
 
@@ -380,8 +381,17 @@ class _GuideState extends State<Guide> {
   }
 
   Future<void> save(Json changes) async {
+    final payload = Map<String, dynamic>.from(changes);
+    if (payload.containsKey('documents') &&
+        profile['draft'] is Map &&
+        (profile['draft'] as Map).isNotEmpty) {
+      payload['draft'] = {
+        ...Map<String, dynamic>.from(profile['draft'] as Map),
+        'documents': payload['documents'],
+      };
+    }
     setState(() => busy = true);
-    final result = await FormService.instance.updateProfile(changes);
+    final result = await FormService.instance.updateProfile(payload);
     if (!mounted) return;
     if (result == null) {
       setState(() => busy = false);
@@ -1666,8 +1676,11 @@ class _GuideState extends State<Guide> {
 
   Widget document(dynamic doc) {
     final name = doc['name'] as String;
-    final have = List<String>.from(profile['documents'] ?? []);
-    final isChecked = have.contains(name);
+    final rawHave = List<String>.from(profile['documents'] ?? []);
+    final have = DocumentCatalog.normalizeList(rawHave);
+    final isChecked = DocumentCatalog.containsDocument(have, name);
+    final catalogMeta = DocumentCatalog.findItem(name);
+    final guidanceUrl = doc['guidance_url'] ?? catalogMeta?.guidanceUrl;
     final sub = [
       if (doc['required_at_application'] == true) 'Needed at application',
       if (doc['description'] != null && doc['description'] != name)
@@ -1713,14 +1726,20 @@ class _GuideState extends State<Guide> {
                   : null,
               onChanged: (v) => save({
                 'documents': v == true
-                    ? (have.contains(name) ? have : [...have, name])
-                    : have.where((d) => d != name).toList(),
+                    ? DocumentCatalog.normalizeList([...have, name])
+                    : have
+                        .where(
+                          (d) =>
+                              DocumentCatalog.canonicalName(d).toLowerCase() !=
+                              DocumentCatalog.canonicalName(name).toLowerCase(),
+                        )
+                        .toList(),
               }),
             ),
-            if (doc['guidance_url'] != null)
+            if (guidanceUrl != null)
               Padding(
                 padding: const EdgeInsets.only(left: 8, bottom: 6),
-                child: link('How to obtain it', doc['guidance_url']),
+                child: link('How to obtain it', guidanceUrl),
               ),
           ],
         ),
@@ -1731,6 +1750,33 @@ class _GuideState extends State<Guide> {
   List<Widget> content() {
     if (id.isNotEmpty) return detail();
     if (section == 'documents') {
+      final availableDocs = DocumentCatalog.normalizeList(
+        profile['documents'] as List? ?? const [],
+      );
+      final relevantDocs = (data['documents'] as List?) ?? const [];
+      final occupation = profile['occupation']?.toString() ?? '';
+      final groups = DocumentCatalog.buildFormGroups(
+        occupation: occupation,
+        previewSuggestions: const [],
+        savedDocuments: availableDocs,
+      );
+      final undeclaredGroups = <DocumentCategoryGroup>[
+        for (final g in groups)
+          if (g.id != 'additional')
+            DocumentCategoryGroup(
+              id: g.id,
+              title: g.title,
+              subtitle: g.subtitle,
+              icon: g.icon,
+              items: g.items
+                  .where(
+                    (it) =>
+                        !DocumentCatalog.containsDocument(availableDocs, it.name),
+                  )
+                  .toList(),
+            ),
+      ].where((g) => g.items.isNotEmpty).toList();
+
       return [
         _sectionBox(
           const Row(
@@ -1739,7 +1785,7 @@ class _GuideState extends State<Guide> {
               SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'Self-reported only. Select the documents you have.',
+                  'Self-reported only. Selecting a document records your possession and never verifies documents or establishes eligibility.',
                   style: TextStyle(
                     fontFamily: 'Plus Jakarta Sans',
                     fontSize: 12.5,
@@ -1753,15 +1799,189 @@ class _GuideState extends State<Guide> {
           bg: const Color(0xFFEFF4FF),
           border: const Color(0xFFCBDDF8),
         ),
-        const SizedBox(height: 14),
-        if ((data['documents'] as List).isEmpty)
+
+        // 1. My Available Documents (independent of matching schemes)
+        heading(
+          'My Available Documents (${availableDocs.length})',
+          icon: Icons.check_circle_outline_rounded,
+        ),
+        if (availableDocs.isEmpty)
           _sectionBox(
             const Text(
-              'No reviewed requirements for this profile yet.',
+              'No documents declared yet. Declare any documents you possess below.',
               style: TextStyle(fontSize: 13, color: _muted),
             ),
+          )
+        else
+          for (final docName in availableDocs)
+            Builder(
+              builder: (_) {
+                final meta = DocumentCatalog.findItem(docName);
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _sectionBox(
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              meta?.icon ?? Icons.description_outlined,
+                              color: _green,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    docName,
+                                    style: const TextStyle(
+                                      fontFamily: 'Plus Jakarta Sans',
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: _ink,
+                                    ),
+                                  ),
+                                  if (meta != null)
+                                    Text(
+                                      meta.description,
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        color: _muted,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Remove declared document',
+                              icon: const Icon(
+                                Icons.remove_circle_outline_rounded,
+                                color: _red,
+                                size: 20,
+                              ),
+                              onPressed: () => save({
+                                'documents': availableDocs
+                                    .where(
+                                      (d) =>
+                                          DocumentCatalog.canonicalName(d)
+                                              .toLowerCase() !=
+                                          DocumentCatalog.canonicalName(docName)
+                                              .toLowerCase(),
+                                    )
+                                    .toList(),
+                              }),
+                            ),
+                          ],
+                        ),
+                        if (meta?.guidanceUrl != null)
+                          link('Official document portal', meta!.guidanceUrl),
+                      ],
+                    ),
+                    bg: const Color(0xFFF0FDF4),
+                    border: const Color(0xFFBBF7D0),
+                  ),
+                );
+              },
+            ),
+
+        // 2. Documents Required for Relevant Schemes
+        heading(
+          'Documents Required for Relevant Schemes',
+          icon: Icons.fact_check_outlined,
+        ),
+        if (relevantDocs.isEmpty)
+          _sectionBox(
+            const Text(
+              'No specific reviewed scheme requirements matched this profile yet.',
+              style: TextStyle(fontSize: 13, color: _muted),
+            ),
+          )
+        else
+          for (final doc in relevantDocs) document(doc),
+
+        // 3. Documents Not Yet Declared (Full Catalog & Official Guidance)
+        if (undeclaredGroups.isNotEmpty) ...[
+          heading(
+            'Documents Not Yet Declared',
+            icon: Icons.playlist_add_outlined,
           ),
-        for (final doc in data['documents']) document(doc),
+          for (final group in undeclaredGroups)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Material(
+                color: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: const BorderSide(color: _slateBorder),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: ExpansionTile(
+                  initiallyExpanded: false,
+                  shape: const Border(),
+                  leading: Icon(group.icon, color: _indigo, size: 20),
+                  title: Text(
+                    group.title,
+                    style: const TextStyle(
+                      fontFamily: 'Plus Jakarta Sans',
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: _ink,
+                    ),
+                  ),
+                  subtitle: Text(
+                    '${group.items.length} not yet declared',
+                    style: const TextStyle(fontSize: 11.5, color: _soft),
+                  ),
+                  children: [
+                    for (final item in group.items)
+                      ListTile(
+                        leading: Icon(item.icon, color: _muted, size: 20),
+                        title: Text(
+                          item.name,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: _ink,
+                          ),
+                        ),
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              item.description,
+                              style: const TextStyle(fontSize: 11.5, color: _muted),
+                            ),
+                            if (item.guidanceUrl != null)
+                              link('How to obtain it', item.guidanceUrl),
+                          ],
+                        ),
+                        trailing: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: _indigo,
+                            side: const BorderSide(color: _indigo),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                          ),
+                          onPressed: () => save({
+                            'documents': DocumentCatalog.normalizeList([
+                              ...availableDocs,
+                              item.name,
+                            ]),
+                          }),
+                          icon: const Icon(Icons.add_rounded, size: 15),
+                          label: const Text('Declare', style: TextStyle(fontSize: 11.5)),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
       ];
     }
     if (section == 'submissions') {

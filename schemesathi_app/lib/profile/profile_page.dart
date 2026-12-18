@@ -749,8 +749,15 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.tertiary,
                 title: label('documents'),
-                subtitle: 'Track self-reported readiness',
-                onTap: () => openGuide(context, 'documents'),
+                subtitle: _citizenProfile?['documents'] is List &&
+                        (_citizenProfile!['documents'] as List).isNotEmpty
+                    ? '${(_citizenProfile!['documents'] as List).length} declared · Self-reported readiness'
+                    : 'Track self-reported readiness',
+                onTap: () {
+                  openGuide(context, 'documents').then((_) {
+                    if (mounted) _fetchProfileData();
+                  });
+                },
               ),
               _buildDivider(),
               _buildMenuItem(
