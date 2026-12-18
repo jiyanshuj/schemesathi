@@ -742,6 +742,238 @@ def test_candidate_rules_batch_and_ai_eval_suite():
 
     report = eval_local_ai.run_evaluation()
     assert report["total_cases"] >= 60
-    assert report["improved"]["overall_accuracy"] >= 0.90
-    assert report["improved"]["abstention_rate"] >= 0.90
+    assert report["improved"]["overall_accuracy"] >= 0.98
+    assert report["improved"]["abstention_rate"] >= 0.98
     assert report["improved"]["overall_accuracy"] > report["baseline"]["overall_accuracy"]
+    # Specifically verify previously missed queries are fixed cleanly
+    fail_ids = {row["id"] for row in report["improved"]["failures"]}
+    assert "en_08" not in fail_ids and "ta_08" not in fail_ids
+
+
+def test_local_llm_rule_extractor_source_grounding_and_deadlines():
+    # Spoken numbers, deadlines, education & exclusions extracted accurately without auto-approving
+    raw = (
+        "Applicants who have attained eighteen years of age with annual family income up to two and a half lakh "
+        "and 12th pass qualification are eligible. Applicant must not be an income tax payer. "
+        "Closing date: 31 December 2026."
+    )
+    rules = ee.StructuredRuleExtractor.extract_from_scheme(
+        scheme_key="youth_grant",
+        name="Youth Skilling Assistance",
+        state="Madhya Pradesh",
+        raw_eligibility=raw,
+        raw_documents="Aadhaar Card, Income Certificate",
+        local_llm_qa=lambda prompt, ctx: (
+            "18 to 35 years" if "age" in prompt.lower() else
+            "9999999" if "income" in prompt.lower() else  # hallucinated income not in text -> MUST be ignored!
+            ""
+        ),
+    )
+    assert rules.approval_status == ee.ApprovalStatus.PENDING_REVIEW
+    assert rules.application_end_date == "2026-12-31"
+    assert rules.extraction_metadata is not None
+    assert rules.extraction_metadata.llm_used is True
+
+    # Income limit came cleanly from normalized source text (2.5 lakh), NOT hallucinated 9999999
+    inc = next(c for c in rules.root_group.conditions if c.condition_type == ee.ConditionType.INCOME)
+    assert inc.max_value == 250000.0
+    edu = next(c for c in rules.root_group.conditions if c.condition_type == ee.ConditionType.EDUCATION)
+    assert "12th Pass" in (edu.allowed_values or [])
+    excl = next(c for c in rules.root_group.conditions if c.field_name == "income_tax_payer")
+    assert "Yes" in (excl.excluded_values or [])
+
+    # Test real local FLAN-T5 weights automatically when LOCAL_MODEL_DIR is available on disk
+    import os
+    from pathlib import Path
+    flan_dir = Path.home() / "flan-t5-small"
+    if flan_dir.is_dir():
+        old_env = os.environ.get("LOCAL_MODEL_DIR")
+        try:
+            os.environ["LOCAL_MODEL_DIR"] = str(flan_dir)
+            llm_rules = ee.StructuredRuleExtractor.extract_from_scheme(
+                scheme_key="flan_extract_test",
+                name="Girl Higher Education Support",
+                state="Rajasthan",
+                raw_eligibility="Girl students aged 18 to 25 years with annual family income not exceeding Rs 2,50,000.",
+                raw_documents="Aadhaar Card, Marksheet",
+            )
+            assert llm_rules.approval_status == ee.ApprovalStatus.PENDING_REVIEW
+            assert llm_rules.extraction_metadata is not None
+            assert llm_rules.extraction_metadata.confidence_score >= 0.8
+        finally:
+            if old_env is None:
+                os.environ.pop("LOCAL_MODEL_DIR", None)
+            else:
+                os.environ["LOCAL_MODEL_DIR"] = old_env
+
+
+def test_autonomous_pipeline_expiry_reprocess_and_rich_notifications(monkeypatch):
+    from database import db
+    import scheme_updater_worker as suw
+    import redis_cache
+
+    # Safe Redis optional behavior when disabled
+    assert redis_cache.get_schemes("Madhya Pradesh") is None
+    assert redis_cache.distributed_rate_limit("test_ip", 5) in (None, True)
+
+    fake_col = db["test_auto_" + uuid4().hex[:8]]
+    try:
+        # 1. Seed a legacy uncertain scheme (needs_admin_review), an expiring scheme, and a missing-cycle scheme
+        fake_col.insert_many([
+            {
+                "scheme_key": "uncertain_s1",
+                "name": "Uncertain Youth Support",
+                "state": "Rajasthan",
+                "is_active": True,
+                "published": False,
+                "approval_status": "needs_admin_review",
+                "original_eligibility_text": "Open to deserving families meeting guidelines.",
+                "original_documents_text": "Aadhaar Card",
+                "data": {
+                    "title": "Uncertain Youth Support",
+                    "description": "Students up to 25 years with family income not exceeding 2 lakh get scholarship assistance.",
+                    "documents_required": "Aadhaar Card, Income Certificate",
+                },
+                "structured_rules": {"extraction_metadata": {"confidence_score": 0.4, "reprocess_attempts": 0}},
+            },
+            {
+                "scheme_key": "missing_old_s2",
+                "name": "Discontinued State Subsidy",
+                "state": "Rajasthan",
+                "is_active": True,
+                "published": False,
+                "approval_status": "pending_review",
+                "missed_scrape_cycles": 2,
+                "data": {"title": "Discontinued State Subsidy", "source": "MyScheme API"},
+            },
+        ])
+
+        sample_scraped = [
+            {
+                "slug": "rj-fresh-grant",
+                "title": "Rajasthan Girl Tuition Grant",
+                "eligibility": "Girl students aged 18 to 25 years. Valid until 2020-01-01.",
+                "documents_required": "Aadhaar Card, Income Certificate",
+                "official_link": "https://sje.rajasthan.gov.in/scheme",
+                "source": "MyScheme API",
+                "scraped_at": "2026-12-18 10:00:00",
+            }
+        ]
+        cfg = suw.UpdaterConfig(
+            mongo_uri=main.os.environ["MONGO_URI"],
+            mongo_db=db.name,
+            schemes_collection=fake_col.name,
+            redis_enabled=False,
+            states=("Rajasthan",),
+        )
+        with suw.SchemeUpdater(config=cfg, scraper_func=lambda s: sample_scraped) as updater:
+            out = updater.run_autonomous_pipeline(
+                states=["Rajasthan"],
+                verify_directories=False,
+                recheck_evidence=False,
+                reprocess_limit=20,
+            )
+
+        assert out["update_summary"].new == 1
+        assert out["reprocess"]["processed"] >= 1
+        assert out["reprocess"]["improved"] >= 1
+
+        # Verify uncertain scheme was upgraded cleanly via reprocess while remaining pending_review
+        reproc_doc = fake_col.find_one({"scheme_key": "uncertain_s1"})
+        assert reproc_doc["approval_status"] == "pending_review"
+        assert reproc_doc["structured_rules"]["extraction_metadata"]["reprocess_attempts"] == 1
+
+        # Verify expired date automatically closed & deactivated scheme
+        exp_doc = fake_col.find_one({"name": "Rajasthan Girl Tuition Grant"})
+        assert exp_doc["is_active"] is False and exp_doc["application_status"] == "closed"
+
+        # Verify missing_old_s2 reached MISSED_CYCLES_BEFORE_INACTIVE (3) and marked closed
+        missed_doc = fake_col.find_one({"scheme_key": "missing_old_s2"})
+        assert missed_doc["is_active"] is False and missed_doc["application_status"] == "closed"
+
+        # Verify second scrape change generates rule_diff_summary & policy_changed_at
+        changed_scraped = [{**sample_scraped[0], "eligibility": "Girl students aged 18 to 26 years. Valid until 2028-12-31."}]
+        with suw.SchemeUpdater(config=cfg, scraper_func=lambda s: changed_scraped) as updater:
+            updater.sync_state("Rajasthan", changed_scraped)
+        changed_doc = fake_col.find_one({"scheme_key": exp_doc["scheme_key"]})
+        assert "Eligibility criteria updated" in changed_doc.get("rule_diff_summary", "")
+        assert changed_doc.get("policy_changed_at") is not None
+
+        import auth_security
+        # Verify /admin/schemes/reprocess + alerts policy_change / document_missing / opening schedule
+        monkeypatch.setattr(main, "schemes_collection", fake_col)
+        monkeypatch.setattr(ups, "profiles_collection", db["test_prof_" + uuid4().hex[:8]])
+        monkeypatch.setattr(ups, "legacy_form_collection", db["test_sub_" + uuid4().hex[:8]])
+
+        # Promote one scheme to approved with opening window, missing document & policy_changed_at for alerts()
+        now = datetime.now(timezone.utc)
+        approved_doc = {
+            "scheme_key": "alert_test_scheme",
+            "name": "Rajasthan Future Opening Scheme",
+            "state": "Rajasthan",
+            "published": True,
+            "approval_status": "approved",
+            "is_active": True,
+            "source_url": "https://sje.rajasthan.gov.in/",
+            "content_hash": "h1",
+            "revision": 2,
+            "published_at": now,
+            "policy_changed_at": now,
+            "rule_diff_summary": "Eligibility criteria updated",
+            "application_start_date": "2028-01-15",
+            "data": {"title": "Rajasthan Future Opening Scheme", "level": "State"},
+            "structured_rules": {
+                "scheme_key": "alert_test_scheme",
+                "rule_version": 2,
+                "approval_status": "approved",
+                "application_start_date": "2028-01-15",
+                "root_group": {
+                    "operator": "AND",
+                    "conditions": [{
+                        "rule_id": "r1",
+                        "condition_type": "state",
+                        "field_name": "state",
+                        "description": "Rajasthan resident",
+                        "allowed_values": ["Rajasthan"],
+                        "is_clear": True,
+                    }],
+                },
+                "required_documents": [{
+                    "doc_name": "Jan Aadhaar",
+                    "mandatory_at_application": True,
+                    "description": "Jan Aadhaar",
+                }],
+            },
+            "citations": [{
+                "scheme_key": "alert_test_scheme",
+                "rule_version": 2,
+                "state": "Rajasthan",
+                "content_hash": "h1",
+                "page_hash": "ph1",
+                "retrieved_at": now.isoformat(),
+                "title": "Rajasthan SJE",
+                "authority": "GoR",
+                "reference": "R-1",
+                "section": "Rules",
+                "url": "https://sje.rajasthan.gov.in/",
+                "quote": "Permanent residents of Rajasthan are eligible when Jan Aadhaar is presented.",
+                "valid_until": "2028-12-31",
+                "rule_ids": ["r1"],
+                "documents": ["Jan Aadhaar"],
+            }],
+        }
+        fake_col.insert_one(approved_doc)
+        saved_profile = {"clerk_user_id": "u1", "state": "Rajasthan", "reminders_enabled": True, "documents": []}
+        events, updates = main.alerts(saved_profile)
+        assert any(u["category"] == "policy_change" and "Eligibility criteria updated" in u["message"] for u in updates)
+        assert any(u["category"] == "document_missing" and "Jan Aadhaar" in u["message"] for u in updates)
+        assert any(e.get("milestone_date") == "2028-01-15" and "opens" in e["subtitle"].lower() for e in events)
+
+        client = TestClient(main.app)
+        monkeypatch.setenv("REVIEWER_CLERK_IDS", "reviewer_1")
+        monkeypatch.setattr(auth_security, "verify_clerk_jwt", lambda tok: {"sub": "reviewer_1", "email_verified": True})
+        r = client.post("/admin/schemes/reprocess?limit=5", headers={"Authorization": "Bearer rev_tok"})
+        assert r.status_code == 200
+        assert r.json()["status"] == "success"
+    finally:
+        db.drop_collection(fake_col.name)

@@ -45,6 +45,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
   bool _recommendationsFailed = false;
   int _eligibleCount = 0;
   int _profileCompletionPct = 0;
+  String? _profileFullName;
   List<String> _missingCoreFields = [];
   Set<String> _savedSchemeKeys = {};
   List<String> _categories = [];
@@ -226,9 +227,13 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
         );
         if (profile != null && mounted && seq == _recsSeq) {
           final pct = profile['profile_completion_percentage'];
+          final fullName = profile['full_name']?.toString().trim();
           final rawMissing = profile['missing_core_fields'];
           final rawSaved = profile['saved_schemes'];
           setState(() {
+            if (fullName != null && fullName.isNotEmpty) {
+              _profileFullName = fullName;
+            }
             if (pct is num) _profileCompletionPct = pct.toInt();
             _missingCoreFields = rawMissing is List
                 ? rawMissing.map((e) => e.toString()).toList()
@@ -540,7 +545,7 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
 
   // ── Top Bar ──────────────────────────────────────────────────────────────
   Widget _buildTopBar() {
-    final name = widget.userName ?? 'Citizen';
+    final name = _profileFullName ?? widget.userName ?? 'Citizen';
     return Container(
       color: _bg,
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
@@ -2413,10 +2418,15 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
       if (_notificationsFilter == 'Action Needed') {
         final cat = (n['category'] as String? ?? '').toLowerCase();
         final prio = (n['priority'] as String? ?? '').toLowerCase();
-        return cat == 'urgent' || cat == 'document' || prio == 'urgent' || prio == 'high';
+        return cat == 'urgent' ||
+            cat == 'document' ||
+            cat == 'document_missing' ||
+            cat == 'policy_change' ||
+            prio == 'urgent' ||
+            prio == 'high';
       } else if (_notificationsFilter == 'New Schemes') {
         final cat = (n['category'] as String? ?? '').toLowerCase();
-        return cat == 'new_scheme' || cat == 'event';
+        return cat == 'new_scheme' || cat == 'event' || cat == 'policy_change';
       }
       return true;
     }).toList();

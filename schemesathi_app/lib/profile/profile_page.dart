@@ -683,7 +683,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Missing for full matches (${missingFields.length}):',
+                          '${AppStrings.tr('missing_for_full_matches')} (${missingFields.length}):',
                           style: const TextStyle(
                             fontFamily: 'Plus Jakarta Sans',
                             fontSize: 11.5,
@@ -753,8 +753,8 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 title: label('documents'),
                 subtitle: _citizenProfile?['documents'] is List &&
                         (_citizenProfile!['documents'] as List).isNotEmpty
-                    ? '${(_citizenProfile!['documents'] as List).length} declared · Self-reported readiness'
-                    : 'Track self-reported readiness',
+                    ? '${(_citizenProfile!['documents'] as List).length} ${AppStrings.tr('declared_word')} · ${AppStrings.tr('self_reported_readiness')}'
+                    : AppStrings.tr('track_self_reported'),
                 onTap: () {
                   openGuide(context, 'documents').then((_) {
                     if (mounted) _fetchProfileData();
@@ -777,7 +777,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 iconColor: ProfileDesignTokens.tertiary,
                 title: AppStrings.tr('my_schemes'),
                 subtitle: AppStrings.tr('eligibility_subtitle'),
-                trailingBadge: 'Check',
+                trailingBadge: AppStrings.tr('check_badge'),
                 onTap: () {
                   if (widget.onOpenMySchemes != null) {
                     widget.onOpenMySchemes!();
@@ -798,7 +798,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 title: AppStrings.tr('my_reminders'),
                 subtitle: _milestones.isNotEmpty
                     ? '${_milestones.length} pending actions & milestones'
-                    : 'Upcoming documents & milestones',
+                    : AppStrings.tr('upcoming_docs_milestones'),
                 trailingBadge: _milestones.isNotEmpty ? '${_milestones.length}' : null,
                 trailingColor: ProfileDesignTokens.secondary,
                 onTap: () {

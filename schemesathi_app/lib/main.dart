@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 
 import 'auth/auth.dart';
 import 'citizen_form/app_preferences.dart';
-import 'citizen_form/app_strings.dart';
 import 'citizen_form/form.dart';
 import 'citizen_form/form_service.dart';
 import 'home/home_page.dart';
@@ -539,10 +538,7 @@ class SchemeSathiApp extends StatelessWidget {
         // Step 6: Schemes Discovery Page
         '/schemes': (context) => const SchemeSathiSchemesPage(),
         // Direct Documents route (safe deep-link on web)
-        '/documents': (context) => Scaffold(
-          appBar: AppBar(title: Text(AppStrings.tr('documents'))),
-          body: const SafeArea(child: Guide(section: 'documents')),
-        ),
+        '/documents': (context) => const Guide(section: 'documents'),
       },
       onUnknownRoute: (_) =>
           MaterialPageRoute(builder: (_) => const SchemeSathiHomePage()),
