@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'state_document_registry.dart';
+
 /// Metadata for a self-declared citizen document or record.
 class DocumentCatalogItem {
   final String name;
@@ -7,9 +9,13 @@ class DocumentCatalogItem {
   final String tag;
   final String description;
   final IconData icon;
+  final CitizenDocumentKind documentKind;
   final List<String> aliases;
   final String? guidanceUrl;
+  final String? stateName;
+  final String? sourceReviewDate;
   final bool farmerRelevant;
+  final bool studentRelevant;
 
   const DocumentCatalogItem({
     required this.name,
@@ -17,10 +23,29 @@ class DocumentCatalogItem {
     required this.tag,
     required this.description,
     required this.icon,
+    this.documentKind = CitizenDocumentKind.schemeBeneficiaryCard,
     this.aliases = const [],
     this.guidanceUrl,
+    this.stateName,
+    this.sourceReviewDate,
     this.farmerRelevant = false,
+    this.studentRelevant = false,
   });
+
+  factory DocumentCatalogItem.fromStateEntry(StateDocumentEntry entry) {
+    return DocumentCatalogItem(
+      name: entry.displayName,
+      categoryId: 'state_specific',
+      tag: entry.categoryLabel.toUpperCase(),
+      description: entry.description,
+      icon: entry.icon,
+      documentKind: entry.documentKind,
+      aliases: entry.alternativeNames,
+      guidanceUrl: entry.officialReferenceUrl,
+      stateName: entry.stateName,
+      sourceReviewDate: entry.sourceReviewDate,
+    );
+  }
 }
 
 /// Grouping of citizen documents shown in Step 5 and My Documents.
@@ -30,6 +55,7 @@ class DocumentCategoryGroup {
   final String subtitle;
   final IconData icon;
   final List<DocumentCatalogItem> items;
+  final String? infoNote;
 
   const DocumentCategoryGroup({
     required this.id,
@@ -37,6 +63,7 @@ class DocumentCategoryGroup {
     required this.subtitle,
     required this.icon,
     required this.items,
+    this.infoNote,
   });
 }
 
@@ -52,45 +79,49 @@ class DocumentCatalog {
     DocumentCategoryGroup(
       id: 'identity',
       title: '1. Identity & Personal IDs',
-      subtitle: 'Aadhaar, PAN, Voter ID, Driving Licence',
+      subtitle: 'Aadhaar, PAN, Voter ID Card, Driving Licence',
       icon: Icons.badge_outlined,
       items: [
         DocumentCatalogItem(
           name: 'Aadhaar Card',
           categoryId: 'identity',
-          tag: 'COMMON ID',
+          tag: 'INDIVIDUAL ID',
+          documentKind: CitizenDocumentKind.individualIdentification,
           description:
               'Commonly used for citizen identity matching and DBT bank seeding.',
           icon: Icons.fingerprint_rounded,
-          aliases: ['Aadhaar Card (UIDAI)', 'Aadhaar'],
+          aliases: ['Aadhaar Card (UIDAI)'],
           guidanceUrl: 'https://uidai.gov.in',
         ),
         DocumentCatalogItem(
           name: 'PAN Card',
           categoryId: 'identity',
           tag: 'TAX / BANKING',
+          documentKind: CitizenDocumentKind.individualIdentification,
           description:
               'Permanent Account Number used for higher stipends, MSME credit and banking.',
           icon: Icons.credit_card_rounded,
-          aliases: ['Permanent Account Number (PAN) Card', 'PAN'],
+          aliases: ['Permanent Account Number (PAN) Card'],
         ),
         DocumentCatalogItem(
           name: 'Voter ID Card',
           categoryId: 'identity',
-          tag: 'ELECTORAL',
+          tag: 'ELECTORAL ID',
+          documentKind: CitizenDocumentKind.individualIdentification,
           description:
               'Electoral Photo Identity Card (EPIC) issued by Election Commission of India.',
           icon: Icons.how_to_vote_outlined,
-          aliases: ['Voter ID Card (EPIC)', 'Voter ID'],
+          aliases: ['Voter ID Card (EPIC)'],
         ),
         DocumentCatalogItem(
           name: 'Driving Licence',
           categoryId: 'identity',
-          tag: 'TRANSPORT',
+          tag: 'TRANSPORT ID',
+          documentKind: CitizenDocumentKind.individualIdentification,
           description:
               'Official driving licence for commercial worker & mobility schemes.',
           icon: Icons.directions_car_outlined,
-          aliases: ['Driving Licence (DL)', 'DL'],
+          aliases: ['Driving Licence (DL)'],
           guidanceUrl: 'https://parivahan.gov.in',
         ),
       ],
@@ -98,23 +129,26 @@ class DocumentCatalog {
     DocumentCategoryGroup(
       id: 'residence',
       title: '2. Residence & Household',
-      subtitle: 'Samagra ID, Domicile, Ration Card, DBT Bank Account',
+      subtitle: 'Ration Card, Domicile, Residence & DBT Bank Account',
       icon: Icons.home_work_outlined,
       items: [
         DocumentCatalogItem(
-          name: 'Samagra Family ID',
+          name: 'Ration Card',
           categoryId: 'residence',
-          tag: 'STATE ID',
+          tag: 'RATION CARD',
+          documentKind: CitizenDocumentKind.rationCard,
           description:
-              'State family registry ID (such as Samagra in MP or Parivar Pehchan Patra).',
-          icon: Icons.groups_outlined,
+              'NFSA or State PDS household card identifying family members.',
+          icon: Icons.receipt_long_outlined,
+          aliases: ['Ration Card (NFSA or State PDS)'],
         ),
         DocumentCatalogItem(
           name: 'Domicile Certificate',
           categoryId: 'residence',
-          tag: 'RESIDENCE',
+          tag: 'DOMICILE',
+          documentKind: CitizenDocumentKind.domicileCertificate,
           description:
-              'State residence certificate confirming domicile for state welfare quotas.',
+              'Permanent state domicile certificate confirming native domicile quotas.',
           icon: Icons.location_city_outlined,
           aliases: [
             'State Domicile / Resident Certificate',
@@ -122,25 +156,25 @@ class DocumentCatalog {
           ],
         ),
         DocumentCatalogItem(
-          name: 'Ration Card',
+          name: 'Residence Certificate',
           categoryId: 'residence',
-          tag: 'FOOD SECURITY',
+          tag: 'RESIDENCE PROOF',
+          documentKind: CitizenDocumentKind.residenceCertificate,
           description:
-              'NFSA or State PDS household card identifying family members.',
-          icon: Icons.receipt_long_outlined,
-          aliases: ['Ration Card (NFSA or State PDS)'],
+              'Local / revenue residence proof confirming current residential address.',
+          icon: Icons.home_outlined,
         ),
         DocumentCatalogItem(
           name: 'Aadhaar-linked Bank Account',
           categoryId: 'residence',
           tag: 'ACTIVE DBT',
+          documentKind: CitizenDocumentKind.schemeBeneficiaryCard,
           description:
-              'Active savings or Jan Dhan bank account seeded for Direct Benefit Transfer.',
+              'Bank account explicitly seeded with Aadhaar (NPCI/DBT) for Direct Benefit Transfer.',
           icon: Icons.account_balance_outlined,
           aliases: [
             'Aadhaar-Seeded Bank Account',
             'Aadhaar-linked bank account status',
-            'Savings bank account or Jan Dhan account details with IFSC',
           ],
           guidanceUrl: 'https://pmjdy.gov.in',
         ),
@@ -155,7 +189,8 @@ class DocumentCatalog {
         DocumentCatalogItem(
           name: 'Income Certificate',
           categoryId: 'income_category',
-          tag: 'INCOME',
+          tag: 'INCOME PROOF',
+          documentKind: CitizenDocumentKind.incomeCategoryProof,
           description:
               'Revenue or Tehsildar issued household annual income certificate.',
           icon: Icons.currency_rupee_rounded,
@@ -164,7 +199,8 @@ class DocumentCatalog {
         DocumentCatalogItem(
           name: 'BPL Card',
           categoryId: 'income_category',
-          tag: 'BPL',
+          tag: 'BPL HOUSEHOLD',
+          documentKind: CitizenDocumentKind.rationCard,
           description:
               'Below Poverty Line / Antyodaya card for priority household fee waivers.',
           icon: Icons.volunteer_activism_outlined,
@@ -173,7 +209,8 @@ class DocumentCatalog {
         DocumentCatalogItem(
           name: 'Caste Certificate',
           categoryId: 'income_category',
-          tag: 'CATEGORY',
+          tag: 'CATEGORY PROOF',
+          documentKind: CitizenDocumentKind.incomeCategoryProof,
           description:
               'State revenue issued SC / ST / OBC category certificate.',
           icon: Icons.assignment_ind_outlined,
@@ -183,6 +220,7 @@ class DocumentCatalog {
           name: 'OBC Non-Creamy Layer Certificate',
           categoryId: 'income_category',
           tag: 'OBC-NCL',
+          documentKind: CitizenDocumentKind.incomeCategoryProof,
           description:
               'Valid OBC Non-Creamy Layer certificate for central and state reservations.',
           icon: Icons.workspace_premium_outlined,
@@ -200,32 +238,39 @@ class DocumentCatalog {
           name: 'Class 10th or 12th Marksheet',
           categoryId: 'academic_special',
           tag: 'EDUCATION',
+          documentKind: CitizenDocumentKind.academicRecord,
           description:
               'Academic marksheet used for date of birth and scholarship merit checks.',
           icon: Icons.menu_book_outlined,
+          studentRelevant: true,
         ),
         DocumentCatalogItem(
           name: 'College Bonafide Certificate',
           categoryId: 'academic_special',
           tag: 'STUDENT',
+          documentKind: CitizenDocumentKind.academicRecord,
           description:
               'Institution certificate confirming active school or college enrolment.',
           icon: Icons.school_outlined,
           aliases: ['College Bonafide / Enrolment Certificate'],
+          studentRelevant: true,
         ),
         DocumentCatalogItem(
           name: 'APAAR / ABC Student ID',
           categoryId: 'academic_special',
-          tag: 'ONE NATION ID',
+          tag: 'STUDENT ID',
+          documentKind: CitizenDocumentKind.academicRecord,
           description:
               'Academic Bank of Credits / APAAR student identifier.',
           icon: Icons.qr_code_2_rounded,
           guidanceUrl: 'https://www.abc.gov.in',
+          studentRelevant: true,
         ),
         DocumentCatalogItem(
           name: 'Ayushman Bharat Card',
           categoryId: 'academic_special',
-          tag: 'HEALTH',
+          tag: 'SCHEME CARD',
+          documentKind: CitizenDocumentKind.schemeBeneficiaryCard,
           description:
               'PM-JAY beneficiary health card for cashless hospital treatment.',
           icon: Icons.health_and_safety_outlined,
@@ -235,7 +280,8 @@ class DocumentCatalog {
         DocumentCatalogItem(
           name: 'UDID Card',
           categoryId: 'academic_special',
-          tag: 'DISABILITY',
+          tag: 'DISABILITY CARD',
+          documentKind: CitizenDocumentKind.schemeBeneficiaryCard,
           description:
               'Unique Disability ID card for disability pensions and assistive aid schemes.',
           icon: Icons.accessible_rounded,
@@ -245,7 +291,8 @@ class DocumentCatalog {
         DocumentCatalogItem(
           name: 'e-Shram Registration',
           categoryId: 'academic_special',
-          tag: 'WORKER ID',
+          tag: 'WORKER CARD',
+          documentKind: CitizenDocumentKind.schemeBeneficiaryCard,
           description:
               'Universal Account Number card for unorganized sector workers.',
           icon: Icons.engineering_outlined,
@@ -256,6 +303,7 @@ class DocumentCatalog {
           name: 'MSME Udyam Registration',
           categoryId: 'academic_special',
           tag: 'ENTERPRISE',
+          documentKind: CitizenDocumentKind.landEnterpriseRecord,
           description:
               'Official Udyam registration certificate for micro and small enterprises.',
           icon: Icons.storefront_outlined,
@@ -264,9 +312,10 @@ class DocumentCatalog {
         DocumentCatalogItem(
           name: 'DigiLocker Account',
           categoryId: 'academic_special',
-          tag: 'DIGITAL',
+          tag: 'DIGITAL WALLET',
+          documentKind: CitizenDocumentKind.schemeBeneficiaryCard,
           description:
-              'Verified digital wallet for accessing issued government certificates.',
+              'Digital wallet for fetching issued government certificates.',
           icon: Icons.folder_shared_outlined,
           aliases: ['DigiLocker Verified Account'],
           guidanceUrl: 'https://www.digilocker.gov.in',
@@ -280,6 +329,7 @@ class DocumentCatalog {
       name: 'Agricultural Land Record (Khatauni / 7/12 Extract)',
       categoryId: 'agriculture',
       tag: 'LAND RECORD',
+      documentKind: CitizenDocumentKind.landEnterpriseRecord,
       description:
           'State revenue Record of Rights (RoR / Khatauni / 7/12) showing cultivable holding, if owned.',
       icon: Icons.agriculture_outlined,
@@ -289,6 +339,7 @@ class DocumentCatalog {
       name: 'Farmer Registration / PM-KISAN ID',
       categoryId: 'agriculture',
       tag: 'FARMER ID',
+      documentKind: CitizenDocumentKind.schemeBeneficiaryCard,
       description:
           'State AgriStack Farmer Registry or PM-KISAN beneficiary registration record.',
       icon: Icons.eco_outlined,
@@ -299,6 +350,7 @@ class DocumentCatalog {
       name: 'Kisan Credit Card / Crop Loan Passbook',
       categoryId: 'agriculture',
       tag: 'AGRI CREDIT',
+      documentKind: CitizenDocumentKind.schemeBeneficiaryCard,
       description:
           'Bank passbook or Kisan Credit Card record for agricultural credit and crop insurance.',
       icon: Icons.account_balance_wallet_outlined,
@@ -331,25 +383,40 @@ class DocumentCatalog {
   }
 
   /// Resolves a stored or API document label to its canonical catalog entry
-  /// when known, or returns null for custom/unfamiliar entries.
-  static DocumentCatalogItem? findItem(String name) => _byNormalizedKey[_norm(name)];
+  /// when known (checking core groups and state-specific registry safely),
+  /// or returns null for custom/backend-specific entries.
+  static DocumentCatalogItem? findItem(String name, {String? stateName}) {
+    final coreMatch = _byNormalizedKey[_norm(name)];
+    if (coreMatch != null) return coreMatch;
+    final stateEntry = StateDocumentRegistry.findStateDocument(
+      name,
+      preferredState: stateName,
+    );
+    if (stateEntry != null) {
+      return DocumentCatalogItem.fromStateEntry(stateEntry);
+    }
+    return null;
+  }
 
   /// Normalizes a document name for deduplication and matching, preserving
   /// any unfamiliar or backend-specific entry verbatim (whitespace-trimmed).
-  static String canonicalName(String raw) {
+  static String canonicalName(String raw, {String? stateName}) {
     final cleaned = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
     if (cleaned.isEmpty) return '';
-    return _byNormalizedKey[_norm(cleaned)]?.name ?? cleaned;
+    return findItem(cleaned, stateName: stateName)?.name ?? cleaned;
   }
 
   /// Normalizes and deduplicates a list of declared document names while
   /// preserving insertion order and unfamiliar entries.
-  static List<String> normalizeList(Iterable<dynamic> rawDocs) {
+  static List<String> normalizeList(
+    Iterable<dynamic> rawDocs, {
+    String? stateName,
+  }) {
     final seen = <String>{};
     final result = <String>[];
     for (final entry in rawDocs) {
       if (entry == null) continue;
-      final canonical = canonicalName(entry.toString());
+      final canonical = canonicalName(entry.toString(), stateName: stateName);
       if (canonical.isEmpty) continue;
       final key = _norm(canonical);
       if (seen.add(key)) {
@@ -360,17 +427,25 @@ class DocumentCatalog {
   }
 
   /// Checks whether [targetName] matches any entry in [declaredDocs]
-  /// (case-insensitive, alias-aware).
-  static bool containsDocument(Iterable<String> declaredDocs, String targetName) {
-    final targetKey = _norm(canonicalName(targetName));
+  /// (case-insensitive, alias-aware, preserving exact backend matching semantics).
+  static bool containsDocument(
+    Iterable<String> declaredDocs,
+    String targetName, {
+    String? stateName,
+  }) {
+    final targetKey = _norm(canonicalName(targetName, stateName: stateName));
     if (targetKey.isEmpty) return false;
-    return declaredDocs.any((d) => _norm(canonicalName(d)) == targetKey);
+    return declaredDocs.any(
+      (d) => _norm(canonicalName(d, stateName: stateName)) == targetKey,
+    );
   }
 
-  /// Returns groups in Step 5 combining the 4 core categories plus any dynamic
-  /// farmer records, API preview suggestions, and previously saved custom items.
+  /// Returns groups combining the 4 core categories, the active state's
+  /// optional Family Identification documents (when confirmed for that state),
+  /// farmer records, dynamic preview suggestions, and previously saved items.
   static List<DocumentCategoryGroup> buildFormGroups({
     required String occupation,
+    String? stateName,
     required Iterable<String> previewSuggestions,
     required Iterable<String> savedDocuments,
   }) {
@@ -380,17 +455,39 @@ class DocumentCatalog {
         for (final item in g.items) _norm(item.name),
     };
 
+    final stateConfig = StateDocumentRegistry.configForState(stateName);
+    if (stateConfig != null && stateConfig.hasStateSpecificFamilyDocuments) {
+      final stateItems = stateConfig.documents
+          .map(DocumentCatalogItem.fromStateEntry)
+          .toList();
+      groups.add(
+        DocumentCategoryGroup(
+          id: 'state_specific',
+          title:
+              '${groups.length + 1}. State-Specific Documents (${stateConfig.stateName})',
+          subtitle:
+              'Optional regional family or citizen IDs for ${stateConfig.stateName}',
+          icon: Icons.location_on_outlined,
+          infoNote: stateConfig.guidanceNote,
+          items: stateItems,
+        ),
+      );
+      for (final item in stateItems) {
+        knownNames.add(_norm(item.name));
+      }
+    }
+
     final showFarmerGroup = occupation == 'Farmer' ||
         agriculturalRecords.any(
           (item) =>
-              containsDocument(savedDocuments, item.name) ||
-              containsDocument(previewSuggestions, item.name),
+              containsDocument(savedDocuments, item.name, stateName: stateName) ||
+              containsDocument(previewSuggestions, item.name, stateName: stateName),
         );
     if (showFarmerGroup) {
       groups.add(
-        const DocumentCategoryGroup(
+        DocumentCategoryGroup(
           id: 'agriculture',
-          title: '5. Farmer & Land Records (Optional)',
+          title: '${groups.length + 1}. Farmer & Land Records (Optional)',
           subtitle: 'Agricultural land records, Farmer ID & KCC',
           icon: Icons.agriculture_outlined,
           items: agriculturalRecords,
@@ -404,25 +501,47 @@ class DocumentCatalog {
     final extraItems = <DocumentCatalogItem>[];
     final extraSeen = <String>{};
     for (final raw in [...previewSuggestions, ...savedDocuments]) {
-      final canonical = canonicalName(raw);
+      final canonical = canonicalName(raw, stateName: stateName);
       if (canonical.isEmpty) continue;
       final key = _norm(canonical);
       if (knownNames.contains(key) || !extraSeen.add(key)) continue;
-      final meta = findItem(canonical);
-      extraItems.add(
-        meta ??
-            DocumentCatalogItem(
-              name: canonical,
-              categoryId: 'additional',
-              tag: containsDocument(previewSuggestions, canonical)
-                  ? 'SUGGESTED'
-                  : 'SAVED',
-              description: containsDocument(previewSuggestions, canonical)
-                  ? 'Requested by one or more matching scheme guidelines.'
-                  : 'Previously declared on your citizen profile.',
-              icon: Icons.description_outlined,
-            ),
-      );
+      final meta = findItem(canonical, stateName: stateName);
+      if (meta != null) {
+        extraItems.add(
+          DocumentCatalogItem(
+            name: meta.name,
+            categoryId: 'additional',
+            tag: meta.stateName != null
+                ? '${meta.stateName!.toUpperCase()} · SAVED'
+                : meta.tag,
+            description: meta.stateName != null
+                ? '${meta.description} (Previously declared under ${meta.stateName}.)'
+                : meta.description,
+            icon: meta.icon,
+            documentKind: meta.documentKind,
+            guidanceUrl: meta.guidanceUrl,
+            stateName: meta.stateName,
+            sourceReviewDate: meta.sourceReviewDate,
+          ),
+        );
+      } else {
+        final isSuggested = containsDocument(
+          previewSuggestions,
+          canonical,
+          stateName: stateName,
+        );
+        extraItems.add(
+          DocumentCatalogItem(
+            name: canonical,
+            categoryId: 'additional',
+            tag: isSuggested ? 'SUGGESTED' : 'SAVED',
+            description: isSuggested
+                ? 'Requested by one or more matching scheme guidelines.'
+                : 'Previously declared on your citizen profile.',
+            icon: Icons.description_outlined,
+          ),
+        );
+      }
     }
 
     if (extraItems.isNotEmpty) {
@@ -430,7 +549,7 @@ class DocumentCatalog {
         DocumentCategoryGroup(
           id: 'additional',
           title: '${groups.length + 1}. Scheme-Suggested & Saved Records',
-          subtitle: 'Additional requirements from matching schemes or saved profile',
+          subtitle: 'Additional scheme requirements or previously saved declarations',
           icon: Icons.auto_awesome_outlined,
           items: extraItems,
         ),
