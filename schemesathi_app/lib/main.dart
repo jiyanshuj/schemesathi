@@ -23,6 +23,7 @@ class LoginPage extends StatefulWidget {
 class _LoginPageState extends State<LoginPage> {
   bool _isLoading = false;
   bool _isRedirecting = false;
+  bool _profileCheckFailed = false;
 
   @override
   void initState() {
@@ -60,22 +61,26 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   void _proceedAfterLogin([String? email, String? name]) async {
-    bool hasProfile = false;
-    try {
-      if (email != null && email.isNotEmpty) {
-        hasProfile = await FormService.instance.checkProfile(email);
-      } else {
-        hasProfile = await FormService.instance.isProfileCompletedLocally();
-      }
-    } catch (_) {}
-
+    if (mounted && _profileCheckFailed) {
+      setState(() => _profileCheckFailed = false);
+    }
+    final status = await FormService.instance.checkProfileStatus();
     if (!mounted) return;
 
-    if (hasProfile) {
+    if (status == null) {
+      // Protect returning users from being misclassified on network/server failure (Bug 8I).
+      setState(() {
+        _profileCheckFailed = true;
+        _isRedirecting = false;
+      });
+      return;
+    }
+
+    if (status) {
       // Returning user: go straight to home
       Navigator.pushNamedAndRemoveUntil(context, '/home', (_) => false, arguments: name);
     } else {
-      // First-time user: show form
+      // Confirmed no existing profile yet: open setup form
       Navigator.pushNamed(context, '/form', arguments: email);
     }
   }
@@ -369,6 +374,41 @@ class _LoginPageState extends State<LoginPage> {
               ),
 
               const SizedBox(height: 24),
+
+              if (_profileCheckFailed) ...[
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 16),
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFEF2F2),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFFECACA)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Could not verify your existing profile over the network. Retry so saved answers are preserved.',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Color(0xFF991B1B),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      OutlinedButton.icon(
+                        onPressed: () => _proceedAfterLogin(
+                          ClerkAuthService.instance.userEmail,
+                          ClerkAuthService.instance.userName,
+                        ),
+                        icon: const Icon(Icons.refresh_rounded, size: 16),
+                        label: const Text('Retry Profile Check'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
 
               // Security & Privacy note
               Container(

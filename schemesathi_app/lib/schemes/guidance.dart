@@ -1,206 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../citizen_form/app_preferences.dart';
+import '../citizen_form/app_strings.dart';
 import '../citizen_form/document_catalogue.dart';
 import '../citizen_form/form_service.dart';
+import '../citizen_form/state_document_registry.dart';
 import 'scheme_service.dart';
 
 typedef Json = Map<String, dynamic>;
 
-String label(String key) {
-  const text = {
-    'home': ['Home', 'होम', 'मुख्यपृष्ठ', 'হোম', 'મુખ્ય પૃષ્ઠ', 'முகப்பு'],
-    'schemes': [
-      'Schemes',
-      'योजनाएँ',
-      'योजना',
-      'প্রকল্প',
-      'યોજનાઓ',
-      'திட்டங்கள்',
-    ],
-    'alerts': [
-      'Notifications',
-      'सूचनाएँ',
-      'सूचना',
-      'বিজ্ঞপ্তি',
-      'સૂચનાઓ',
-      'அறிவிப்புகள்',
-    ],
-    'profile': [
-      'Profile',
-      'प्रोफ़ाइल',
-      'प्रोफाइल',
-      'প্রোফাইল',
-      'પ્રોફાઇલ',
-      'சுயவிவரம்',
-    ],
-    'next': [
-      'Proceed to Next Step',
-      'आगे बढ़ें',
-      'पुढे जा',
-      'এগিয়ে যান',
-      'આગળ વધો',
-      'அடுத்து',
-    ],
-    'submit': [
-      'Save and see matches',
-      'सहेजें और योजनाएँ देखें',
-      'जतन करा व योजना पहा',
-      'সংরক্ষণ করে প্রকল্প দেখুন',
-      'સાચવો અને યોજનાઓ જુઓ',
-      'சேமித்து திட்டங்களைப் பார்க்கவும்',
-    ],
-    'draft': [
-      'Save draft',
-      'ड्राफ्ट सहेजें',
-      'मसुदा जतन करा',
-      'খসড়া সংরক্ষণ',
-      'ડ્રાફ્ટ સાચવો',
-      'வரைவைச் சேமி',
-    ],
-    'recheck': [
-      'Recheck answers',
-      'फिर जाँचें',
-      'पुन्हा तपासा',
-      'আবার যাচাই করুন',
-      'ફરી તપાસો',
-      'மீண்டும் சரிபார்',
-    ],
-    'review': [
-      'Review your answers',
-      'अपने उत्तर जाँचें',
-      'उत्तरे तपासा',
-      'উত্তর পর্যালোচনা',
-      'જવાબો તપાસો',
-      'பதில்களைச் சரிபார்',
-    ],
-    'self': [
-      'Self-reported readiness only.',
-      'यह आपकी दी हुई जानकारी है।',
-      'ही तुम्ही दिलेली माहिती आहे.',
-      'এটি আপনার দেওয়া তথ্য।',
-      'આ માહિતી તમે આપી છે.',
-      'இது நீங்கள் அளித்த தகவல்.',
-    ],
-    'why_yes': [
-      'All required checks passed.',
-      'सभी आवश्यक शर्तें पूरी हुईं।',
-      'सर्व आवश्यक अटी पूर्ण झाल्या.',
-      'সমস্ত প্রয়োজনীয় শর্ত পূরণ হয়েছে।',
-      'બધી જરૂરી શરતો પૂરી થઈ.',
-      'அனைத்து தேவைகளும் பூர்த்தியாகின.',
-    ],
-    'why_no': [
-      'A mandatory condition is unmet.',
-      'एक आवश्यक शर्त पूरी नहीं हुई।',
-      'एक अट पूर्ण झाली नाही.',
-      'একটি শর্ত পূরণ হয়নি।',
-      'એક જરૂરી શરત પૂરી થઈ નથી.',
-      'ஒரு நிபந்தனை பூர்த்தியாகவில்லை.',
-    ],
-    'why_more': [
-      'Some answers are missing.',
-      'कुछ उत्तर बाकी हैं।',
-      'काही उत्तरे बाकी आहेत.',
-      'কিছু উত্তর বাকি।',
-      'કેટલાક જવાબો બાકી છે.',
-      'சில பதில்கள் தேவை.',
-    ],
-    'eligible': [
-      'Likely eligible',
-      'संभावित पात्र',
-      'संभाव्य पात्र',
-      'সম্ভবত যোগ্য',
-      'સંભવિત પાત્ર',
-      'தகுதி இருக்கலாம்',
-    ],
-    'ineligible': [
-      'Conditions unmet',
-      'शर्तें पूरी नहीं हुईं',
-      'अटी पूर्ण नाहीत',
-      'শর্ত পূরণ হয়নি',
-      'શરતો પૂરી નથી',
-      'நிபந்தனைகள் பூர்த்தியாகவில்லை',
-    ],
-    'needs_more_information': [
-      'More information needed',
-      'अधिक जानकारी चाहिए',
-      'अधिक माहिती आवश्यक',
-      'আরও তথ্য দরকার',
-      'વધુ માહિતી જોઈએ',
-      'மேலும் தகவல் தேவை',
-    ],
-    'documents': [
-      'My Documents',
-      'मेरे दस्तावेज़',
-      'माझी कागदपत्रे',
-      'আমার নথি',
-      'મારા દસ્તાવેજો',
-      'என் ஆவணங்கள்',
-    ],
-    'guidance': [
-      'Guidance only. The issuing authority decides.',
-      'केवल मार्गदर्शन। अंतिम निर्णय संबंधित विभाग का है।',
-      'केवळ मार्गदर्शन. अंतिम निर्णय विभागाचा आहे.',
-      'শুধু নির্দেশনা। কর্তৃপক্ষ সিদ্ধান্ত নেবে।',
-      'માત્ર માર્ગદર્શન. અંતિમ નિર્ણય વિભાગનો છે.',
-      'வழிகாட்டல் மட்டுமே. துறை முடிவு செய்யும்.',
-    ],
-    'saved': [
-      'Saved Schemes',
-      'सहेजी गई योजनाएँ',
-      'जतन केलेल्या योजना',
-      'সংরক্ষিত প্রকল্প',
-      'સાચવેલી યોજનાઓ',
-      'சேமித்த திட்டங்கள்',
-    ],
-    'check': [
-      'My Eligibility',
-      'मेरी पात्रता',
-      'माझी पात्रता',
-      'আমার যোগ্যতা',
-      'મારી પાત્રતા',
-      'என் தகுதி',
-    ],
-    'source': [
-      'Official Evidence',
-      'आधिकारिक स्रोत',
-      'अधिकृत स्रोत',
-      'সরকারি উৎস',
-      'સત્તાવાર સ્ત્રોત',
-      'அதிகாரப்பூர்வ ஆதாரம்',
-    ],
-    'uncertain': [
-      'Reviewed evidence unavailable',
-      'समीक्षित प्रमाण उपलब्ध नहीं है',
-      'पुरावा उपलब्ध नाही',
-      'প্রমাণ পাওয়া যায়নি',
-      'પુરાવા ઉપલબ્ધ નથી',
-      'ஆதாரம் இல்லை',
-    ],
-    'reminders': [
-      'My Reminders & Milestones',
-      'अनुस्मारक',
-      'स्मरणपत्रे',
-      'অনুস্মারক',
-      'રિમાઇન્ડર',
-      'நினைவூட்டல்கள்',
-    ],
-    'submissions': [
-      'Submission History',
-      'आवेदन इतिहास',
-      'अर्ज इतिहास',
-      'আবেদনের ইতিহাস',
-      'અરજી ઇતિહાસ',
-      'விண்ணப்ப வரலாறு',
-    ],
-  };
-  final i = AppPreferences.supportedLanguages.indexOf(
-    AppPreferences.instance.currentLanguage,
-  );
-  return text[key]?[i < 0 ? 0 : i] ?? key;
-}
+String label(String key) => AppStrings.tr(key);
 
 /// Opens the restored modal bottom sheet for scheme details, document checklist,
 /// saved schemes, reminders, or personalized eligibility overview.
@@ -279,13 +88,16 @@ class _GuideState extends State<Guide> {
   final Json answers = {};
   final TextEditingController _questionController = TextEditingController();
   final TextEditingController _reminderController = TextEditingController();
-  bool busy = true, failed = false, asking = false;
+  bool busy = true, failed = false, asking = false, saving = false;
+  bool checklistFailed = false;
+  int _loadRequestId = 0;
 
   bool get officialListing =>
       details['verification_scope'] == 'official_listing';
   String get section => widget.section;
   String get id => widget.schemeKey ?? '';
   String get route => '/schemes/${Uri.encodeComponent(id)}';
+  String? get _profileState => profile['state']?.toString();
   List<String> get saved => List<String>.from(profile['saved_schemes'] ?? []);
   Map<String, dynamic> get statuses =>
       Map<String, dynamic>.from(profile['recorded_status'] ?? {});
@@ -319,6 +131,20 @@ class _GuideState extends State<Guide> {
   }
 
   @override
+  void didUpdateWidget(covariant Guide oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.section != widget.section ||
+        oldWidget.schemeKey != widget.schemeKey) {
+      data = {};
+      details = {};
+      reply = {};
+      rulesMetadata = null;
+      submissions = const [];
+      load();
+    }
+  }
+
+  @override
   void dispose() {
     _questionController.dispose();
     _reminderController.dispose();
@@ -326,16 +152,20 @@ class _GuideState extends State<Guide> {
   }
 
   Future<void> load() async {
+    final reqId = ++_loadRequestId;
     setState(() {
       busy = true;
       failed = false;
+      checklistFailed = false;
     });
     try {
       profile = await FormService.request('/profile');
+      if (!mounted || reqId != _loadRequestId) return;
       if (id.isNotEmpty) {
         reply = {};
         rulesMetadata = null;
         details = await FormService.request(route);
+        if (!mounted || reqId != _loadRequestId) return;
         if (officialListing) {
           data = {};
         } else {
@@ -343,12 +173,22 @@ class _GuideState extends State<Guide> {
             '/eligibility/check',
             post: {'scheme_key': id, 'answers': answers},
           );
+          if (!mounted || reqId != _loadRequestId) return;
           rulesMetadata = await SchemeService.instance.fetchSchemeRules(id);
         }
       } else if (section == 'submissions') {
         submissions = await FormService.instance.fetchSubmissions(limit: 15);
       } else if (section == 'documents') {
-        data = await FormService.request('/documents/checklist');
+        try {
+          data = await FormService.request('/documents/checklist');
+        } catch (_) {
+          // Keep saved citizen documents & catalogue accessible even if
+          // scheme checklist endpoint fails (Bug 8H).
+          if (mounted && reqId == _loadRequestId) {
+            data = {'documents': const []};
+            checklistFailed = true;
+          }
+        }
       } else if (section == 'check') {
         data = await FormService.request(
           '/eligibility/recommendations',
@@ -375,12 +215,16 @@ class _GuideState extends State<Guide> {
         data = await FormService.request('/upcoming-milestones');
       }
     } catch (_) {
-      failed = true;
+      if (mounted && reqId == _loadRequestId) {
+        failed = true;
+      }
     }
-    if (mounted) setState(() => busy = false);
+    if (mounted && reqId == _loadRequestId) setState(() => busy = false);
   }
 
   Future<void> save(Json changes) async {
+    if (saving) return;
+    saving = true;
     final payload = Map<String, dynamic>.from(changes);
     if (payload.containsKey('documents') &&
         profile['draft'] is Map &&
@@ -391,15 +235,19 @@ class _GuideState extends State<Guide> {
       };
     }
     setState(() => busy = true);
-    final result = await FormService.instance.updateProfile(payload);
-    if (!mounted) return;
-    if (result == null) {
-      setState(() => busy = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Changes could not be saved.')),
-      );
-    } else {
-      await load();
+    try {
+      final result = await FormService.instance.updateProfile(payload);
+      if (!mounted) return;
+      if (result == null) {
+        setState(() => busy = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Changes could not be saved.')),
+        );
+      } else {
+        await load();
+      }
+    } finally {
+      saving = false;
     }
   }
 
@@ -664,8 +512,11 @@ class _GuideState extends State<Guide> {
         runSpacing: 6,
         children: [
           if (officialListing)
-            _pill('Official listing', const Color(0xFFEFF4FF), const Color(0xFF243580),
+            _pill(AppStrings.tr('official_listing'), const Color(0xFFEFF4FF), const Color(0xFF243580),
                 icon: Icons.verified_outlined)
+          else if (statusStr == 'eligible' && data['is_application_open'] == false)
+            _pill(AppStrings.tr('application_closed'), _redBg, _red,
+                icon: Icons.event_busy_rounded)
           else if (statusStr.isNotEmpty)
             _pill(label(statusStr), statusBg, statusFg),
           if (levelText.isNotEmpty)
@@ -758,7 +609,7 @@ class _GuideState extends State<Guide> {
             ),
             onPressed: () => save({
               'saved_schemes': saved.contains(id)
-                  ? (saved..remove(id))
+                  ? saved.where((k) => k != id).toList()
                   : [...saved, id],
             }),
           ),
@@ -1458,11 +1309,23 @@ class _GuideState extends State<Guide> {
             ],
 
           // Documents Readiness Checklist
-          heading(label('documents'), icon: Icons.description_outlined),
+          Row(
+            children: [
+              Expanded(child: heading(label('documents'), icon: Icons.description_outlined)),
+              TextButton.icon(
+                onPressed: () async {
+                  await openGuide(context, 'documents');
+                  if (mounted) load();
+                },
+                icon: const Icon(Icons.edit_outlined, size: 15),
+                label: const Text('Edit in My Documents', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
-              label('self'),
+              '${label('self')} Declared documents are reused across all schemes automatically. Your eligibility is checked independently of unchecked documents.',
               style: const TextStyle(
                 fontFamily: 'Plus Jakarta Sans',
                 fontSize: 12,
@@ -1677,11 +1540,19 @@ class _GuideState extends State<Guide> {
   Widget document(dynamic doc) {
     final name = doc['name'] as String;
     final rawHave = List<String>.from(profile['documents'] ?? []);
-    final have = DocumentCatalog.normalizeList(rawHave);
-    final isChecked = DocumentCatalog.containsDocument(have, name);
-    final catalogMeta = DocumentCatalog.findItem(name);
+    final have = DocumentCatalog.normalizeList(rawHave, stateName: _profileState);
+    final isChecked = DocumentCatalog.containsDocument(
+      have,
+      name,
+      stateName: _profileState,
+    );
+    final catalogMeta = DocumentCatalog.findItem(name, stateName: _profileState);
     final guidanceUrl = doc['guidance_url'] ?? catalogMeta?.guidanceUrl;
+    final statusHint = isChecked
+        ? 'You have already declared this document (reused across schemes).'
+        : 'This document may be required when applying. Your eligibility can still be checked using your available information.';
     final sub = [
+      statusHint,
       if (doc['required_at_application'] == true) 'Needed at application',
       if (doc['description'] != null && doc['description'] != name)
         doc['description'],
@@ -1714,24 +1585,31 @@ class _GuideState extends State<Guide> {
                 ),
               ),
               value: isChecked,
-              subtitle: sub.isNotEmpty
-                  ? Text(
-                      sub,
-                      style: const TextStyle(
-                        fontFamily: 'Plus Jakarta Sans',
-                        fontSize: 11.5,
-                        color: _muted,
-                      ),
-                    )
-                  : null,
+              subtitle: Text(
+                sub,
+                style: const TextStyle(
+                  fontFamily: 'Plus Jakarta Sans',
+                  fontSize: 11.5,
+                  color: _muted,
+                ),
+              ),
               onChanged: (v) => save({
                 'documents': v == true
-                    ? DocumentCatalog.normalizeList([...have, name])
+                    ? DocumentCatalog.normalizeList(
+                        [...have, name],
+                        stateName: _profileState,
+                      )
                     : have
                         .where(
                           (d) =>
-                              DocumentCatalog.canonicalName(d).toLowerCase() !=
-                              DocumentCatalog.canonicalName(name).toLowerCase(),
+                              DocumentCatalog.canonicalName(
+                                d,
+                                stateName: _profileState,
+                              ).toLowerCase() !=
+                              DocumentCatalog.canonicalName(
+                                name,
+                                stateName: _profileState,
+                              ).toLowerCase(),
                         )
                         .toList(),
               }),
@@ -1750,19 +1628,24 @@ class _GuideState extends State<Guide> {
   List<Widget> content() {
     if (id.isNotEmpty) return detail();
     if (section == 'documents') {
+      final stateName = _profileState;
+      final stateConfig = StateDocumentRegistry.configForState(stateName);
       final availableDocs = DocumentCatalog.normalizeList(
         profile['documents'] as List? ?? const [],
+        stateName: stateName,
       );
       final relevantDocs = (data['documents'] as List?) ?? const [];
       final occupation = profile['occupation']?.toString() ?? '';
       final groups = DocumentCatalog.buildFormGroups(
         occupation: occupation,
+        stateName: stateName,
         previewSuggestions: const [],
         savedDocuments: availableDocs,
       );
+      final stateGroup = groups.where((g) => g.id == 'state_specific').toList();
       final undeclaredGroups = <DocumentCategoryGroup>[
         for (final g in groups)
-          if (g.id != 'additional')
+          if (g.id != 'additional' && g.id != 'state_specific')
             DocumentCategoryGroup(
               id: g.id,
               title: g.title,
@@ -1770,8 +1653,11 @@ class _GuideState extends State<Guide> {
               icon: g.icon,
               items: g.items
                   .where(
-                    (it) =>
-                        !DocumentCatalog.containsDocument(availableDocs, it.name),
+                    (it) => !DocumentCatalog.containsDocument(
+                      availableDocs,
+                      it.name,
+                      stateName: stateName,
+                    ),
                   )
                   .toList(),
             ),
@@ -1785,7 +1671,7 @@ class _GuideState extends State<Guide> {
               SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'Self-reported only. Selecting a document records your possession and never verifies documents or establishes eligibility.',
+                  'Self-reported readiness only. Selecting a document saves your declaration across all schemes and never verifies documents or establishes eligibility.',
                   style: TextStyle(
                     fontFamily: 'Plus Jakarta Sans',
                     fontSize: 12.5,
@@ -1802,7 +1688,7 @@ class _GuideState extends State<Guide> {
 
         // 1. My Available Documents (independent of matching schemes)
         heading(
-          'My Available Documents (${availableDocs.length})',
+          '${AppStrings.tr('my_available_docs')} (${availableDocs.length})',
           icon: Icons.check_circle_outline_rounded,
         ),
         if (availableDocs.isEmpty)
@@ -1816,7 +1702,10 @@ class _GuideState extends State<Guide> {
           for (final docName in availableDocs)
             Builder(
               builder: (_) {
-                final meta = DocumentCatalog.findItem(docName);
+                final meta = DocumentCatalog.findItem(
+                  docName,
+                  stateName: stateName,
+                );
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 8),
                   child: _sectionBox(
@@ -1844,14 +1733,14 @@ class _GuideState extends State<Guide> {
                                       color: _ink,
                                     ),
                                   ),
-                                  if (meta != null)
-                                    Text(
-                                      meta.description,
-                                      style: const TextStyle(
-                                        fontSize: 11.5,
-                                        color: _muted,
-                                      ),
+                                  Text(
+                                    meta?.description ??
+                                        'You have already declared this document.',
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      color: _muted,
                                     ),
+                                  ),
                                 ],
                               ),
                             ),
@@ -1866,10 +1755,14 @@ class _GuideState extends State<Guide> {
                                 'documents': availableDocs
                                     .where(
                                       (d) =>
-                                          DocumentCatalog.canonicalName(d)
-                                              .toLowerCase() !=
-                                          DocumentCatalog.canonicalName(docName)
-                                              .toLowerCase(),
+                                          DocumentCatalog.canonicalName(
+                                            d,
+                                            stateName: stateName,
+                                          ).toLowerCase() !=
+                                          DocumentCatalog.canonicalName(
+                                            docName,
+                                            stateName: stateName,
+                                          ).toLowerCase(),
                                     )
                                     .toList(),
                               }),
@@ -1887,25 +1780,120 @@ class _GuideState extends State<Guide> {
               },
             ),
 
-        // 2. Documents Required for Relevant Schemes
+        // 2. Relevant State-Specific Documents
+        if (stateConfig != null) ...[
+          heading(
+            'State-Specific Documents (${stateConfig.stateName})',
+            icon: Icons.location_on_outlined,
+          ),
+          _sectionBox(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  stateConfig.guidanceNote,
+                  style: const TextStyle(fontSize: 12, color: _muted),
+                ),
+                if (stateGroup.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  for (final item in stateGroup.first.items) ...[
+                    Builder(
+                      builder: (_) {
+                        final hasDoc = DocumentCatalog.containsDocument(
+                          availableDocs,
+                          item.name,
+                          stateName: stateName,
+                        );
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            item.icon,
+                            color: hasDoc ? _green : _indigo,
+                            size: 20,
+                          ),
+                          title: Text(
+                            item.name,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: _ink,
+                            ),
+                          ),
+                          subtitle: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                item.description,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  color: _muted,
+                                ),
+                              ),
+                              if (item.guidanceUrl != null)
+                                link('Official state guidance', item.guidanceUrl),
+                            ],
+                          ),
+                          trailing: hasDoc
+                              ? const Icon(Icons.check_circle_rounded, color: _green)
+                              : OutlinedButton(
+                                  onPressed: () => save({
+                                    'documents': DocumentCatalog.normalizeList(
+                                      [...availableDocs, item.name],
+                                      stateName: stateName,
+                                    ),
+                                  }),
+                                  child: const Text('Declare', style: TextStyle(fontSize: 11.5)),
+                                ),
+                        );
+                      },
+                    ),
+                  ],
+                ],
+              ],
+            ),
+          ),
+        ],
+
+        // 3. Documents Required for Relevant Schemes (with independent failure/retry handling - Bug 8H)
         heading(
-          'Documents Required for Relevant Schemes',
+          AppStrings.tr('docs_required_schemes'),
           icon: Icons.fact_check_outlined,
         ),
-        if (relevantDocs.isEmpty)
+        if (checklistFailed)
+          _sectionBox(
+            Row(
+              children: [
+                const Icon(Icons.cloud_off_rounded, color: _red, size: 20),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Text(
+                    'Could not load scheme-specific requirements. Your saved documents remain available above.',
+                    style: TextStyle(fontSize: 12.5, color: Color(0xFF991B1B)),
+                  ),
+                ),
+                TextButton(
+                  onPressed: load,
+                  child: Text(AppStrings.tr('retry')),
+                ),
+              ],
+            ),
+            bg: _redBg,
+            border: const Color(0xFFFCA5A5),
+          )
+        else if (relevantDocs.isEmpty)
           _sectionBox(
             const Text(
-              'No specific reviewed scheme requirements matched this profile yet.',
+              'No specific reviewed scheme requirements matched this profile yet. Your eligibility can still be checked using your available information.',
               style: TextStyle(fontSize: 13, color: _muted),
             ),
           )
         else
           for (final doc in relevantDocs) document(doc),
 
-        // 3. Documents Not Yet Declared (Full Catalog & Official Guidance)
+        // 4. Documents Not Yet Declared (Full Catalog & Official Guidance)
         if (undeclaredGroups.isNotEmpty) ...[
           heading(
-            'Documents Not Yet Declared',
+            AppStrings.tr('docs_not_declared'),
             icon: Icons.playlist_add_outlined,
           ),
           for (final group in undeclaredGroups)
@@ -1968,10 +1956,10 @@ class _GuideState extends State<Guide> {
                             ),
                           ),
                           onPressed: () => save({
-                            'documents': DocumentCatalog.normalizeList([
-                              ...availableDocs,
-                              item.name,
-                            ]),
+                            'documents': DocumentCatalog.normalizeList(
+                              [...availableDocs, item.name],
+                              stateName: stateName,
+                            ),
                           }),
                           icon: const Icon(Icons.add_rounded, size: 15),
                           label: const Text('Declare', style: TextStyle(fontSize: 11.5)),
@@ -2130,6 +2118,13 @@ class _GuideState extends State<Guide> {
     if (section == 'reminders') {
       final dates = Map<String, dynamic>.from(profile['reminder_dates'] ?? {});
       return [
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Text(
+            AppStrings.tr('no_push_note'),
+            style: const TextStyle(fontSize: 12, color: _soft),
+          ),
+        ),
         Material(
           color: _slateSurface,
           shape: RoundedRectangleBorder(
@@ -2189,7 +2184,7 @@ class _GuideState extends State<Guide> {
             ),
           ),
           const SizedBox(height: 14),
-          for (final event in data['milestones'])
+          for (final event in (data['milestones'] as List?) ?? const [])
             Padding(
               padding: const EdgeInsets.only(bottom: 10),
               child: Material(
