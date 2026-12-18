@@ -23,7 +23,7 @@ class FormData(BaseModel):
     tehsil: Optional[str] = Field(default=None, max_length=100)
     area_type: Optional[str] = Field(default=None, max_length=50) # rural / urban / peri_urban
     domicile_status: Optional[str] = Field(default=None, max_length=50) # yes / in_progress / no
-    local_residence_outside: Optional[bool] = Field(default=False)
+    local_residence_outside: Optional[bool] = Field(default=None)
     family_id: Optional[str] = Field(default=None, max_length=50)
 
     # Step 3: Occupation & Study
@@ -41,7 +41,7 @@ class FormData(BaseModel):
     income_certificate_status: Optional[str] = Field(default=None, max_length=100)
 
     # Step 5: Documents
-    documents: Optional[list[str]] = Field(default=[])
+    documents: Optional[list[str]] = Field(default=None)
 
     household_size: Optional[int] = Field(None, ge=1)
     # Legacy fields
@@ -51,7 +51,7 @@ class FormData(BaseModel):
     twelfth_board: Optional[str] = Field(default=None, max_length=100)
     twelfth_marks: Optional[str] = Field(default=None, max_length=50)
     twelfth_stream: Optional[str] = Field(default=None, max_length=100)
-    language: Optional[str] = Field(default="EN", max_length=20)
+    language: Optional[str] = Field(default=None, max_length=20)
 
     # Legacy / optional fields for backward compatibility
     name: Optional[str] = Field(default=None, max_length=100)
@@ -62,10 +62,19 @@ class FormData(BaseModel):
 
 
 def save_form(data: FormData) -> dict:
-    document = data.model_dump(exclude_none=True)
+    # Include only fields explicitly supplied by caller so omitted defaults
+    # never overwrite existing profile values or turn untouched fields to False.
+    provided = data.model_dump(include=set(data.model_fields_set), exclude_none=True)
+    explicit_nulls = [
+        k for k in data.model_fields_set
+        if k not in ("email", "clerk_user_id") and getattr(data, k) is None
+    ]
+    document = dict(provided)
 
-    if document.get("email"):
-        document["email"] = document["email"].strip().lower()
+    if data.email:
+        document["email"] = data.email.strip().lower()
+    if data.clerk_user_id:
+        document["clerk_user_id"] = data.clerk_user_id
 
     now = datetime.now(timezone.utc)
     document["updated_at"] = now
@@ -90,8 +99,6 @@ def save_form(data: FormData) -> dict:
     if profile_filter:
         existing_profile = profiles_collection.find_one(profile_filter)
         if existing_profile:
-            # Compare incoming form fields against existing profile fields to detect real edits
-            # Ignore volatile/metadata fields like updated_at, created_at, _id, etc.
             ignored_fields = {
                 "_id",
                 "created_at",
@@ -101,34 +108,47 @@ def save_form(data: FormData) -> dict:
                 "submission_type",
                 "submitted_at",
                 "source",
+                "draft",
             }
             has_changes = False
             for k, v in document.items():
                 if k in ignored_fields:
                     continue
                 exist_val = existing_profile.get(k)
-                # Normalize types for comparison (e.g. lists, strings)
-                if isinstance(v, list) and isinstance(exist_val, list):
+                if isinstance(v, bool) or isinstance(exist_val, bool):
+                    if v is not exist_val and v != exist_val:
+                        has_changes = True
+                        break
+                elif isinstance(v, list) and isinstance(exist_val, list):
                     if sorted([str(x) for x in v]) != sorted([str(x) for x in exist_val]):
                         has_changes = True
                         break
                 elif str(v or "").strip() != str(exist_val or "").strip():
                     has_changes = True
                     break
+            if not has_changes and any(k in existing_profile for k in explicit_nulls):
+                has_changes = True
         else:
             existing_profile = {}
+            document.setdefault("documents", [])
 
         merged_profile = {**existing_profile, **document}
+        for k in explicit_nulls:
+            merged_profile.pop(k, None)
         pct, missing = calculate_profile_completion(merged_profile)
         document["profile_completion_percentage"] = pct
         document["missing_core_fields"] = missing
 
+        update_ops: dict = {
+            "$set": document,
+            "$setOnInsert": {"created_at": now},
+        }
+        if explicit_nulls:
+            update_ops["$unset"] = {k: "" for k in explicit_nulls}
+
         prof_result = profiles_collection.update_one(
             profile_filter,
-            {
-                "$set": document,
-                "$setOnInsert": {"created_at": now},
-            },
+            update_ops,
             upsert=True,
         )
         profile_id = str(prof_result.upserted_id) if prof_result.upserted_id else (
