@@ -147,7 +147,8 @@ void main() {
             lastSubmitPayload!['income_certificate_status'],
             'Application Pending',
           );
-          expect(lastSubmitPayload!.containsKey('local_residence_outside'), isFalse);
+          expect(lastSubmitPayload!.containsKey('local_residence_outside'), isTrue);
+          expect(lastSubmitPayload!['local_residence_outside'], isNull);
 
           // ── Session 3: Reload & edit submitted profile ──
           await tester.pumpWidget(
@@ -418,8 +419,22 @@ void main() {
     ]);
     expect(normalized, equals(['Aadhaar Card', 'PAN Card', 'State Artisan Pass']));
     expect(
-      DocumentCatalog.containsDocument(normalized, 'Aadhaar'),
+      DocumentCatalog.containsDocument(normalized, 'Aadhaar Card (UIDAI)'),
       isTrue,
+    );
+    // Bug 8C: generic savings/Jan Dhan account is NOT equivalent to Aadhaar-linked Bank Account
+    expect(
+      DocumentCatalog.canonicalName(
+        'Savings bank account or Jan Dhan account details with IFSC',
+      ),
+      equals('Savings bank account or Jan Dhan account details with IFSC'),
+    );
+    expect(
+      DocumentCatalog.containsDocument(
+        const ['Aadhaar-linked Bank Account'],
+        'Savings bank account or Jan Dhan account details with IFSC',
+      ),
+      isFalse,
     );
   });
 }
