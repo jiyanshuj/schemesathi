@@ -133,6 +133,12 @@ class InMemoryCollection:
         cur.pop(parts[-1], None)
 
     def _apply_ops(self, doc: dict, ops: dict, is_insert: bool):
+        set_keys = set(ops.get("$set", {}))
+        unset_keys = set(ops.get("$unset", {}))
+        for sk in set_keys:
+            for uk in unset_keys:
+                if sk == uk or sk.startswith(uk + ".") or uk.startswith(sk + "."):
+                    raise ValueError(f"MongoDB WriteError conflict at path '{sk}' vs '{uk}'")
         if is_insert:
             for k, v in ops.get("$setOnInsert", {}).items():
                 self._set_nested(doc, k, deepcopy(v))
@@ -428,3 +434,314 @@ def test_nullable_form_explicit_unset_cors_and_persistent_read_notifications(mon
 
     # 5. Household size < 1 rejected cleanly with 422
     assert client.put("/profiles/me", headers=headers, json={"household_size": 0}).status_code == 422
+
+
+def test_real_mongodb_nullable_form_clear_all_zero_false_and_duplicate_submit():
+    """Executes directly against conftest's isolated real MongoDB test database (zero Atlas mutation)."""
+    uid = "mongo_test_" + uuid4().hex
+    email = f"{uid}@example.org"
+
+    # Explicit None for BOTH household_size and documents on brand-new insert -> zero $set/$unset conflict
+    res1 = form_mod.save_form(form_mod.FormData(
+        clerk_user_id=uid,
+        email=email,
+        full_name="Test Citizen",
+        household_size=None,
+        documents=None,
+        local_residence_outside=False,
+        annual_income="0",
+    ))
+    assert res1["has_changes"] is True
+    saved = ups.UserProfileService.get_profile(clerk_user_id=uid)
+    assert saved is not None
+    assert "household_size" not in saved
+    assert saved["local_residence_outside"] is False
+    assert saved["annual_income"] == "0"
+
+    # Identical resubmission MUST NOT produce duplicate form_submissions audit logs
+    res_dup = form_mod.save_form(form_mod.FormData(
+        clerk_user_id=uid,
+        email=email,
+        full_name="Test Citizen",
+        household_size=None,
+        documents=None,
+        local_residence_outside=False,
+        annual_income="0",
+    ))
+    assert res_dup["has_changes"] is False
+    assert res_dup["audit_id"] is None
+
+    # Set household_size=4 & documents=['Aadhaar Card'], then explicitly clear both & verify Clear All = []
+    form_mod.save_form(form_mod.FormData(
+        clerk_user_id=uid,
+        email=email,
+        full_name="Test Citizen",
+        household_size=4,
+        documents=["Aadhaar Card"],
+    ))
+    form_mod.save_form(form_mod.FormData(
+        clerk_user_id=uid,
+        email=email,
+        full_name="Test Citizen",
+        household_size=None,
+        documents=[],
+    ))
+    after_clear = ups.UserProfileService.get_profile(clerk_user_id=uid)
+    assert "household_size" not in after_clear
+    assert after_clear["documents"] == []
+
+    # Partial update with documents=None on real MongoDB does not conflict
+    upd = ups.UserProfileService.update_profile(ups.CitizenProfileUpdatePayload(
+        clerk_user_id=uid,
+        documents=None,
+        annual_income=0,
+    ))
+    assert "documents" not in upd
+    assert upd["annual_income"] == 0
+
+
+def test_consent_withdrawal_masks_eligibility_checklist_milestones_and_notifications(monkeypatch):
+    fake_profiles = InMemoryCollection()
+    fake_submissions = InMemoryCollection()
+    fake_schemes = InMemoryCollection()
+
+    monkeypatch.setattr(ups, "profiles_collection", fake_profiles)
+    monkeypatch.setattr(ups, "legacy_form_collection", fake_submissions)
+    monkeypatch.setattr(form_mod, "collection", fake_submissions)
+    monkeypatch.setattr(main, "form_collection", fake_submissions)
+    monkeypatch.setattr(main, "schemes_collection", fake_schemes)
+
+    quote = "Applicants belong to SC category with minimum 40% disability."
+    fake_schemes.docs.append({
+        "scheme_key": "sc_divyang_support",
+        "name": "SC Divyang Support Scheme",
+        "state": "All India",
+        "published": True,
+        "approval_status": "approved",
+        "is_active": True,
+        "published_at": datetime.now(timezone.utc) - timedelta(days=2),
+        "content_hash": "h_sc",
+        "data": {"title": "SC Divyang Support Scheme", "level": "Central", "categories": ["Social welfare"]},
+        "structured_rules": {
+            "scheme_key": "sc_divyang_support",
+            "rule_version": 1,
+            "approval_status": "approved",
+            "application_end_date": (date.today() + timedelta(days=15)).isoformat(),
+            "root_group": {
+                "operator": "AND",
+                "conditions": [
+                    {
+                        "rule_id": "r_cat",
+                        "condition_type": "category",
+                        "field_name": "social_category",
+                        "description": "SC category",
+                        "allowed_values": ["SC"],
+                        "is_mandatory": True,
+                        "is_clear": True,
+                    },
+                    {
+                        "rule_id": "r_pwd",
+                        "condition_type": "disability",
+                        "field_name": "pwd_status",
+                        "description": "Minimum 40% disability",
+                        "min_value": 40.0,
+                        "is_mandatory": True,
+                        "is_clear": True,
+                    },
+                ],
+            },
+            "required_documents": [{"doc_name": "Caste Certificate", "mandatory_at_application": True}],
+        },
+        "citations": [{
+            "scheme_key": "sc_divyang_support",
+            "rule_version": 1,
+            "state": "All India",
+            "content_hash": "h_sc",
+            "page_hash": "ph_sc",
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "url": "https://socialjustice.gov.in/scheme",
+            "title": "MSJE Notice",
+            "authority": "MSJE",
+            "reference": "S-1",
+            "section": "1",
+            "quote": quote,
+            "rule_ids": ["r_cat", "r_pwd"],
+            "documents": ["Caste Certificate"],
+            "valid_until": (date.today() + timedelta(days=30)).isoformat(),
+        }],
+    })
+
+    client = TestClient(main.app)
+    headers = {"X-Guest-Token": uuid4().hex + uuid4().hex}
+    assert client.post("/submit", headers=headers, json={
+        "full_name": "Ravi",
+        "state": "Madhya Pradesh",
+        "social_category": "SC",
+        "pwd_status": "Yes",
+    }).status_code == 200
+    assert client.put("/profiles/me", headers=headers, json={
+        "disability_percentage": 60.0,
+        "reminders_enabled": True,
+        "scheme_answers": {"profile:sensitive_consent": True},
+    }).status_code == 200
+
+    # With consent=True -> eligible!
+    check_on = client.post("/eligibility/check", headers=headers, json={"scheme_key": "sc_divyang_support"}).json()
+    assert check_on["status"] == "eligible"
+
+    # Simulate stale DB fields remaining while consent is explicitly withdrawn (interrupted partial sync or PUT)
+    fake_profiles.docs[0]["scheme_answers"]["profile:sensitive_consent"] = False
+    fake_profiles.docs[0]["social_category"] = "SC"
+    fake_profiles.docs[0]["pwd_status"] = "Yes"
+    fake_profiles.docs[0]["disability_percentage"] = 60.0
+    fake_profiles.docs[0]["draft"] = {"social_category": "SC", "pwd_status": "Yes"}
+
+    prof_after = client.get("/profile", headers=headers).json()
+    assert "social_category" not in prof_after
+    assert "disability_percentage" not in prof_after
+    assert "social_category" not in (prof_after.get("draft") or {})
+
+    eng_prof = ups.UserProfileService.to_engine_profile(fake_profiles.docs[0])
+    assert eng_prof.social_category is None
+    assert eng_prof.pwd_status is None
+    assert eng_prof.disability_percentage is None
+
+    check_off = client.post("/eligibility/check", headers=headers, json={"scheme_key": "sc_divyang_support"}).json()
+    assert check_off["status"] == "needs_more_information"
+    assert not check_off["passed_conditions"]
+    recs_off = client.post("/eligibility/recommendations", headers=headers, json={"state": "All States"}).json()
+    assert recs_off["summary"]["eligible_count"] == 0
+    assert client.get("/documents/checklist", headers=headers).json()["documents"]
+
+
+def test_income_payload_rejects_bool_negative_and_malformed_commas():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ups.CitizenProfileUpdatePayload(annual_income=True)
+    with pytest.raises(ValidationError):
+        ups.CitizenProfileUpdatePayload(annual_income=False)
+    with pytest.raises(ValidationError):
+        ups.CitizenProfileUpdatePayload(annual_income="1,2,3")
+    with pytest.raises(ValidationError):
+        ups.CitizenProfileUpdatePayload(annual_income=-500)
+
+    # Zero & formatted Indian currency stay valid
+    p_zero = ups.CitizenProfileUpdatePayload(annual_income=0)
+    assert p_zero.annual_income == 0
+    p_in = ups.CitizenProfileUpdatePayload(annual_income="₹2,50,000")
+    assert ee.CitizenProfile(annual_income=p_in.annual_income).get_parsed_income() == 250000.0
+    assert ee.CitizenProfile(annual_income="₹1,00,000 - ₹2,50,000").get_parsed_income() is None
+    assert ee.CitizenProfile(annual_income="1,2,3").get_parsed_income() is None
+
+
+def test_strict_exclusive_bounds_education_farmer_and_extractor():
+    eng = ee.EligibilityEngine()
+
+    # 1. Strict below 35 vs inclusive up to 35; strict above 18 vs at least 18
+    strict_age = ee.StructuredRuleExtractor.extract_from_scheme(
+        scheme_key="youth_strict",
+        name="Youth Grant",
+        state="All India",
+        raw_eligibility="Applicants above 18 years and below 35 years.",
+        raw_documents="",
+    )
+    age_rule = next(c for c in strict_age.root_group.conditions if c.condition_type == ee.ConditionType.AGE)
+    assert age_rule.min_exclusive is True and age_rule.max_exclusive is True
+    assert eng._evaluate_criterion(age_rule, ee.CitizenProfile(age=18))[0] == ee.EvaluationStatus.INELIGIBLE
+    assert eng._evaluate_criterion(age_rule, ee.CitizenProfile(age=35))[0] == ee.EvaluationStatus.INELIGIBLE
+    assert eng._evaluate_criterion(age_rule, ee.CitizenProfile(age=19))[0] == ee.EvaluationStatus.ELIGIBLE
+    assert eng._evaluate_criterion(age_rule, ee.CitizenProfile(age=34))[0] == ee.EvaluationStatus.ELIGIBLE
+
+    # 2. Education checks both education_course and study_level, keeping 'other' ambiguous
+    edu_rule = ee.Criterion(
+        rule_id="r_edu",
+        condition_type=ee.ConditionType.EDUCATION,
+        field_name="education_course",
+        description="Undergraduate student",
+        allowed_values=["Undergraduate"],
+    )
+    assert eng._evaluate_criterion(edu_rule, ee.CitizenProfile(study_level="Undergraduate", education_course="B.Tech"))[0] == ee.EvaluationStatus.ELIGIBLE
+    assert eng._evaluate_criterion(edu_rule, ee.CitizenProfile(study_level="Other"))[0] == ee.EvaluationStatus.NEEDS_MORE_INFORMATION
+
+    # 3. Farmer land ownership is NEVER assumed when absent
+    land_rule = ee.Criterion(
+        rule_id="r_land",
+        condition_type=ee.ConditionType.CUSTOM,
+        field_name="farmer_land_status",
+        description="Landowner farmer",
+        allowed_values=["Own Agricultural Land"],
+    )
+    assert eng._evaluate_criterion(land_rule, ee.CitizenProfile(occupation="Farmer"))[0] == ee.EvaluationStatus.NEEDS_MORE_INFORMATION
+
+
+def test_local_ai_intent_abstention_scheme_isolation_and_versioned_cache():
+    evidence.clear_evidence_cache()
+    farmer_quotes = [
+        {
+            "scheme_key": "pm_kisan",
+            "rule_version": 1,
+            "title": "PM-KISAN",
+            "section": "Benefits & Farmers",
+            "quote": "Eligible farmer households receive Rs 6,000 per year assistance for agriculture.",
+            "authority": "MoA",
+            "reference": "PMK-1",
+            "url": "https://pmkisan.gov.in/",
+            "retrieved_at": "2026-12-18",
+        }
+    ]
+    # Reproduced bug fix: "What is the deadline for farmers?" MUST abstain instead of returning benefits!
+    dl_res = evidence.answer("What is the deadline for farmers?", farmer_quotes, scheme_key="pm_kisan", rule_version=1)
+    assert dl_res["mode"] == "unavailable" and dl_res["answer"] is None and dl_res["intent"] == "deadline"
+
+    # Cross-scheme isolation rejects passages belonging to a different scheme_key
+    wrong = evidence.answer("How much aid do farmers get?", farmer_quotes, scheme_key="other_scheme", rule_version=1)
+    assert wrong["mode"] == "unavailable" and wrong["answer"] is None
+
+    # Rule-version cache updates cleanly when rule_version increments
+    v1 = evidence.answer("How much aid do farmers get?", farmer_quotes, scheme_key="pm_kisan", rule_version=1)
+    assert v1["answer"] == farmer_quotes[0]["quote"]
+    updated_quotes = [{**farmer_quotes[0], "rule_version": 2, "quote": "Eligible farmer households receive Rs 8,000 per year assistance."}]
+    v2 = evidence.answer("How much aid do farmers get?", updated_quotes, scheme_key="pm_kisan", rule_version=2)
+    assert "8,000" in (v2["answer"] or "")
+
+
+def test_candidate_rules_batch_and_ai_eval_suite():
+    import json
+    from pathlib import Path
+    import eval_local_ai
+
+    batch_path = Path(__file__).with_name("candidate_rules_batch.json")
+    candidates = json.loads(batch_path.read_text(encoding="utf-8"))
+    assert len(candidates) >= 10
+    eng = ee.EligibilityEngine()
+
+    states_seen = set()
+    for entry in candidates:
+        assert entry["approval_status"] == "pending_review"
+        assert entry["review_status"] == "pending_human_review"
+        assert evidence.official(entry["source_url"])
+        states_seen.add(entry["state"])
+
+        rules = ee.StructuredSchemeRules.model_validate(entry["structured_rules"])
+        assert rules.approval_status == ee.ApprovalStatus.PENDING_REVIEW
+        assert rules.rule_version == 1
+
+        passages = [evidence.Passage.model_validate(p) for p in entry["evidence"]]
+        evidence.validate_coverage(rules, passages)
+
+        # Temporarily approve in memory ONLY to exercise deterministic boundary cases
+        approved_rules = rules.model_copy(update={"approval_status": ee.ApprovalStatus.APPROVED})
+        for case in entry["boundary_tests"]:
+            res = eng.evaluate(approved_rules, ee.CitizenProfile(**case["profile"]))
+            assert res.status.value == case["expected_status"], (
+                f"{entry['scheme_key']} boundary failed: {case['note']}"
+            )
+
+    assert {"Central", "Madhya Pradesh", "Rajasthan"}.issubset(states_seen)
+
+    report = eval_local_ai.run_evaluation()
+    assert report["total_cases"] >= 60
+    assert report["improved"]["overall_accuracy"] >= 0.90
+    assert report["improved"]["abstention_rate"] >= 0.90
+    assert report["improved"]["overall_accuracy"] > report["baseline"]["overall_accuracy"]

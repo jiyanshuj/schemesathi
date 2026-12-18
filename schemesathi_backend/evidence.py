@@ -1,8 +1,10 @@
 """Review snapshots. Retrieval uses only the published scheme's own passages."""
 import hashlib
 import io
+import json
 import os
 import re
+from collections import OrderedDict
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from threading import Lock
@@ -213,7 +215,7 @@ _CIVIC_CONCEPTS: dict[str, set[str]] = {
     },
     "income": {
         "income", "salary", "earning", "earnings", "wage", "wages",
-        "lakh", "annual", "monthly", "ceiling", "threshold", "limit",
+        "lakh", "crore", "annual", "monthly", "ceiling", "threshold", "limit", "bpl",
         "आय", "आमदनी", "वार्षिक", "मासिक", "उत्पन्न", "आर्थिक", "मर्यादा", "আয়", "বার্ষিক", "આવક", "વાર્ષિક", "வருமானம்",
     },
     "age": {
@@ -223,7 +225,7 @@ _CIVIC_CONCEPTS: dict[str, set[str]] = {
     "document": {
         "document", "documents", "certificate", "certificates", "card", "id", "proof", "record",
         "records", "aadhaar", "pan", "ration", "domicile", "caste", "marksheet", "passbook",
-        "दस्तावेज", "दस्तावेज़", "प्रमाण", "प्रमाणपत्र", "कागज", "कागदपत्रे", "নথি", "সনদ", "દસ્તાવેજ", "પ્રમાણપત્ર", "ஆவணம்", "சான்றிতழ்", "சான்றிதழ்",
+        "दस्तावेज", "दस्तावेज़", "प्रमाण", "प्रमाणपत्र", "कागज", "कागदपत्रे", "নথি", "সনদ", "દસ્તાવેજ", "પ્રમાણપત્ર", "ஆவணம்", "சான்றிதழ்",
     },
     "student": {
         "student", "students", "scholarship", "education", "study", "school", "college",
@@ -240,20 +242,126 @@ _CIVIC_CONCEPTS: dict[str, set[str]] = {
     },
     "benefit": {
         "benefit", "benefits", "amount", "assistance", "aid", "grant", "stipend", "pension",
-        "subsidy", "loan", "fellowship", "receive", "लाभ", "सहायता", "अनुदान", "पेंशन", "छात्रवृत्ति",
-        "लाभ", "मदत", "पेन्शन", "সুবিধা", "সাহায্য", "પેશન", "સહાય", "લાભ", "உதவி", "நலன்",
+        "subsidy", "loan", "fellowship", "receive", "rs", "inr", "लाभ", "सहायता", "अनुदान", "पेंशन", "छात्रवृत्ति",
+        "मदत", "पेन्शन", "সুবিধা", "সাহায্য", "પેશન", "સહાય", "લાભ", "உதவி", "நலன்", "राशि",
+    },
+    "deadline": {
+        "deadline", "last", "closing", "closes", "close", "expire", "expires", "expiry", "valid", "validity",
+        "due", "schedule", "window", "अंतिम", "तिथि", "तारीख", "मियाद", "शेवटची", "मुदत", "শেষ", "তারিখ", "અંતિમ", "તારીખ", "கடைசி", "தேதி",
+    },
+    "state": {
+        "state", "states", "resident", "residency", "domicile", "district", "region", "central", "india",
+        "राज्य", "निवासी", "रहवासी", "राज्याचे", "রহিবাসী", "রাজ্য", "રાજ્ય", "માநிலம்", "மாநிலம்",
+    },
+    "exclusions": {
+        "exclude", "excluded", "exclusion", "exclusions", "ineligible", "disqualify", "disqualified",
+        "reject", "rejected", "rejection", "barred", "prohibited", "taxpayer", "except",
+        "अपात्र", "वर्जित", "बाहर", "अयोग्य", "बाद", "বাদ", "નહીં", "தகுதியற்ற",
     },
     "apply": {
         "apply", "application", "enroll", "enrol", "enrolment", "register", "registration",
-        "portal", "online", "process", "steps", "deadline", "आवेदन", "पंजीकरण", "अर्ज",
-        "आवेदन", "আবেদন", "અરજી", "விண்ணப்பம்",
+        "portal", "online", "offline", "process", "procedure", "steps", "submit", "csc",
+        "आवेदन", "पंजीकरण", "प्रक्रिया", "अर्ज", "আবেদন", "અરજી", "விண்ணப்பம்", "விண்ணப்பிக்க", "ஆன்லைன்",
     },
     "eligibility": {
         "eligible", "eligibility", "qualify", "criteria", "condition", "conditions", "resident",
         "domicile", "unorganised", "unorganized", "worker", "पात्र", "पात्रता", "योग्य", "शर्त",
-        "पात्रता", "যোগ্য", "પાત્રતા", "தகுதி",
+        "যোগ্য", "પાત્રતા", "தகுதி",
     },
 }
+
+_INTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("deadline", re.compile(
+        r"(deadline|last\s*date|closing\s*date|due\s*date|valid(?:ity)?\s*(?:till|until)?|expire|when\s+(?:does|will).*(?:close|end|expire)|"
+        r"अंतिम\s*तिथि|अंतिम\s*तारीख|शेवटची\s*तारीख|मुदत|শেষ\s*তারিখ|અંતિમ\s*તારીખ|கடைசி\s*தேதி)", re.I)),
+    ("exclusions", re.compile(
+        r"(exclu(?:de|ded|sion|sions)|ineligible|disqualif|not\s+eligible|who\s+cannot|reject(?:ed|ion)?|"
+        r"अपात्र|वर्जित|बाहर|अयोग्य|তகுதியற்ற|தகுதியற்ற|નહીં|বাদ)", re.I)),
+    ("documents", re.compile(
+        r"(document|documents|certificate|paperwork|papers|id\s*proof|passbook|marksheet|which\s+card|"
+        r"दस्तावेज|दस्तावेज़|प्रमाणपत्र|कागदपत्रे|নথি|সনদ|દસ્તાવેજ|પ્રમાણપત્ર|ஆவணம்|சான்றிதழ்)", re.I)),
+    ("income", re.compile(
+        r"(income|salary|earning|annual\s*limit|income\s*limit|income\s*ceiling|\bbpl\b|"
+        r"(?<![\u0900-\u097F])आय(?![\u0900-\u097F])|आमदनी|उत्पन्न|(?<![\u0980-\u09FF])আয়(?![\u0980-\u09FF])|આવક|வருமானம்)", re.I)),
+    ("age", re.compile(
+        r"(\bage\b|minimum\s*age|maximum\s*age|how\s*old|years\s*old|birth|"
+        r"आयु|उम्र|(?<![\u0900-\u097F])वय(?![\u0900-\u097F])|বয়স|ઉંમર|வயது)", re.I)),
+    ("state", re.compile(
+        r"(which\s*state|\bstate\b|domicile|resident\s*of|where\s+is\s+(?:it|this)\s+available|"
+        r"राज्य|निवासी|राज्याचे|রাজ্য|રાજ્ય|மாநிலம்)", re.I)),
+    ("process", re.compile(
+        r"(how\s+to\s+apply|application\s*process|procedure|steps\s+to\s+apply|where\s+to\s+apply|\bportal\b|"
+        r"कैसे\s*आवेदन|प्रक्रिया|अर्ज\s*कसा|আবেদন\s*প্রক্রিয়া|અરજી\s*પ્રક્રિયા|எப்படி\s*விண்ணப்ப)", re.I)),
+    ("benefit", re.compile(
+        r"(benefit|benefits|how\s*much|amount|money|assistance|stipend|pension|grant|subsidy|fellowship|scholarships?\s*amount|"
+        r"कितना\s*लाभ|लाभ|राशि|सहायता|पेंशन|मदत|সুবিধা|সাহায্য|લાભ|સહાય|உதவி|நலன்)", re.I)),
+    ("eligibility", re.compile(
+        r"(eligib|qualify|criteria|condition|who\s+can\s+apply|"
+        r"पात्र|पात्रता|योग्य|যোগ্য|પાત્રતા|தகுதி)", re.I)),
+)
+
+_INTENT_EVIDENCE_PATTERNS: dict[str, re.Pattern[str]] = {
+    "deadline": re.compile(
+        r"(deadline|last\s*date|closing\s*date|due\s*date|valid\s*(?:till|until|up\s*to)|close[sd]?\s*(?:on|by)|"
+        r"expire[sd]?|application\s*window|schedule|cut[-\s]?off|"
+        r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b|"
+        r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|"
+        r"अंतिम\s*तिथि|तारीख|शेवटची|मुदत|শেষ\s*তারিখ|અંતિમ\s*તારીખ|கடைசி\s*தேதி)", re.I),
+    "exclusions": re.compile(
+        r"(exclu|ineligible|not\s+eligible|disqualif|shall\s+not|cannot\s+apply|barred|prohibit|except|"
+        r"tax\s*payer|income\s*tax|government\s*(?:employee|servant)|rejected|"
+        r"अपात्र|वर्जित|बाहर|अयोग्य|தகுதியற்ற|નહીં|বাদ)", re.I),
+    "documents": re.compile(
+        r"(document|certificate|card|aadhaar|pan\b|ration|domicile|caste|income\s*cert|marksheet|"
+        r"passbook|udid|e-?shram|udyam|proof|record|registration|"
+        r"दस्तावेज|दस्तावेज़|प्रमाण|कागदपत्रे|নথি|সনদ|દસ્તાવેજ|પ્રમાણપત્ર|ஆவணம்|சான்றிதழ்)", re.I),
+    "income": re.compile(
+        r"(income|salary|earning|lakh|lac|crore|bpl|rs\.?\s*[\d,]+|₹\s*[\d,]+|ceiling|per\s*annum|"
+        r"आय|आमदनी|उत्पन्न|আয়|આવક|வருமானம்)", re.I),
+    "age": re.compile(
+        r"(\bage\b|aged|\byears\b|\byrs\b|dob|birth|older|younger|senior|minor|adult|"
+        r"आयु|उम्र|वर्ष|वय|বয়স|ઉંમર|வயது)", re.I),
+    "state": re.compile(
+        r"(resident|domicile|state\b|all\s*india|central|union\s*territory|district|"
+        r"madhya\s*pradesh|rajasthan|haryana|karnataka|maharashtra|uttar\s*pradesh|kerala|tamil\s*nadu|gujarat|west\s*bengal|"
+        r"राज्य|निवासी|राज्याचे|রাজ্য|રાજ્ય|மாநிலம்)", re.I),
+    "process": re.compile(
+        r"(apply|portal|website|online|offline|steps|procedure|process|register|submit|verify|csc|gram\s*panchayat|"
+        r"https?://|आवेदन|प्रक्रिया|अर्ज|আবেদন|અરજી|விண்ணப்ப)", re.I),
+    "benefit": re.compile(
+        r"(benefit|amount|rs\.?|₹|inr|assistance|aid|grant|stipend|pension|subsidy|loan|fellowship|"
+        r"insurance|coverage|reimburse|waiver|support|scholarship|per\s*(?:year|month|annum)|"
+        r"लाभ|राशि|सहायता|अनुदान|पेंशन|मदत|সুবিধা|সাহায্য|લાભ|સહાય|உதவி|நலன்)", re.I),
+}
+
+_STRICT_EVIDENCE_INTENTS = frozenset({"deadline", "exclusions", "documents", "income", "age", "state", "process", "benefit"})
+_EVIDENCE_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_CACHE_LOCK = Lock()
+_CACHE_MAX_ITEMS = 512
+
+
+def classify_question_intent(question: str) -> str:
+    q = (question or "").strip()
+    if not q:
+        return "general"
+    for intent, pat in _INTENT_RULES:
+        if pat.search(q):
+            return intent
+    return "general"
+
+
+def _passage_supports_intent(intent: str, citation: dict) -> bool:
+    if intent not in _STRICT_EVIDENCE_INTENTS:
+        return True
+    haystack = " ".join(
+        str(citation.get(k) or "") for k in ("section", "title", "quote")
+    )
+    if intent == "documents" and citation.get("documents"):
+        return True
+    pat = _INTENT_EVIDENCE_PATTERNS.get(intent)
+    if not pat:
+        return True
+    return bool(pat.search(haystack))
 
 _TERM_TO_CONCEPT: dict[str, set[str]] = {}
 for _concept, _words in _CIVIC_CONCEPTS.items():
@@ -294,10 +402,30 @@ def _char_ngrams(text: str, n: int = 3) -> set[str]:
     return {clean[i:i + n] for i in range(len(clean) - n + 1)}
 
 
-def _score_citation(question: str, citation: dict) -> float:
+def _tfidf_similarity(question: str, quotes: list[str]) -> list[float]:
+    if not quotes:
+        return []
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.metrics.pairwise import cosine_similarity
+        vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True)
+        matrix = vec.fit_transform([question] + quotes)
+        sims = cosine_similarity(matrix[0:1], matrix[1:]).flatten()
+        return [float(s) for s in sims]
+    except Exception:
+        q_ng = _char_ngrams(question)
+        out = []
+        for qt in quotes:
+            c_ng = _char_ngrams(qt)
+            out.append((len(q_ng & c_ng) / len(q_ng | c_ng)) if (q_ng and c_ng) else 0.0)
+        return out
+
+
+def _score_citation(question: str, citation: dict, intent: str | None = None, tfidf_sim: float | None = None, scheme_concepts: set[str] | None = None) -> float:
     q_raw, q_stems, q_concepts = _tokens_and_concepts(question)
     if not q_raw and not q_concepts:
         return 0.0
+    intent = intent or classify_question_intent(question)
     quote = str(citation.get("quote") or "")
     header = f"{citation.get('title', '')} {citation.get('section', '')}"
     c_raw, c_stems, c_concepts = _tokens_and_concepts(quote)
@@ -310,20 +438,47 @@ def _score_citation(question: str, citation: dict) -> float:
     if direct_stem_hits == 0 and concept_hits == 0:
         return 0.0
 
-    # Reward both number of matched concepts AND concept-term density in quote/header.
+    # Domain/stakeholder concept consistency: reject cross-group mismatches
+    # (e.g. farmer query against student scheme or student passage), while allowing
+    # sub-sections like "Exclusions" inside an authenticated scheme mentioning that group.
+    _STAKEHOLDER_CONCEPTS = {"farmer", "student", "women", "disability"}
+    asked_stakeholders = q_concepts & _STAKEHOLDER_CONCEPTS
+    passage_stakeholders = (c_concepts | h_concepts) & _STAKEHOLDER_CONCEPTS
+    pool_stakeholders = (scheme_concepts or passage_stakeholders) & _STAKEHOLDER_CONCEPTS
+    if asked_stakeholders:
+        if pool_stakeholders and not (asked_stakeholders & pool_stakeholders):
+            return 0.0
+        if passage_stakeholders and not (asked_stakeholders & passage_stakeholders):
+            return 0.0
+
+    # Require substantive grounding: generic queries with only 1 broad concept and zero lexical overlap abstain.
+    if direct_stem_hits == 0 and concept_hits < 2 and intent == "general":
+        return 0.0
+
+    # Strict intent-evidence gate: never return a benefit passage for a deadline query
+    # merely because a stakeholder keyword ('farmer') matched.
+    if not _passage_supports_intent(intent, citation):
+        return 0.0
+
+    # Reward matched concepts, concept density, section alignment, and n-gram similarity.
     concept_density = sum(
         1 for w in (c_raw | h_raw) if any(mc in _TERM_TO_CONCEPT.get(w, ()) for mc in matched_concepts)
     )
+    intent_header_bonus = 3.0 if (intent in _INTENT_EVIDENCE_PATTERNS and _INTENT_EVIDENCE_PATTERNS[intent].search(str(citation.get("section") or ""))) else 0.0
+    sim = tfidf_sim if tfidf_sim is not None else 0.0
+    if tfidf_sim is None:
+        q_ng = _char_ngrams(question)
+        c_ng = _char_ngrams(quote)
+        sim = (len(q_ng & c_ng) / len(q_ng | c_ng)) if (q_ng and c_ng) else 0.0
+
     score = (
         (direct_stem_hits * 2.0)
         + (concept_hits * 1.5)
         + (min(6, concept_density) * 0.6)
         + (header_stem_hits * 0.5)
+        + intent_header_bonus
+        + (sim * 2.0)
     )
-    q_ng = _char_ngrams(question)
-    c_ng = _char_ngrams(quote)
-    if q_ng and c_ng:
-        score += len(q_ng & c_ng) / len(q_ng | c_ng)
     return score
 
 
@@ -347,18 +502,69 @@ def preload_local_models() -> dict[str, bool]:
     return loaded
 
 
-def answer(question, citations):
+def clear_evidence_cache() -> None:
+    with _CACHE_LOCK:
+        _EVIDENCE_CACHE.clear()
+
+
+def _citation_digest(citations: list[dict]) -> str:
+    payload = json.dumps(
+        [(c.get("scheme_key"), c.get("rule_version"), c.get("section"), c.get("quote"), c.get("url")) for c in citations],
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def answer(question, citations, scheme_key=None, rule_version=None):
     """Retrieve and extract strictly grounded spans from reviewed text. Never sends citizen profile externally."""
-    if not citations:
-        return {"answer": None, "citation": None, "mode": "unavailable"}
+    intent = classify_question_intent(question)
+    filtered = [
+        c for c in (citations or [])
+        if not scheme_key or not c.get("scheme_key") or c.get("scheme_key") == scheme_key
+    ]
+    if not filtered:
+        return {
+            "answer": None,
+            "citation": None,
+            "mode": "unavailable",
+            "intent": intent,
+            "reason": "No reviewed official passages are available for this scheme.",
+        }
 
-    scored = [(round(_score_citation(question, c), 4), idx, c) for idx, c in enumerate(citations)]
-    candidates = [item for item in scored if item[0] > 0]
-    if not candidates:
-        return {"answer": None, "citation": None, "mode": "unavailable"}
-
+    seq_dir = os.getenv("LOCAL_MODEL_DIR", "").strip()
     emb_dir = os.getenv("LOCAL_EMBEDDING_DIR", "").strip()
-    if emb_dir and len(candidates) > 1:
+    cache_key = (
+        scheme_key or "",
+        rule_version,
+        _citation_digest(filtered),
+        (question or "").strip().casefold(),
+        seq_dir,
+        emb_dir,
+        id(load_model),
+        id(load_embedding_model),
+    )
+    with _CACHE_LOCK:
+        cached = _EVIDENCE_CACHE.get(cache_key)
+        if cached is not None:
+            _EVIDENCE_CACHE.move_to_end(cache_key)
+            return dict(cached)
+
+    quotes = [str(c.get("quote") or "") for c in filtered]
+    tfidf_sims = _tfidf_similarity(question, quotes)
+    scheme_concepts: set[str] = set()
+    for c in filtered:
+        _, _, cc = _tokens_and_concepts(f"{c.get('title', '')} {c.get('section', '')} {c.get('quote', '')}")
+        scheme_concepts.update(cc)
+    scored = [
+        (round(_score_citation(question, c, intent=intent, tfidf_sim=tfidf_sims[idx], scheme_concepts=scheme_concepts), 4), idx, c)
+        for idx, c in enumerate(filtered)
+    ]
+    candidates = [item for item in scored if item[0] >= 1.5]
+
+    emb_used = False
+    if emb_dir and len(candidates) > 0:
         try:
             emb_model = load_embedding_model(emb_dir)
             q_vec = emb_model.encode(question, normalize_embeddings=True)
@@ -366,10 +572,25 @@ def answer(question, citations):
             reranked = []
             for (lex_score, idx, c), vec in zip(candidates, c_vecs):
                 cos = float(sum(float(a) * float(b) for a, b in zip(q_vec, vec)))
-                reranked.append((round(lex_score + max(0.0, cos) * 2.0, 4), idx, c))
+                reranked.append((round(lex_score + max(0.0, cos) * 3.0, 4), idx, c))
             candidates = reranked
+            emb_used = True
         except Exception:
             pass
+
+    if not candidates:
+        res = {
+            "answer": None,
+            "citation": None,
+            "mode": "unavailable",
+            "intent": intent,
+            "reason": f"Official reviewed passages do not state {intent.replace('_', ' ')} details for this question.",
+        }
+        with _CACHE_LOCK:
+            _EVIDENCE_CACHE[cache_key] = dict(res)
+            if len(_EVIDENCE_CACHE) > _CACHE_MAX_ITEMS:
+                _EVIDENCE_CACHE.popitem(last=False)
+        return res
 
     best_score, _, best = max(candidates, key=lambda x: x[0])
     quote = best["quote"]
@@ -380,15 +601,16 @@ def answer(question, citations):
     output = {
         "answer": quote,
         "citation": best,
-        "mode": "excerpt",
+        "mode": "semantic" if emb_used else "excerpt",
+        "intent": intent,
         "score": best_score,
+        "semantic_reranked": emb_used,
         **({"matched_concepts": matched_concepts} if matched_concepts else {}),
     }
 
-    folder = os.getenv("LOCAL_MODEL_DIR", "").strip()
-    if folder and _inference.acquire(blocking=False):
+    if seq_dir and _inference.acquire(blocking=False):
         try:
-            tokenizer, model = load_model(folder)
+            tokenizer, model = load_model(seq_dir)
             tokens = tokenizer(f"question: {question} context: {quote}", return_tensors="pt",
                                truncation=True, max_length=512)
             ids = model.generate(**tokens, max_new_tokens=60, do_sample=False)
@@ -403,6 +625,11 @@ def answer(question, citations):
             pass  # Missing runtime or weights: retain the exact reviewed quotation.
         finally:
             _inference.release()
+
+    with _CACHE_LOCK:
+        _EVIDENCE_CACHE[cache_key] = dict(output)
+        if len(_EVIDENCE_CACHE) > _CACHE_MAX_ITEMS:
+            _EVIDENCE_CACHE.popitem(last=False)
     return output
 
 def recheck(collection, doc):
