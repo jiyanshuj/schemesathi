@@ -100,8 +100,7 @@ class CitizenFormData {
       'tehsil': tehsil,
       'area_type': areaType,
       'domicile_status': domicileStatus,
-      if (localResidenceOutside != null)
-        'local_residence_outside': localResidenceOutside,
+      'local_residence_outside': localResidenceOutside,
       'household_size': householdSize,
       'occupation': occupation,
       'study_level': studyLevel,
@@ -202,12 +201,19 @@ class FormService {
 
   Future<bool> checkProfile(String email) => isProfileCompletedLocally(email);
 
-  Future<bool> isProfileCompletedLocally([String? email]) async {
+  /// Checks whether the current session owns a submitted profile.
+  /// Returns `null` when the check fails due to a transient network/server error
+  /// so callers can offer Retry rather than misclassifying returning users.
+  Future<bool?> checkProfileStatus() async {
     try {
       return (await request('/profile'))['exists'] == true;
     } catch (_) {
-      return false;
+      return null;
     }
+  }
+
+  Future<bool> isProfileCompletedLocally([String? email]) async {
+    return (await checkProfileStatus()) == true;
   }
 
   Future<String?> fetchUserProfileState({String? email, String? name}) async =>
