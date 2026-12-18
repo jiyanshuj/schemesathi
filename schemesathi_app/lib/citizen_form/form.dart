@@ -1,11 +1,14 @@
 import '../schemes/guidance.dart';
 
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../auth/auth.dart';
 import 'app_preferences.dart';
+import 'app_strings.dart';
 import 'document_catalogue.dart';
 import 'form_service.dart';
+import 'state_document_registry.dart';
 
 /// 5-Step Citizen Profile Setup Form matching Stitch Civic Trust & Discovery design
 class CitizenProfileSetupPage extends StatefulWidget {
@@ -80,10 +83,14 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   String? _draftMessage;
   bool _loadFailed = false;
   bool _docsFailed = false;
+  bool _primarySubmissionSaved = false;
+  bool _partialUpdateFailed = false;
+  bool _serverHasPwdPct = false;
+  int _docsRequestId = 0;
   Map<String, dynamic> _existingSchemeAnswers = {};
 
   static const List<String> _incomeBrackets = [
-    'Below ₹1,00,000',
+    'Up to ₹1,00,000',
     '₹1,00,001 - ₹1,50,000',
     '₹1,50,001 - ₹2,50,000',
     '₹2,50,001 - ₹5,00,000',
@@ -1034,9 +1041,12 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           final k = entry.key;
           final v = entry.value;
           if (k == 'documents') {
-            if (v is List && v.isNotEmpty) {
+            // Preserve intentional Clear All (empty list) inside active draft
+            if (v is List) {
               profile[k] = v;
             }
+          } else if (k == 'local_residence_outside') {
+            profile[k] = v;
           } else if (v != null && (v is! String || v.trim().isNotEmpty)) {
             profile[k] = v;
           }
@@ -1044,6 +1054,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       }
 
       if (mounted) {
+        _serverHasPwdPct = saved['disability_percentage'] != null;
         final rawAns = profile['scheme_answers'];
         _existingSchemeAnswers = rawAns is Map
             ? Map<String, dynamic>.from(rawAns)
@@ -1057,16 +1068,25 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         _businessStatus =
             (_existingSchemeAnswers['profile:business_status'] ?? '')
                 .toString();
-        _selectedIncomeBracket =
+        var loadedBracket =
             (_existingSchemeAnswers['profile:income_bracket'] ?? '').toString();
+        if (loadedBracket == 'Below ₹1,00,000') {
+          loadedBracket = 'Up to ₹1,00,000';
+        }
+        _selectedIncomeBracket = loadedBracket;
 
         final rawIncome = profile['annual_income']?.toString().trim() ?? '';
         if (RegExp(r'^[0-9]+([.][0-9]+)?$').hasMatch(rawIncome)) {
           _income.text = rawIncome;
+          // Exact numeric income and bracket remain mutually consistent
+          _selectedIncomeBracket = '';
+        } else if (rawIncome == 'Below ₹1,00,000') {
+          _selectedIncomeBracket = 'Up to ₹1,00,000';
         } else if (_incomeBrackets.contains(rawIncome)) {
           _selectedIncomeBracket = rawIncome;
         } else if (rawIncome.isNotEmpty) {
           _income.text = rawIncome;
+          _selectedIncomeBracket = '';
         }
 
         _household.text = profile['household_size']?.toString() ?? '';
@@ -1140,6 +1160,8 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
 
           if (profile['local_residence_outside'] is bool) {
             _localResidenceOutside = profile['local_residence_outside'] as bool;
+          } else {
+            _localResidenceOutside = null;
           }
 
           if (profile['occupation'] != null) {
@@ -1192,7 +1214,12 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           if (profile['documents'] is List) {
             _selectedDocuments
               ..clear()
-              ..addAll(DocumentCatalog.normalizeList(profile['documents'] as List));
+              ..addAll(
+                DocumentCatalog.normalizeList(
+                  profile['documents'] as List,
+                  stateName: _selectedState,
+                ),
+              );
           }
         });
       }
@@ -1339,8 +1366,117 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     return _tehsilController.text.trim();
   }
 
+  int? _calculateAgeFromDob() {
+    final text = _dobController.text.trim();
+    if (text.isEmpty) return null;
+    try {
+      final parts = text.replaceAll('-', '/').replaceAll(' ', '').split('/');
+      if (parts.length != 3) return null;
+      final a = int.parse(parts[0]);
+      final b = int.parse(parts[1]);
+      final c = int.parse(parts[2]);
+      final dob = parts[0].length == 4 ? DateTime(a, b, c) : DateTime(c, b, a);
+      final now = DateTime.now();
+      var age = now.year - dob.year;
+      if (now.month < dob.month ||
+          (now.month == dob.month && now.day < dob.day)) {
+        age--;
+      }
+      if (age < 0 || age > 125) return null;
+      return age;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  List<({String docName, String statusLabel, String reason, VoidCallback onKeepStatusUncheckDoc, VoidCallback onMarkAvailable})>
+      _detectDeclarationConflicts() {
+    final normalized = DocumentCatalog.normalizeList(
+      _selectedDocuments,
+      stateName: _selectedState,
+    );
+    final conflicts =
+        <({String docName, String statusLabel, String reason, VoidCallback onKeepStatusUncheckDoc, VoidCallback onMarkAvailable})>[];
+
+    void checkConflict({
+      required String docName,
+      required String status,
+      required bool isPendingOrAbsent,
+      required String humanStatus,
+      required VoidCallback markAvailable,
+    }) {
+      if (isPendingOrAbsent &&
+          DocumentCatalog.containsDocument(
+            normalized,
+            docName,
+            stateName: _selectedState,
+          )) {
+        conflicts.add((
+          docName: docName,
+          statusLabel: humanStatus,
+          reason:
+              'You marked $docName as "$humanStatus", while also checking it under Available Documents.',
+          onKeepStatusUncheckDoc: () {
+            setState(() {
+              _selectedDocuments.removeWhere(
+                (d) =>
+                    DocumentCatalog.canonicalName(d, stateName: _selectedState)
+                        .toLowerCase() ==
+                    docName.toLowerCase(),
+              );
+              _primarySubmissionSaved = false;
+            });
+          },
+          onMarkAvailable: () {
+            setState(() {
+              markAvailable();
+              _primarySubmissionSaved = false;
+            });
+          },
+        ));
+      }
+    }
+
+    if (_consent) {
+      checkConflict(
+        docName: 'Income Certificate',
+        status: _incomeCertStatus,
+        isPendingOrAbsent: _incomeCertStatus == 'Application Pending' ||
+            _incomeCertStatus == 'No' ||
+            _incomeCertStatus == "Not Sure / Don't Know",
+        humanStatus: _incomeCertStatus,
+        markAvailable: () => _incomeCertStatus = 'Yes (Available & Valid)',
+      );
+      checkConflict(
+        docName: 'Caste Certificate',
+        status: _casteCertStatus,
+        isPendingOrAbsent: _casteCertStatus == 'Application Pending' ||
+            _casteCertStatus == 'No' ||
+            _casteCertStatus == "Not Sure / Don't Know",
+        humanStatus: _casteCertStatus,
+        markAvailable: () => _casteCertStatus = 'Yes (Available)',
+      );
+    }
+
+    checkConflict(
+      docName: 'Domicile Certificate',
+      status: _selectedDomicileStatus,
+      isPendingOrAbsent:
+          _selectedDomicileStatus == 'in_progress' ||
+          _selectedDomicileStatus == 'no',
+      humanStatus: _selectedDomicileStatus == 'in_progress'
+          ? 'Applied / In Progress'
+          : 'Do not have',
+      markAvailable: () => _selectedDomicileStatus = 'yes',
+    );
+
+    return conflicts;
+  }
+
   Map<String, dynamic> _extraProfileUpdates() {
     final schemeUpdates = <String, dynamic>{};
+    final effectiveBracket =
+        _income.text.trim().isNotEmpty ? '' : _selectedIncomeBracket;
     final desired = {
       'profile:farmer_land_status':
           _selectedOccupation == 'Farmer' ? _farmerLandStatus : '',
@@ -1350,7 +1486,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
               _selectedOccupation == 'Self-Employed')
           ? _businessStatus
           : '',
-      'profile:income_bracket': _selectedIncomeBracket,
+      'profile:income_bracket': effectiveBracket,
     };
     for (final entry in desired.entries) {
       if (entry.value.trim().isNotEmpty) {
@@ -1408,7 +1544,10 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       minorityStatus: _consent ? _minorityStatus : '',
       incomeCertificateStatus: _consent ? _incomeCertStatus : '',
       annualIncome: _effectiveIncomeValue(),
-      documents: DocumentCatalog.normalizeList(_selectedDocuments),
+      documents: DocumentCatalog.normalizeList(
+        _selectedDocuments,
+        stateName: _selectedState,
+      ),
       email: effectiveEmail,
       clerkUserId: clerkUid,
     );
@@ -1437,21 +1576,44 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
 
   Future<void> _submitForm() async {
     if (_isSubmitting || _draftSaving) return;
-    setState(() => _isSubmitting = true);
-    try {
-      final result = await FormService.instance.submitCitizenProfile(
-        _formData(),
+    final conflicts = _detectDeclarationConflicts();
+    if (conflicts.isNotEmpty) {
+      _showError(
+        'Please resolve the conflicting certificate status and document checkbox in Step 5 before saving.',
       );
+      return;
+    }
+    setState(() {
+      _isSubmitting = true;
+      _partialUpdateFailed = false;
+    });
+    try {
+      String message = 'Profile Saved Successfully!';
+      if (!_primarySubmissionSaved) {
+        final result = await FormService.instance.submitCitizenProfile(
+          _formData(),
+        );
+        message = result['message']?.toString() ?? message;
+        _primarySubmissionSaved = true;
+      }
       final extras = _extraProfileUpdates();
       if (extras.isNotEmpty) {
-        await FormService.instance.updateProfile(extras);
+        final extraResult = await FormService.instance.updateProfile(extras);
+        if (extraResult == null) {
+          if (mounted) {
+            setState(() => _partialUpdateFailed = true);
+            _showError(
+              'Core profile saved, but additional preferences could not be saved. Tap Retry to finish without duplicating your submission.',
+            );
+          }
+          return;
+        }
       }
       await AppPreferences.instance.setStateName(
         _selectedState.isEmpty ? 'All States' : _selectedState,
       );
       if (!mounted) return;
 
-      final message = result['message'] ?? 'Profile Saved Successfully!';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('✓ $message Searching matching schemes...'),
@@ -1483,125 +1645,17 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     required String currentValue,
     required ValueChanged<String> onSelected,
   }) {
-    final searchCtrl = TextEditingController();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (sheetCtx) => StatefulBuilder(
-        builder: (context, setModalState) {
-          final query = searchCtrl.text.trim().toLowerCase();
-          final filtered = query.isEmpty
-              ? options
-              : options.where((o) => o.toLowerCase().contains(query)).toList();
-          return Padding(
-            padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 680, maxHeight: 540),
-                child: Material(
-                  color: Colors.white,
-                  borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-                  clipBehavior: Clip.antiAlias,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const SizedBox(height: 10),
-                      Container(
-                        width: 40,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: Colors.grey.shade300,
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 14, 12, 8),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                title,
-                                style: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w800,
-                                  color: primaryNavyDark,
-                                ),
-                              ),
-                            ),
-                            if (currentValue.isNotEmpty)
-                              TextButton(
-                                onPressed: () {
-                                  Navigator.pop(sheetCtx);
-                                  onSelected('');
-                                },
-                                child: const Text('Clear'),
-                              ),
-                            IconButton(
-                              icon: const Icon(Icons.close_rounded),
-                              onPressed: () => Navigator.pop(sheetCtx),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 20),
-                        child: TextField(
-                          controller: searchCtrl,
-                          onChanged: (_) => setModalState(() {}),
-                          decoration: InputDecoration(
-                            hintText: 'Type to search...',
-                            prefixIcon: const Icon(Icons.search_rounded, size: 20),
-                            isDense: true,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Expanded(
-                        child: filtered.isEmpty
-                            ? const Center(
-                                child: Text(
-                                  'No matching option found.',
-                                  style: TextStyle(color: textSoft),
-                                ),
-                              )
-                            : ListView.separated(
-                                itemCount: filtered.length,
-                                separatorBuilder: (_, _) => const Divider(height: 1),
-                                itemBuilder: (_, idx) {
-                                  final item = filtered[idx];
-                                  final isSel = item == currentValue;
-                                  return ListTile(
-                                    title: Text(
-                                      item,
-                                      style: TextStyle(
-                                        fontWeight: isSel ? FontWeight.w700 : FontWeight.w500,
-                                        color: isSel ? primaryNavy : textMain,
-                                      ),
-                                    ),
-                                    trailing: isSel
-                                        ? const Icon(Icons.check_circle_rounded, color: primaryNavy)
-                                        : null,
-                                    onTap: () {
-                                      Navigator.pop(sheetCtx);
-                                      onSelected(item);
-                                    },
-                                  );
-                                },
-                              ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
+      builder: (_) => _SearchablePickerSheet(
+        title: title,
+        options: options,
+        currentValue: currentValue,
+        onSelected: onSelected,
       ),
-    ).whenComplete(searchCtrl.dispose);
+    );
   }
 
   @override
@@ -1712,7 +1766,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     ),
                     icon: const Icon(Icons.save_outlined, size: 16),
                     label: Text(
-                      label('draft'),
+                      AppStrings.tr('draft'),
                       style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                     ),
                   ),
@@ -1739,7 +1793,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     if (_currentStep == 4) ...[
                       _buildStepHeader(
                         badge: 'Step 4 of 5: Special Eligibility',
-                        title: 'Optional matching details',
+                        title: AppStrings.tr('special_eligibility_title'),
                         subtitle:
                             'Share only what you want us to use for matching.',
                       ),
@@ -1770,9 +1824,43 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                             style: TextStyle(fontSize: 11.5, color: textSoft),
                           ),
                           value: _consent,
-                          onChanged: (v) => setState(() => _consent = v),
+                          onChanged: (v) => setState(() {
+                            _consent = v;
+                            _primarySubmissionSaved = false;
+                            if (!v) {
+                              _socialCategory = '';
+                              _casteCertStatus = '';
+                              _pwdStatus = '';
+                              _minorityStatus = '';
+                              _incomeCertStatus = '';
+                              _disabilityPctController.clear();
+                            }
+                          }),
                         ),
                       ),
+                      if (!_consent && _serverHasPwdPct) ...[
+                        const SizedBox(height: 10),
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFFFBEB),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFFFDE68A)),
+                          ),
+                          child: const Row(
+                            children: [
+                              Icon(Icons.info_outline_rounded, size: 18, color: Color(0xFFD97706)),
+                              SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'Sensitive fields are hidden and omitted from this submission. Note: a previously saved disability percentage on the server remains stored until backend field unsetting is enabled.',
+                                  style: TextStyle(fontSize: 11.5, color: Color(0xFF92400E)),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                       if (_consent) ...[
                         const SizedBox(height: 20),
                         _buildStep4SpecialEligibility(),
@@ -1991,9 +2079,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     borderRadius: BorderRadius.circular(8),
                   ),
                 ),
-                child: const Text(
-                  'Back',
-                  style: TextStyle(
+                child: Text(
+                  AppStrings.tr('back'),
+                  style: const TextStyle(
                     color: textMain,
                     fontWeight: FontWeight.w600,
                     fontSize: 14,
@@ -2025,7 +2113,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                       ),
                     )
                   : Text(
-                      _currentStep == 5 ? label('submit') : label('next'),
+                      _currentStep == 5
+                          ? AppStrings.tr('submit')
+                          : AppStrings.tr('next'),
                       style: const TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.w700,
@@ -2043,12 +2133,13 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   // STEP 1: PERSONAL DETAILS
   // =========================================================================
   Widget _buildStep1PersonalDetails() {
+    final computedAge = _calculateAgeFromDob();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _buildStepHeader(
-          badge: 'Step 1 of 5: Personal Details',
-          title: 'Basic Demographics',
+          badge: 'Step 1 of 5: ${AppStrings.tr('personal_details_title')}',
+          title: AppStrings.tr('personal_details_title'),
           subtitle:
               'Enter personal details for age and eligibility qualification.',
         ),
@@ -2140,6 +2231,25 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
             ),
           ),
         ),
+        if (computedAge != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xFFECFDF5),
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: const Color(0xFFA7F3D0)),
+            ),
+            child: Text(
+              'Calculated age from DOB: $computedAge years',
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF065F46),
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: 20),
 
         // Gender selection
@@ -3131,9 +3241,14 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                   return ChoiceChip(
                     label: Text(bracket),
                     selected: isSel,
-                    onSelected: (val) => setState(
-                      () => _selectedIncomeBracket = val ? bracket : '',
-                    ),
+                    onSelected: (val) => setState(() {
+                      _selectedIncomeBracket = val ? bracket : '';
+                      if (val) {
+                        // Never mix a selected bracket / Prefer Not to Say with a stale exact figure
+                        _income.clear();
+                      }
+                      _primarySubmissionSaved = false;
+                    }),
                     selectedColor: primaryNavy,
                     backgroundColor: Colors.white,
                     labelStyle: TextStyle(
@@ -3150,6 +3265,14 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                   );
                 }).toList(),
               ),
+              if (_selectedIncomeBracket.isNotEmpty &&
+                  _selectedIncomeBracket != 'Prefer Not to Say') ...[
+                const SizedBox(height: 8),
+                const Text(
+                  'Range selected without assuming an exact figure. Schemes with strict rupee cut-offs may ask for an exact figure or remain provisional.',
+                  style: TextStyle(fontSize: 11, color: accentBlue),
+                ),
+              ],
               const SizedBox(height: 14),
               _buildFieldLabel(
                 'Exact annual household income in ₹ (optional, for numeric limits)',
@@ -3160,6 +3283,14 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 hint: 'e.g., 180000 (leave blank if using bracket or unsure)',
                 prefixIcon: Icons.currency_rupee_rounded,
                 keyboardType: TextInputType.number,
+                onChanged: (val) {
+                  if (val.trim().isNotEmpty && _selectedIncomeBracket.isNotEmpty) {
+                    setState(() {
+                      _selectedIncomeBracket = '';
+                      _primarySubmissionSaved = false;
+                    });
+                  }
+                },
               ),
               const SizedBox(height: 14),
               _buildFieldLabel('Household size (optional)'),
@@ -3459,6 +3590,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   Widget _buildStep5DocumentsReview() {
     final docGroups = DocumentCatalog.buildFormGroups(
       occupation: _selectedOccupation,
+      stateName: _selectedState,
       previewSuggestions: _documents,
       savedDocuments: _selectedDocuments,
     );
@@ -3466,7 +3598,25 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       for (final group in docGroups)
         for (final item in group.items) item.name,
     ];
-    final declaredDocs = DocumentCatalog.normalizeList(_selectedDocuments);
+    final declaredDocs = DocumentCatalog.normalizeList(
+      _selectedDocuments,
+      stateName: _selectedState,
+    );
+    final stateConfig = StateDocumentRegistry.configForState(_selectedState);
+    final conflicts = _detectDeclarationConflicts();
+    final hasIncomeCertChecked = DocumentCatalog.containsDocument(
+      declaredDocs,
+      'Income Certificate',
+      stateName: _selectedState,
+    );
+    final missingHouseholdIncome = _income.text.trim().isEmpty &&
+        (_selectedIncomeBracket.isEmpty ||
+            _selectedIncomeBracket == 'Prefer Not to Say');
+    final hasUdidChecked = DocumentCatalog.containsDocument(
+      declaredDocs,
+      'UDID Card',
+      stateName: _selectedState,
+    );
     final data = _formData().toJson();
     final reviewEntries = <MapEntry<String, dynamic>>[
       ...data.entries.where((item) {
@@ -3497,7 +3647,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       children: [
         _buildStepHeader(
           badge: 'Step 5 of 5: Documents & Review',
-          title: 'Available Documents & Records',
+          title: AppStrings.tr('available_docs_title'),
           subtitle:
               'Declare the documents you currently possess. No uploads, scans, or ID numbers are needed.',
         ),
@@ -3526,6 +3676,31 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         ),
         const SizedBox(height: 16),
 
+        if (stateConfig != null && !stateConfig.hasStateSpecificFamilyDocuments) ...[
+          Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(11),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: slateBorder),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.public_outlined, color: primaryNavy, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${stateConfig.stateName}: ${stateConfig.guidanceNote}',
+                    style: const TextStyle(fontSize: 11.5, color: textMuted),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+
         // Controls bar: count & select/clear all
         Wrap(
           alignment: WrapAlignment.spaceBetween,
@@ -3540,7 +3715,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Text(
-                'Selected Documents: ${_selectedDocuments.length}',
+                'Selected Documents: ${declaredDocs.length}',
                 style: const TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
@@ -3553,13 +3728,19 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
               children: [
                 TextButton(
                   onPressed: () {
-                    setState(() => _selectedDocuments.addAll(allSelectableNames));
+                    setState(() {
+                      _selectedDocuments.addAll(allSelectableNames);
+                      _primarySubmissionSaved = false;
+                    });
                   },
                   child: const Text('Select All', style: TextStyle(fontSize: 12)),
                 ),
                 TextButton(
                   onPressed: () {
-                    setState(() => _selectedDocuments.clear());
+                    setState(() {
+                      _selectedDocuments.clear();
+                      _primarySubmissionSaved = false;
+                    });
                   },
                   child: const Text(
                     'Clear All',
@@ -3572,7 +3753,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         ),
         const SizedBox(height: 12),
 
-        // Expandable Document Category Cards (4 core + dynamic groups)
+        // Expandable Document Category Cards (4 core + state + farmer + dynamic groups)
         for (final group in docGroups)
           Padding(
             padding: const EdgeInsets.only(bottom: 14),
@@ -3586,11 +3767,12 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
               child: ExpansionTile(
                 initiallyExpanded: group.id == 'identity' ||
                     group.id == 'residence' ||
+                    group.id == 'state_specific' ||
                     group.id == 'agriculture' ||
                     group.id == 'additional' ||
                     group.items.any((item) =>
-                        DocumentCatalog.containsDocument(_selectedDocuments, item.name) ||
-                        DocumentCatalog.containsDocument(_documents, item.name)),
+                        DocumentCatalog.containsDocument(_selectedDocuments, item.name, stateName: _selectedState) ||
+                        DocumentCatalog.containsDocument(_documents, item.name, stateName: _selectedState)),
                 shape: const Border(),
                 leading: Container(
                   width: 36,
@@ -3610,28 +3792,41 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                   ),
                 ),
                 subtitle: Text(
-                  '${group.subtitle} (${group.items.where((it) => DocumentCatalog.containsDocument(_selectedDocuments, it.name)).length}/${group.items.length} selected)',
+                  '${group.subtitle} (${group.items.where((it) => DocumentCatalog.containsDocument(_selectedDocuments, it.name, stateName: _selectedState)).length}/${group.items.length} selected)',
                   style: const TextStyle(fontSize: 11, color: textSoft),
                 ),
-                children: group.items.map((item) {
+                children: [
+                  if (group.infoNote != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                      child: Text(
+                        group.infoNote!,
+                        style: const TextStyle(fontSize: 11.5, color: textMuted),
+                      ),
+                    ),
+                  ...group.items.map((item) {
                   final isChecked = DocumentCatalog.containsDocument(
                     _selectedDocuments,
                     item.name,
+                    stateName: _selectedState,
                   );
                   final isSuggested = DocumentCatalog.containsDocument(
                     _documents,
                     item.name,
+                    stateName: _selectedState,
                   );
                   return CheckboxListTile(
                     value: isChecked,
                     activeColor: primaryNavy,
                     onChanged: (on) => setState(() {
+                      _primarySubmissionSaved = false;
                       if (on == true) {
                         _selectedDocuments.add(item.name);
                       } else {
                         _selectedDocuments.removeWhere(
                           (d) =>
-                              DocumentCatalog.canonicalName(d).toLowerCase() ==
+                              DocumentCatalog.canonicalName(d, stateName: _selectedState)
+                                  .toLowerCase() ==
                               item.name.toLowerCase(),
                         );
                       }
@@ -3698,17 +3893,235 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     ),
                     subtitle: Padding(
                       padding: const EdgeInsets.only(top: 2),
-                      child: Text(
-                        item.description,
-                        style: const TextStyle(fontSize: 11, color: textSoft),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item.description,
+                            style: const TextStyle(fontSize: 11, color: textSoft),
+                          ),
+                          if (item.guidanceUrl != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: InkWell(
+                                onTap: () => _openGuidanceUrl(item.guidanceUrl!),
+                                child: Text(
+                                  item.sourceReviewDate != null
+                                      ? 'Official reference (reviewed ${item.sourceReviewDate}) ↗'
+                                      : 'Official document portal ↗',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: accentBlue,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     controlAffinity: ListTileControlAffinity.leading,
                   );
-                }).toList(),
+                }),
+                ],
               ),
             ),
           ),
+
+        // Progressive Contextual Follow-ups (triggered when relevant doc checked & attribute missing; never asks doc numbers)
+        if (hasIncomeCertChecked && missingHouseholdIncome) ...[
+          Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF8FAFC),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xFFCBDDF8)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Income Certificate selected — optional annual household income',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: primaryNavyDark,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Providing your approximate household income helps income-threshold schemes match accurately. Never enter certificate numbers.',
+                  style: TextStyle(fontSize: 11.5, color: textSoft),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: _incomeBrackets
+                      .where((b) => b != 'Prefer Not to Say')
+                      .map(
+                        (bracket) => ChoiceChip(
+                          label: Text(bracket),
+                          selected: _selectedIncomeBracket == bracket,
+                          onSelected: (sel) => setState(() {
+                            _selectedIncomeBracket = sel ? bracket : '';
+                            if (sel) _income.clear();
+                            _primarySubmissionSaved = false;
+                          }),
+                          selectedColor: primaryNavy,
+                          backgroundColor: Colors.white,
+                          labelStyle: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: _selectedIncomeBracket == bracket
+                                ? Colors.white
+                                : textMain,
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ],
+            ),
+          ),
+        ],
+
+        if (hasUdidChecked &&
+            _consent &&
+            _pwdStatus == 'Yes' &&
+            _disabilityPctController.text.trim().isEmpty) ...[
+          Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF8FAFC),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xFFCBDDF8)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'UDID Card selected — optional disability percentage',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: primaryNavyDark,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Some disability schemes check minimum percentage (e.g., 40%+). Never enter your UDID number.',
+                  style: TextStyle(fontSize: 11.5, color: textSoft),
+                ),
+                const SizedBox(height: 8),
+                _buildTextField(
+                  controller: _disabilityPctController,
+                  hint: 'e.g., 40 (optional)',
+                  prefixIcon: Icons.accessible_rounded,
+                  keyboardType: TextInputType.number,
+                ),
+              ],
+            ),
+          ),
+        ],
+
+        // Contradiction Resolution Card (Bug 8D)
+        if (conflicts.isNotEmpty) ...[
+          Container(
+            margin: const EdgeInsets.only(bottom: 14),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFFFBEB),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xFFF59E0B)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.warning_amber_rounded, color: Color(0xFFD97706), size: 20),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Resolve Conflicting Certificate Declarations',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF92400E),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                for (final c in conflicts) ...[
+                  Text(
+                    c.reason,
+                    style: const TextStyle(fontSize: 12, color: Color(0xFF78350F)),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      OutlinedButton(
+                        onPressed: c.onKeepStatusUncheckDoc,
+                        child: Text(
+                          'Keep "${c.statusLabel}" & uncheck ${c.docName}',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: primaryNavy,
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: c.onMarkAvailable,
+                        child: Text(
+                          'Mark ${c.docName} as Available',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                ],
+              ],
+            ),
+          ),
+        ],
+
+        // Partial submission failure retry banner (Bug 8F)
+        if (_partialUpdateFailed) ...[
+          Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFEF2F2),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xFFFECACA)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.error_outline_rounded, size: 18, color: Color(0xFFDC2626)),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Core profile was saved, but additional preferences failed to sync. Retry without creating a duplicate submission.',
+                    style: TextStyle(fontSize: 12, color: Color(0xFF991B1B)),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _isSubmitting ? null : _submitForm,
+                  child: Text(AppStrings.tr('retry')),
+                ),
+              ],
+            ),
+          ),
+        ],
 
         // ── Inline Document Preview Failure Retry Banner ──
         if (_docsFailed) ...[
@@ -3882,23 +4295,37 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     };
   }
 
+  Future<void> _openGuidanceUrl(String rawUrl) async {
+    final uri = Uri.tryParse(rawUrl);
+    if (uri != null &&
+        uri.scheme == 'https' &&
+        (uri.host.endsWith('.gov.in') || uri.host.endsWith('.nic.in'))) {
+      if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+    }
+    if (mounted) {
+      _showError('Official reference link unavailable.');
+    }
+  }
+
   Future<void> _loadDocuments() async {
+    final reqId = ++_docsRequestId;
     if (mounted && _docsFailed) setState(() => _docsFailed = false);
     try {
       final res = await FormService.request(
         '/documents/preview',
         post: _formData().toJson(),
       );
-      if (mounted) {
+      if (mounted && reqId == _docsRequestId) {
         setState(() {
           _documents = DocumentCatalog.normalizeList(
             res['documents'] as List? ?? const [],
+            stateName: _selectedState,
           );
           _docsFailed = false;
         });
       }
     } catch (_) {
-      if (mounted) {
+      if (mounted && reqId == _docsRequestId) {
         setState(() => _docsFailed = true);
         _showError('Could not load document requirements.');
       }
@@ -3960,6 +4387,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     required String hint,
     IconData? prefixIcon,
     TextInputType? keyboardType,
+    ValueChanged<String>? onChanged,
   }) {
     return Container(
       decoration: BoxDecoration(
@@ -3970,6 +4398,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       child: TextField(
         controller: controller,
         keyboardType: keyboardType,
+        onChanged: onChanged,
         style: const TextStyle(fontSize: 14, color: textMain),
         decoration: InputDecoration(
           isDense: true,
@@ -4073,6 +4502,155 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _SearchablePickerSheet extends StatefulWidget {
+  final String title;
+  final List<String> options;
+  final String currentValue;
+  final ValueChanged<String> onSelected;
+
+  const _SearchablePickerSheet({
+    required this.title,
+    required this.options,
+    required this.currentValue,
+    required this.onSelected,
+  });
+
+  @override
+  State<_SearchablePickerSheet> createState() => _SearchablePickerSheetState();
+}
+
+class _SearchablePickerSheetState extends State<_SearchablePickerSheet> {
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final query = _searchCtrl.text.trim().toLowerCase();
+    final filtered = query.isEmpty
+        ? widget.options
+        : widget.options
+              .where((o) => o.toLowerCase().contains(query))
+              .toList();
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680, maxHeight: 540),
+          child: Material(
+            color: Colors.white,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SizedBox(height: 10),
+                Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade300,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 12, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          widget.title,
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF071B30),
+                          ),
+                        ),
+                      ),
+                      if (widget.currentValue.isNotEmpty)
+                        TextButton(
+                          onPressed: () {
+                            Navigator.pop(context);
+                            widget.onSelected('');
+                          },
+                          child: const Text('Clear'),
+                        ),
+                      IconButton(
+                        icon: const Icon(Icons.close_rounded),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  child: TextField(
+                    controller: _searchCtrl,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      hintText: 'Type to search...',
+                      prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                      isDense: true,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: filtered.isEmpty
+                      ? const Center(
+                          child: Text(
+                            'No matching option found.',
+                            style: TextStyle(color: Color(0xFF64748B)),
+                          ),
+                        )
+                      : ListView.separated(
+                          itemCount: filtered.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (_, idx) {
+                            final item = filtered[idx];
+                            final isSel = item == widget.currentValue;
+                            return ListTile(
+                              title: Text(
+                                item,
+                                style: TextStyle(
+                                  fontWeight: isSel
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: isSel
+                                      ? const Color(0xFF0D2A4A)
+                                      : const Color(0xFF0F172A),
+                                ),
+                              ),
+                              trailing: isSel
+                                  ? const Icon(
+                                      Icons.check_circle_rounded,
+                                      color: Color(0xFF0D2A4A),
+                                    )
+                                  : null,
+                              onTap: () {
+                                Navigator.pop(context);
+                                widget.onSelected(item);
+                              },
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
