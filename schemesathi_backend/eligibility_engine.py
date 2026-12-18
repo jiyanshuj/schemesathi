@@ -73,6 +73,8 @@ class Criterion(BaseModel):
     # Value constraints
     min_value: Optional[float] = None
     max_value: Optional[float] = None
+    min_exclusive: bool = False
+    max_exclusive: bool = False
     nearest_birthday_upper_bound: bool = False
     allowed_values: Optional[List[str]] = None
     excluded_values: Optional[List[str]] = None
@@ -231,35 +233,45 @@ class CitizenProfile(BaseModel):
         if self.annual_income is None or isinstance(self.annual_income, bool):
             return None
         if isinstance(self.annual_income, (int, float)):
-            return float(self.annual_income) if 0 <= self.annual_income < float("inf") and not math.isnan(self.annual_income) else None
-        
-        raw = str(self.annual_income).strip().lower()
+            val = float(self.annual_income)
+            return val if math.isfinite(val) and val >= 0 else None
+
+        raw = str(self.annual_income).strip().casefold()
         if not re.fullmatch(r"(?:₹|rs\.?\s*)?\s*[\d,]+(?:\.\d+)?\s*(?:lakh|lac|l|crore|cr)?", raw):
             return None
-        
+
         # Check Lakh / Cr notations (reject mixed comma-thousand values like '1,25,000 Lakh')
         lakh_match = re.search(r"([\d,]+(?:\.\d+)?)\s*(?:lakh|lac|l)$", raw)
         if lakh_match:
             if "," in lakh_match.group(1):
                 return None
             try:
-                return float(lakh_match.group(1)) * 100000.0
+                val = float(lakh_match.group(1)) * 100000.0
+                return val if math.isfinite(val) and val >= 0 else None
             except ValueError:
                 return None
-        
+
         cr_match = re.search(r"([\d,]+(?:\.\d+)?)\s*(?:crore|cr)$", raw)
         if cr_match:
             if "," in cr_match.group(1):
                 return None
             try:
-                return float(cr_match.group(1)) * 10000000.0
+                val = float(cr_match.group(1)) * 10000000.0
+                return val if math.isfinite(val) and val >= 0 else None
             except ValueError:
                 return None
-        
-        # Strip currency symbols and commas
-        clean = re.sub(r"[^\d\.]", "", raw)
+
+        num_str = re.sub(r"^(?:₹|rs\.?\s*)\s*", "", raw).strip()
+        # Reject malformed comma groupings such as '1,2,3' or '12,34'
+        if "," in num_str and not (
+            re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", num_str)
+            or re.fullmatch(r"\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?", num_str)
+        ):
+            return None
+        clean = num_str.replace(",", "")
         try:
-            return float(clean)
+            val = float(clean)
+            return val if math.isfinite(val) and val >= 0 else None
         except ValueError:
             return None
 
@@ -320,6 +332,16 @@ def _norm(text: Any) -> str:
     if text is None:
         return ""
     return re.sub(r"\s+", " ", str(text)).strip().casefold()
+
+
+def _meets_numeric_bounds(number: float, c: Criterion) -> bool:
+    if c.min_value is not None:
+        if number <= c.min_value if c.min_exclusive else number < c.min_value:
+            return False
+    if c.max_value is not None:
+        if number >= c.max_value if c.max_exclusive else number > c.max_value:
+            return False
+    return True
 
 
 def _norm_for_field(val: Any, cond_type: ConditionType) -> str:
@@ -609,7 +631,7 @@ class EligibilityEngine:
                     return unknown()
                 if not math.isfinite(number):
                     return unknown()
-                ok &= (c.min_value is None or number >= c.min_value) and (c.max_value is None or number <= c.max_value)
+                ok &= _meets_numeric_bounds(number, c)
             if c.allowed_values:
                 ok &= _norm_for_field(value, t) in (_norm_for_field(v, t) for v in c.allowed_values)
             if c.excluded_values:
@@ -633,14 +655,15 @@ class EligibilityEngine:
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
             
-            if c.min_value is not None and age < c.min_value:
+            if c.min_value is not None and (age <= c.min_value if c.min_exclusive else age < c.min_value):
+                rel = "at least" if not c.min_exclusive else "strictly above"
                 return (
                     EvaluationStatus.INELIGIBLE,
-                    f"Age {age} is below minimum requirement of {int(c.min_value)} years ({c.description})",
+                    f"Age {age} does not meet {rel} {int(c.min_value)} years ({c.description})",
                     None,
                     None,
                 )
-            if c.nearest_birthday_upper_bound and age == c.max_value:
+            if c.nearest_birthday_upper_bound and age == c.max_value and not c.max_exclusive:
                 # Some policies use completed years for entry but the nearest
                 # birthday for the upper age. An age in years alone is ambiguous.
                 dob = p.birth_date()
@@ -656,10 +679,11 @@ class EligibilityEngine:
                         question="Provide a full birth date (YYYY-MM-DD) or confirm the age boundary with the provider."), None
                 if upcoming - today < today - last:
                     return E.INELIGIBLE, f"Nearest birthday exceeds the age limit ({c.description})", None, None
-            if c.max_value is not None and age > c.max_value:
+            if c.max_value is not None and (age >= c.max_value if c.max_exclusive else age > c.max_value):
+                rel = "strictly below" if c.max_exclusive else "maximum limit of"
                 return (
                     EvaluationStatus.INELIGIBLE,
-                    f"Age {age} exceeds maximum limit of {int(c.max_value)} years ({c.description})",
+                    f"Age {age} exceeds {rel} {int(c.max_value)} years ({c.description})",
                     None,
                     None,
                 )
@@ -730,17 +754,19 @@ class EligibilityEngine:
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
             
-            if c.max_value is not None and income > c.max_value:
+            if c.max_value is not None and (income >= c.max_value if c.max_exclusive else income > c.max_value):
+                cmp_txt = "at or above strict ceiling" if c.max_exclusive else "exceeds maximum threshold"
                 return (
                     EvaluationStatus.INELIGIBLE,
-                    f"Annual income (₹{int(income):,}) exceeds maximum threshold of ₹{int(c.max_value):,} ({c.description})",
+                    f"Annual income (₹{int(income):,}) {cmp_txt} of ₹{int(c.max_value):,} ({c.description})",
                     None,
                     None,
                 )
-            if c.min_value is not None and income < c.min_value:
+            if c.min_value is not None and (income <= c.min_value if c.min_exclusive else income < c.min_value):
+                cmp_txt = "at or below strict floor" if c.min_exclusive else "is below required minimum"
                 return (
                     EvaluationStatus.INELIGIBLE,
-                    f"Annual income (₹{int(income):,}) is below required minimum of ₹{int(c.min_value):,}",
+                    f"Annual income (₹{int(income):,}) {cmp_txt} of ₹{int(c.min_value):,}",
                     None,
                     None,
                 )
@@ -795,18 +821,24 @@ class EligibilityEngine:
                     return EvaluationStatus.ELIGIBLE, f"Institution requirement met: {inst}", None, None
                 return EvaluationStatus.INELIGIBLE, f"Institution '{inst}' does not meet requirement: {c.description}", None, None
             
-            # General course / study level
-            val = ans or p.education_course or p.study_level
-            if not val:
-                q = c.question or f"What course or education qualification are you currently enrolled in?"
+            # General course / study level (check both education_course & study_level without losing matches)
+            candidate_vals = [ans] if ans else [v for v in (p.education_course, p.study_level) if v]
+            if not candidate_vals:
+                q = c.question or "What course or education qualification are you currently enrolled in?"
                 item = MissingInfoItem(
                     rule_id=c.rule_id, field_name="education_course", question=q, description=c.description
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
-            
-            norm_val = _norm(val)
-            if norm_val in allowed:
-                return EvaluationStatus.ELIGIBLE, f"Education qualification '{val}' matches requirement", None, None
+
+            for candidate in candidate_vals:
+                if _norm(candidate) in allowed:
+                    return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
+            if any(_norm(candidate) in ("other", "specify", "partial", "ambiguous") for candidate in candidate_vals):
+                q = c.question or f"Please clarify your education level or course for: {c.description}"
+                return EvaluationStatus.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
+                    rule_id=c.rule_id, field_name="education_course", question=q, description=c.description
+                ), None
+            val = candidate_vals[0]
             return (
                 EvaluationStatus.INELIGIBLE,
                 f"Education qualification '{val}' does not match required: {', '.join(c.allowed_values or [c.description])}",
@@ -871,26 +903,20 @@ class EligibilityEngine:
             if not is_pwd:
                 return EvaluationStatus.INELIGIBLE, "Scheme is restricted to Persons with Disabilities (PwD)", None, None
             
-            if c.min_value is not None:
+            if c.min_value is not None or c.max_value is not None:
                 pct = p.disability_percentage
                 if pct is None:
-                    q = c.question or f"What is your certified disability percentage?"
-                    item = MissingInfoItem(
-                        rule_id=c.rule_id, field_name="disability_percentage", question=q, description=c.description
-                    )
-                    return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
-                if pct < c.min_value:
-                    return EvaluationStatus.INELIGIBLE, f"Disability percentage ({pct}%) is below minimum required {c.min_value}%", None, None
-            
-            if c.max_value is not None:
-                if p.disability_percentage is None:
                     q = c.question or "What is your certified disability percentage?"
                     item = MissingInfoItem(
                         rule_id=c.rule_id, field_name="disability_percentage", question=q, description=c.description
                     )
                     return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
-                if p.disability_percentage > c.max_value:
-                    return E.INELIGIBLE, c.description, None, None
+                if c.min_value is not None and (pct <= c.min_value if c.min_exclusive else pct < c.min_value):
+                    rel = "strictly above" if c.min_exclusive else "minimum required"
+                    return EvaluationStatus.INELIGIBLE, f"Disability percentage ({pct}%) does not meet {rel} {c.min_value}%", None, None
+                if c.max_value is not None and (pct >= c.max_value if c.max_exclusive else pct > c.max_value):
+                    rel = "strictly below" if c.max_exclusive else "maximum allowed"
+                    return EvaluationStatus.INELIGIBLE, f"Disability percentage ({pct}%) exceeds {rel} {c.max_value}%", None, None
             return EvaluationStatus.ELIGIBLE, "Disability requirement met", None, None
 
         # 10. CUSTOM / BESPOKE QUESTIONS
@@ -999,19 +1025,23 @@ class StructuredRuleExtractor:
             else:
                 warnings.append(f"Inconsistent age range found: {min_a} > {max_a}")
         else:
-            above_age = re.search(r"(?:above|more\s*than|minimum|at least|age\s*is|age\s*should\s*be\s*more\s*than)\s*(\d{1,2})\s*(?:years|yrs)?", elig_text, re.I)
-            upper_age = re.search(r"(?:up\s*to|maximum\s*age|below|not\s*exceed(?:ing)?)\s*(\d{1,2})\s*(?:years|yrs)", elig_text, re.I)
+            above_age = re.search(r"(above|more\s*than|greater\s*than|minimum|at\s*least|age\s*is|age\s*should\s*be\s*more\s*than)\s*(\d{1,2})\s*(?:years|yrs)?", elig_text, re.I)
+            upper_age = re.search(r"(up\s*to|maximum\s*age|below|less\s*than|under|not\s*exceed(?:ing)?)\s*(\d{1,2})\s*(?:years|yrs)", elig_text, re.I)
             if above_age or upper_age:
-                min_a = float(above_age.group(1)) if above_age else None
-                max_a = float(upper_age.group(1)) if upper_age else None
-                if min_a is not None and max_a is not None and min_a > max_a:
-                    warnings.append(f"Inconsistent age bounds: {min_a} > {max_a}")
+                min_a = float(above_age.group(2)) if above_age else None
+                min_exc = bool(above_age and re.fullmatch(r"above|more\s*than|greater\s*than|age\s*should\s*be\s*more\s*than", above_age.group(1), re.I))
+                max_a = float(upper_age.group(2)) if upper_age else None
+                max_exc = bool(upper_age and re.fullmatch(r"below|less\s*than|under", upper_age.group(1), re.I))
+                if min_a is not None and max_a is not None and (min_a > max_a or (min_a == max_a and (min_exc or max_exc))):
+                    warnings.append(f"Inconsistent age bounds: {min_a} vs {max_a}")
                 else:
                     desc_parts = []
                     if min_a is not None:
-                        desc_parts.append(f"Minimum age {int(min_a)} years")
+                        lbl = "above" if min_exc else "Minimum age"
+                        desc_parts.append(f"Age {lbl} {int(min_a)} years" if min_exc else f"Minimum age {int(min_a)} years")
                     if max_a is not None:
-                        desc_parts.append(f"Maximum age {int(max_a)} years")
+                        lbl = "below" if max_exc else "Maximum age"
+                        desc_parts.append(f"Age {lbl} {int(max_a)} years" if max_exc else f"Maximum age {int(max_a)} years")
                     conditions.append(
                         Criterion(
                             rule_id=f"{scheme_key}_age_{rule_counter}",
@@ -1020,6 +1050,8 @@ class StructuredRuleExtractor:
                             description=", ".join(desc_parts),
                             min_value=min_a,
                             max_value=max_a,
+                            min_exclusive=min_exc,
+                            max_exclusive=max_exc,
                             question="What is your date of birth or age?",
                             is_clear=True,
                         )
@@ -1056,11 +1088,13 @@ class StructuredRuleExtractor:
             )
             rule_counter += 1
 
-        # 4. Income limit heuristic (e.g. "income does not exceed 2.5 lakh" or "income less than 2,00,000")
-        inc_match = re.search(r"income\s*(?:not\s*exceed(?:ing)?|less\s*than|below|up\s*to)\s*(?:rs\.?|inr|₹)?\s*([\d\.,]+)\s*(lakh|lac)?", elig_text, re.I)
+        # 4. Income limit heuristic (e.g. "income does not exceed 2.5 lakh" or "income below 2,00,000")
+        inc_match = re.search(r"income\s*(not\s*exceed(?:ing)?|less\s*than|below|up\s*to)\s*(?:rs\.?|inr|₹)?\s*([\d\.,]+)\s*(lakh|lac)?", elig_text, re.I)
         if inc_match:
-            raw_amt = inc_match.group(1).replace(",", "")
-            is_lakh = bool(inc_match.group(2))
+            inc_op = inc_match.group(1)
+            inc_exc = bool(re.fullmatch(r"less\s*than|below", inc_op, re.I))
+            raw_amt = inc_match.group(2).replace(",", "")
+            is_lakh = bool(inc_match.group(3))
             try:
                 limit = float(raw_amt) * (100000.0 if is_lakh else 1.0)
                 conditions.append(
@@ -1068,9 +1102,10 @@ class StructuredRuleExtractor:
                         rule_id=f"{scheme_key}_income_{rule_counter}",
                         condition_type=ConditionType.INCOME,
                         field_name="annual_income",
-                        description=f"Annual family income up to ₹{int(limit):,}",
+                        description=f"Annual family income {'below' if inc_exc else 'up to'} ₹{int(limit):,}",
                         max_value=limit,
-                        question=f"Is your annual family income below ₹{int(limit):,}?",
+                        max_exclusive=inc_exc,
+                        question=f"Is your annual family income {'below' if inc_exc else 'up to'} ₹{int(limit):,}?",
                         is_clear=True,
                     )
                 )
