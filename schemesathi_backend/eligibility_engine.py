@@ -1258,8 +1258,53 @@ class StructuredRuleExtractor:
             except ValueError:
                 warnings.append(f"Failed to parse income limit: {inc_match.group(0)}")
 
-        # 5. Social Category (SC / ST / OBC / Minority)
-        if re.search(r"\b(sc\s*/\s*st|scheduled\s*caste|scheduled\s*tribe)\b", elig_text, re.I):
+        # 5. Social Category (SC / ST / OBC / EWS) & OR alternative detection
+        subgroups: List[ConditionGroup] = []
+        or_cat_bpl = re.search(
+            r"(?:either\s+)?(sc\s*/\s*st(?:\s*/\s*obc)?|scheduled\s*caste(?:s)?|scheduled\s*tribe(?:s)?)"
+            r"\s*(?:or|/)\s*(bpl|below\s*poverty\s*line|ews|economically\s*weaker)",
+            elig_text,
+            re.I,
+        )
+        if or_cat_bpl:
+            cats = ["SC", "ST", "OBC"] if "obc" in or_cat_bpl.group(1).lower() else ["SC", "ST"]
+            bpl_tag = "EWS" if "ews" in or_cat_bpl.group(2).lower() or "economically" in or_cat_bpl.group(2).lower() else "BPL"
+            alt_conditions = [
+                Criterion(
+                    rule_id=f"{scheme_key}_or_cat_{rule_counter}",
+                    condition_type=ConditionType.CATEGORY,
+                    field_name="social_category",
+                    description=f"Belong to {'/'.join(cats)} category",
+                    allowed_values=cats,
+                    question=f"Do you belong to {'/'.join(cats)} category?",
+                    is_clear=True,
+                ),
+                Criterion(
+                    rule_id=f"{scheme_key}_or_alt_{rule_counter + 1}",
+                    condition_type=ConditionType.CATEGORY if bpl_tag == "EWS" else ConditionType.DOCUMENTS,
+                    field_name="social_category" if bpl_tag == "EWS" else "bpl_card_status",
+                    description="Belong to EWS category" if bpl_tag == "EWS" else "Hold a valid BPL Card / Below Poverty Line status",
+                    allowed_values=["EWS"] if bpl_tag == "EWS" else ["Yes", "yes", "BPL Card"],
+                    question="Do you belong to EWS category?" if bpl_tag == "EWS" else "Do you hold a BPL Card / Below Poverty Line status?",
+                    is_clear=True,
+                ),
+            ]
+            subgroups.append(ConditionGroup(operator=RuleOperator.OR, conditions=alt_conditions))
+            rule_counter += 2
+        elif re.search(r"\b(sc\s*/\s*st\s*/\s*obc)\b", elig_text, re.I):
+            conditions.append(
+                Criterion(
+                    rule_id=f"{scheme_key}_cat_{rule_counter}",
+                    condition_type=ConditionType.CATEGORY,
+                    field_name="social_category",
+                    description="Belong to SC, ST or OBC category",
+                    allowed_values=["SC", "ST", "OBC"],
+                    question="Do you belong to SC, ST or OBC category?",
+                    is_clear=True,
+                )
+            )
+            rule_counter += 1
+        elif re.search(r"\b(sc\s*/\s*st|scheduled\s*caste|scheduled\s*tribe)\b", elig_text, re.I):
             conditions.append(
                 Criterion(
                     rule_id=f"{scheme_key}_cat_{rule_counter}",
@@ -1416,7 +1461,41 @@ class StructuredRuleExtractor:
             )
             rule_counter += 1
 
-        # 7e. Income-tax / govt-employee exclusion heuristic
+        # 7e. Income-tax, Govt Employee & Institutional exclusions + OR occupation alternatives
+        if re.search(
+            r"(?:small\s+and\s+marginal\s+farmer|landholding\s+farmer)[^.;]{0,30}\bor\b[^.;]{0,40}(?:landless|tenant|sharecropper|agricultural\s*labou?rer)",
+            elig_text,
+            re.I,
+        ):
+            # Replace simple Farmer-only rule if already added with inclusive OR group
+            conditions = [c for c in conditions if not (c.condition_type == ConditionType.OCCUPATION and c.allowed_values == ["Farmer"])]
+            subgroups.append(
+                ConditionGroup(
+                    operator=RuleOperator.OR,
+                    conditions=[
+                        Criterion(
+                            rule_id=f"{scheme_key}_or_farmer_{rule_counter}",
+                            condition_type=ConditionType.OCCUPATION,
+                            field_name="occupation",
+                            description="Small or marginal / landholding farmer",
+                            allowed_values=["Farmer"],
+                            question="Are you a farmer or cultivator?",
+                            is_clear=True,
+                        ),
+                        Criterion(
+                            rule_id=f"{scheme_key}_or_labour_{rule_counter + 1}",
+                            condition_type=ConditionType.OCCUPATION,
+                            field_name="occupation",
+                            description="Landless / tenant agricultural labourer",
+                            allowed_values=["Daily Wage / Construction", "Agricultural Labourer", "Tenant Farmer"],
+                            question="Are you a landless or tenant agricultural labourer?",
+                            is_clear=True,
+                        ),
+                    ],
+                )
+            )
+            rule_counter += 2
+
         if re.search(r"\b(?:income[-\s]*tax\s*pay(?:er|ee)|paying\s*income\s*tax)\b", elig_text, re.I):
             conditions.append(
                 Criterion(
@@ -1426,6 +1505,34 @@ class StructuredRuleExtractor:
                     description="Applicant or family member must not be an income tax payer",
                     excluded_values=["Yes", "yes", "true", "True"],
                     question="Are you or a household member an income tax payer?",
+                    is_clear=True,
+                )
+            )
+            rule_counter += 1
+
+        if re.search(r"\b(?:serving\s+or\s+retired\s+government|government\s+(?:employee|servant)s?\s+(?:are\s+)?(?:not\s+eligible|excluded)|exclud(?:es|ing)[^.;]{0,40}government\s+employee)", elig_text, re.I):
+            conditions.append(
+                Criterion(
+                    rule_id=f"{scheme_key}_excl_govt_{rule_counter}",
+                    condition_type=ConditionType.CUSTOM,
+                    field_name="govt_employee",
+                    description="Serving or retired government employees are excluded",
+                    excluded_values=["Yes", "yes", "true", "True"],
+                    question="Are you or an immediate family member a serving or retired government employee?",
+                    is_clear=True,
+                )
+            )
+            rule_counter += 1
+
+        if re.search(r"\b(?:institutional\s+land\s*holders?)\b[^.;]{0,30}\b(?:exclud(?:ed|es|ing)?|not\s+eligible|ineligible)|(?:exclud(?:ed|es|ing)?|not\s+eligible)[^.;]{0,30}\binstitutional\s+land\s*holders?", elig_text, re.I):
+            conditions.append(
+                Criterion(
+                    rule_id=f"{scheme_key}_excl_inst_{rule_counter}",
+                    condition_type=ConditionType.CUSTOM,
+                    field_name="institutional_landholder",
+                    description="Institutional landholders are excluded",
+                    excluded_values=["Yes", "yes", "true", "True"],
+                    question="Is the application on behalf of an institutional landholder?",
                     is_clear=True,
                 )
             )
@@ -1519,7 +1626,7 @@ class StructuredRuleExtractor:
 
         # 8. Check for ambiguity/unclear condition
         has_unclear = False
-        if len(elig_text) > 30 and not conditions:
+        if len(elig_text) > 30 and not conditions and not subgroups:
             # Complex text where heuristic couldn't safely extract structured rules
             conditions.append(
                 Criterion(
@@ -1557,8 +1664,17 @@ class StructuredRuleExtractor:
             ApprovalStatus.NEEDS_ADMIN_REVIEW if has_unclear else ApprovalStatus.PENDING_REVIEW
         )
 
-        clear_count = sum(1 for c in conditions if c.is_clear)
-        conf = 0.40 if has_unclear else (min(0.98, 0.72 + clear_count * 0.06) if conditions else 0.65)
+        def _count_clear(g: ConditionGroup) -> int:
+            return sum(1 for c in g.conditions if c.is_clear) + sum(_count_clear(sg) for sg in g.subgroups)
+
+        root_group = ConditionGroup(
+            operator=RuleOperator.AND,
+            conditions=conditions,
+            subgroups=subgroups,
+        )
+
+        clear_count = _count_clear(root_group)
+        conf = 0.40 if has_unclear else (min(0.98, 0.72 + clear_count * 0.06) if clear_count else 0.65)
         model_tag = f"{llm_name}+heuristic-v2" if llm_name else "rule-heuristic-extractor-v2"
 
         today_str = _today_ist().isoformat()
@@ -1584,11 +1700,6 @@ class StructuredRuleExtractor:
             confidence_score=round(conf, 2),
             warnings=warnings,
             raw_response=json.dumps(llm_answers, ensure_ascii=False) if llm_answers else None,
-        )
-
-        root_group = ConditionGroup(
-            operator=RuleOperator.AND,
-            conditions=conditions,
         )
 
         return StructuredSchemeRules(
