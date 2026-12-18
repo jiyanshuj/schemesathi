@@ -110,6 +110,140 @@ def validate_coverage(rules, passages):
             raise ValueError("Invalid document guidance URL")
 
 
+def _extract_numeric_magnitudes(text: str) -> set[float]:
+    vals: set[float] = set()
+    clean = (text or "").replace(",", "")
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(lakh|lac|crore)?", clean, re.I):
+        try:
+            num = float(m.group(1))
+        except ValueError:
+            continue
+        unit = (m.group(2) or "").lower()
+        if unit in ("lakh", "lac"):
+            vals.add(round(num * 100000.0, 2))
+        elif unit == "crore":
+            vals.add(round(num * 10000000.0, 2))
+        else:
+            vals.add(round(num, 2))
+    return vals
+
+
+def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
+    """Semantic check ensuring a machine-extracted Criterion is faithfully entailed by quote."""
+    q = " ".join((quote or "").split())
+    qf = q.casefold()
+    if len(q) < 10:
+        return False, "Quotation too short"
+    ctype = criterion.condition_type.value
+    nums = _extract_numeric_magnitudes(q)
+
+    if criterion.min_value is not None:
+        target = round(float(criterion.min_value), 2)
+        if not any(abs(v - target) <= 0.01 for v in nums):
+            return False, f"min_value {criterion.min_value} not grounded in quotation"
+        if criterion.min_exclusive and not re.search(r"\b(?:above|more\s+than|greater\s+than|over|exceeding)\b", qf):
+            return False, "Strict lower bound lacks exclusive wording in quotation"
+
+    if criterion.max_value is not None:
+        target = round(float(criterion.max_value), 2)
+        if not any(abs(v - target) <= 0.01 for v in nums):
+            return False, f"max_value {criterion.max_value} not grounded in quotation"
+        if criterion.max_exclusive and not re.search(r"\b(?:below|less\s+than|under)\b", qf):
+            return False, "Strict upper bound lacks exclusive wording in quotation"
+        if re.search(r"\b(?:minimum|at\s+least)\s+" + str(int(target)) if target.is_integer() else "", qf):
+            # Reject inverted upper/lower bounds unless range ("between X and Y") is stated
+            if not re.search(r"\b(?:between|to|-|up\s*to|maximum|below|less\s+than|not\s+exceed)\b", qf):
+                return False, "Upper bound conflicts with minimum wording in quotation"
+
+    if ctype == "gender" and criterion.allowed_values == ["Female"]:
+        if re.search(r"\b(?:men\s+and\s+women|both\s+male\s+and\s+female|all\s+genders?)\b", qf):
+            return False, "Gender restriction contradicted by inclusive wording"
+        if not re.search(r"\b(?:women|woman|female|girl|girls|widow|kanya|kalyani|mahila)\b", qf):
+            return False, "Women/girl criterion not stated in quotation"
+
+    if ctype == "state" and criterion.allowed_values:
+        if not any(v.casefold() in qf for v in criterion.allowed_values):
+            return False, f"State {criterion.allowed_values} absent from quotation"
+
+    if ctype == "category" and criterion.allowed_values:
+        tokens = []
+        for v in criterion.allowed_values:
+            vf = v.casefold()
+            tokens.append(vf)
+            if vf == "sc":
+                tokens.append("scheduled caste")
+            elif vf == "st":
+                tokens.append("scheduled tribe")
+            elif vf == "obc":
+                tokens.append("other backward")
+            elif vf == "ews":
+                tokens.append("economically weaker")
+        if not any(t in qf for t in tokens):
+            return False, f"Social category {criterion.allowed_values} absent from quotation"
+
+    if ctype == "occupation" and criterion.allowed_values:
+        occ_syns = {
+            "student": ("student", "students", "scholarship", "vidyarthi", "enrol", "school", "college", "course"),
+            "farmer": ("farmer", "farmers", "cultivator", "kisan", "krishak", "agriculture", "agricultural", "landholding"),
+            "worker": ("worker", "labour", "labor", "shramik", "karmakaar", "unorganised", "unorganized", "construction"),
+        }
+        matched = False
+        for v in criterion.allowed_values:
+            vf = v.casefold()
+            if vf in qf:
+                matched = True
+                break
+            for group_words in occ_syns.values():
+                if any(w in vf for w in group_words) and any(re.search(r"\b" + re.escape(w), qf) for w in group_words):
+                    matched = True
+                    break
+            if matched:
+                break
+        if not matched:
+            return False, f"Occupation {criterion.allowed_values} absent from quotation"
+
+    if criterion.excluded_values and "income_tax" in criterion.field_name:
+        if not re.search(r"tax", qf):
+            return False, "Income tax exclusion absent from quotation"
+    if criterion.excluded_values and "govt_employee" in criterion.field_name:
+        if not re.search(r"government|govt|public\s+sector", qf):
+            return False, "Government employee exclusion absent from quotation"
+
+    return True, "ok"
+
+
+def verify_scheme_rules_semantically(rules, passages) -> tuple[bool, list[str]]:
+    """Run structural + semantic entailment verification for machine auto-publication."""
+    errors: list[str] = []
+    try:
+        validate_coverage(rules, passages)
+    except ValueError as exc:
+        return False, [str(exc)]
+
+    by_rule_id: dict[str, list] = {}
+    for p in passages:
+        for rid in p.rule_ids:
+            by_rule_id.setdefault(rid, []).append(p)
+
+    for c in criteria(rules.root_group):
+        ps = by_rule_id.get(c.rule_id) or []
+        if not ps:
+            errors.append(f"No passage covers rule {c.rule_id}")
+            continue
+        ok_any = False
+        last_reason = "No matching passage"
+        for p in ps:
+            ok, reason = verify_rule_against_passage(c, p.quote)
+            if ok:
+                ok_any = True
+                break
+            last_reason = reason
+        if not ok_any:
+            errors.append(f"{c.rule_id}: {last_reason}")
+
+    return len(errors) == 0, errors
+
+
 def collect(doc, rules, passages):
     validate_coverage(rules, passages)
     sources = {}
