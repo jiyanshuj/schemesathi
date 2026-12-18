@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../auth/auth.dart';
 import 'app_preferences.dart';
+import 'document_catalogue.dart';
 import 'form_service.dart';
 
 /// 5-Step Citizen Profile Setup Form matching Stitch Civic Trust & Discovery design
@@ -46,9 +47,13 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   final TextEditingController _tehsilController = TextEditingController();
   String _selectedAreaType = ''; // rural, urban, peri_urban
   String _selectedDomicileStatus = ''; // yes, in_progress, no
-  bool _localResidenceOutside = false;
-  bool _localResidenceOutsideTouched = false;
+  bool? _localResidenceOutside;
+  String _selectedTehsil = '';
   String _selectedOccupation = '';
+  String _farmerLandStatus = '';
+  String _employmentSector = '';
+  String _businessStatus = '';
+  String _selectedIncomeBracket = '';
   String _studyLevel = '';
   String _selectedCourse = '';
   String _institutionType = '';
@@ -59,11 +64,14 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   String _socialCategory = '';
   String _casteCertStatus = '';
   String _pwdStatus = '';
+  final TextEditingController _disabilityPctController =
+      TextEditingController();
   String _minorityStatus = '';
   String _incomeCertStatus = '';
 
   // STEP 5 STATE: Selected documents set
   final Set<String> _selectedDocuments = {};
+  final ScrollController _formScrollController = ScrollController();
   final _income = TextEditingController();
   final _household = TextEditingController();
   List<String> _documents = [];
@@ -72,6 +80,33 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   String? _draftMessage;
   bool _loadFailed = false;
   bool _docsFailed = false;
+  Map<String, dynamic> _existingSchemeAnswers = {};
+
+  static const List<String> _incomeBrackets = [
+    'Below ₹1,00,000',
+    '₹1,00,001 - ₹1,50,000',
+    '₹1,50,001 - ₹2,50,000',
+    '₹2,50,001 - ₹5,00,000',
+    '₹5,00,001 - ₹8,00,000',
+    'Above ₹8,00,000',
+    'Prefer Not to Say',
+  ];
+
+  static const Map<String, List<String>> _districtTehsilsMap = {
+    'Lucknow': ['Lucknow Sadar', 'Malihabad', 'Mohanlalganj', 'Bakshi Ka Talab', 'Sarojini Nagar'],
+    'Varanasi': ['Varanasi Sadar', 'Pindra', 'Raja Talab'],
+    'Pune': ['Pune City', 'Haveli', 'Baramati', 'Junnar', 'Maval', 'Mulshi'],
+    'Mumbai City': ['Fort', 'Byculla', 'Dadar', 'Parel'],
+    'Bhopal': ['Huzur', 'Berasia', 'Kolar'],
+    'Indore': ['Indore', 'Depalpur', 'Mhow (Dr. Ambedkar Nagar)', 'Sanwer'],
+    'Jaipur': ['Jaipur', 'Amber', 'Bassi', 'Chomu', 'Sanganer'],
+    'Patna': ['Patna Sadar', 'Danapur', 'Barh', 'Masaurhi'],
+    'Ahmedabad': ['Ahmedabad City', 'Daskroi', 'Dholka', 'Sanand'],
+    'Bengaluru Urban': ['Bengaluru North', 'Bengaluru South', 'Bengaluru East', 'Yelahanka', 'Anekal'],
+    'Chennai': ['Egmore', 'Guindy', 'Mylapore', 'Perambur', 'Sholinganallur'],
+  };
+
+  List<String> get _currentTehsils => _districtTehsilsMap[_selectedDistrict] ?? const [];
 
   final List<String> _statesList = [
     'Andhra Pradesh',
@@ -992,15 +1027,61 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
 
     try {
       final saved = await FormService.request('/profile');
-      final profile = {...saved, ...?saved['draft'] as Map<String, dynamic>?};
+      final Map<String, dynamic> profile = Map<String, dynamic>.from(saved);
+      final rawDraft = saved['draft'];
+      if (rawDraft is Map<String, dynamic> && rawDraft.isNotEmpty) {
+        for (final entry in rawDraft.entries) {
+          final k = entry.key;
+          final v = entry.value;
+          if (k == 'documents') {
+            if (v is List && v.isNotEmpty) {
+              profile[k] = v;
+            }
+          } else if (v != null && (v is! String || v.trim().isNotEmpty)) {
+            profile[k] = v;
+          }
+        }
+      }
+
       if (mounted) {
-        _income.text = profile['annual_income']?.toString() ?? '';
+        final rawAns = profile['scheme_answers'];
+        _existingSchemeAnswers = rawAns is Map
+            ? Map<String, dynamic>.from(rawAns)
+            : {};
+        _farmerLandStatus =
+            (_existingSchemeAnswers['profile:farmer_land_status'] ?? '')
+                .toString();
+        _employmentSector =
+            (_existingSchemeAnswers['profile:employment_sector'] ?? '')
+                .toString();
+        _businessStatus =
+            (_existingSchemeAnswers['profile:business_status'] ?? '')
+                .toString();
+        _selectedIncomeBracket =
+            (_existingSchemeAnswers['profile:income_bracket'] ?? '').toString();
+
+        final rawIncome = profile['annual_income']?.toString().trim() ?? '';
+        if (RegExp(r'^[0-9]+([.][0-9]+)?$').hasMatch(rawIncome)) {
+          _income.text = rawIncome;
+        } else if (_incomeBrackets.contains(rawIncome)) {
+          _selectedIncomeBracket = rawIncome;
+        } else if (rawIncome.isNotEmpty) {
+          _income.text = rawIncome;
+        }
+
         _household.text = profile['household_size']?.toString() ?? '';
+        if (profile['disability_percentage'] != null) {
+          _disabilityPctController.text =
+              profile['disability_percentage'].toString();
+        }
         _consent = [
           'social_category',
+          'caste_certificate_status',
           'pwd_status',
           'minority_status',
-        ].any((key) => (profile[key] ?? '').toString().isNotEmpty);
+          'income_certificate_status',
+          'disability_percentage',
+        ].any((key) => (profile[key] ?? '').toString().trim().isNotEmpty);
       }
       if (mounted) {
         setState(() {
@@ -1040,7 +1121,13 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           }
 
           if (profile['tehsil'] != null) {
-            _tehsilController.text = profile['tehsil'].toString();
+            final t = profile['tehsil'].toString().trim();
+            _tehsilController.text = t;
+            if (_currentTehsils.contains(t)) {
+              _selectedTehsil = t;
+            } else if (t.isNotEmpty) {
+              _selectedTehsil = 'Other';
+            }
           }
 
           if (profile['area_type'] != null) {
@@ -1051,9 +1138,8 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
             _selectedDomicileStatus = profile['domicile_status'].toString();
           }
 
-          if (profile['local_residence_outside'] != null) {
-            _localResidenceOutside = profile['local_residence_outside'] == true;
-            _localResidenceOutsideTouched = true;
+          if (profile['local_residence_outside'] is bool) {
+            _localResidenceOutside = profile['local_residence_outside'] as bool;
           }
 
           if (profile['occupation'] != null) {
@@ -1104,12 +1190,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           }
 
           if (profile['documents'] is List) {
-            _selectedDocuments.clear();
-            for (var doc in profile['documents']) {
-              if (doc is String && doc.isNotEmpty) {
-                _selectedDocuments.add(doc);
-              }
-            }
+            _selectedDocuments
+              ..clear()
+              ..addAll(DocumentCatalog.normalizeList(profile['documents'] as List));
           }
         });
       }
@@ -1130,6 +1213,8 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     _income.dispose();
     _household.dispose();
     _schoolCollegeController.dispose();
+    _disabilityPctController.dispose();
+    _formScrollController.dispose();
     super.dispose();
   }
 
@@ -1195,12 +1280,25 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       _showError('Use numbers or leave these fields blank.');
       return;
     }
+    if (_currentStep == 4 &&
+        _consent &&
+        _pwdStatus == 'Yes' &&
+        _disabilityPctController.text.trim().isNotEmpty) {
+      final pct = double.tryParse(_disabilityPctController.text.trim());
+      if (pct == null || pct < 0 || pct > 100) {
+        _showError('Disability percentage must be between 0 and 100.');
+        return;
+      }
+    }
     if (_currentStep == 4) _loadDocuments();
     if (_currentStep < 5) {
       setState(() {
         _currentStep++;
         _draftMessage = null;
       });
+      if (_formScrollController.hasClients) {
+        _formScrollController.jumpTo(0);
+      }
     } else {
       _submitForm();
     }
@@ -1209,6 +1307,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   void _prevStep() {
     if (_currentStep > 1) {
       setState(() => _currentStep--);
+      if (_formScrollController.hasClients) {
+        _formScrollController.jumpTo(0);
+      }
     } else {
       Navigator.of(context).maybePop();
     }
@@ -1218,6 +1319,52 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message), backgroundColor: Colors.redAccent),
     );
+  }
+
+  String _effectiveIncomeValue() {
+    final exact = _income.text.trim();
+    if (exact.isNotEmpty) return exact;
+    if (_selectedIncomeBracket.isNotEmpty &&
+        _selectedIncomeBracket != 'Prefer Not to Say') {
+      return _selectedIncomeBracket;
+    }
+    return '';
+  }
+
+  String _effectiveTehsilValue() {
+    if (_currentTehsils.isNotEmpty) {
+      if (_selectedTehsil == 'Other') return _tehsilController.text.trim();
+      return _selectedTehsil;
+    }
+    return _tehsilController.text.trim();
+  }
+
+  Map<String, dynamic> _extraProfileUpdates() {
+    final schemeUpdates = <String, dynamic>{};
+    final desired = {
+      'profile:farmer_land_status':
+          _selectedOccupation == 'Farmer' ? _farmerLandStatus : '',
+      'profile:employment_sector':
+          _selectedOccupation == 'Salaried Employee' ? _employmentSector : '',
+      'profile:business_status': (_selectedOccupation == 'Business Owner' ||
+              _selectedOccupation == 'Self-Employed')
+          ? _businessStatus
+          : '',
+      'profile:income_bracket': _selectedIncomeBracket,
+    };
+    for (final entry in desired.entries) {
+      if (entry.value.trim().isNotEmpty) {
+        schemeUpdates[entry.key] = entry.value.trim();
+      } else if (_existingSchemeAnswers.containsKey(entry.key)) {
+        schemeUpdates[entry.key] = null;
+      }
+    }
+    final pct = double.tryParse(_disabilityPctController.text.trim());
+    return {
+      if (schemeUpdates.isNotEmpty) 'scheme_answers': schemeUpdates,
+      if (_consent && _pwdStatus == 'Yes' && pct != null && pct >= 0 && pct <= 100)
+        'disability_percentage': pct,
+    };
   }
 
   CitizenFormData _formData() {
@@ -1238,7 +1385,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       maritalStatus: _selectedMaritalStatus,
       state: _selectedState,
       district: effectiveDistrict,
-      tehsil: _tehsilController.text.trim(),
+      tehsil: _effectiveTehsilValue(),
       areaType: _selectedAreaType,
       domicileStatus: _selectedDomicileStatus,
       localResidenceOutside: _localResidenceOutside,
@@ -1252,12 +1399,16 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           ? _schoolCollegeController.text.trim()
           : '',
       socialCategory: _consent ? _socialCategory : '',
-      casteCertificateStatus: _consent ? _casteCertStatus : '',
+      casteCertificateStatus: _consent &&
+              _socialCategory != 'General (Unreserved)' &&
+              _socialCategory != 'Not Sure / General / Unspecified'
+          ? _casteCertStatus
+          : '',
       pwdStatus: _consent ? _pwdStatus : '',
       minorityStatus: _consent ? _minorityStatus : '',
       incomeCertificateStatus: _consent ? _incomeCertStatus : '',
-      annualIncome: _income.text.trim(),
-      documents: _selectedDocuments.toList(),
+      annualIncome: _effectiveIncomeValue(),
+      documents: DocumentCatalog.normalizeList(_selectedDocuments),
       email: effectiveEmail,
       clerkUserId: clerkUid,
     );
@@ -1269,9 +1420,11 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       _draftSaving = true;
       _draftMessage = null;
     });
-    final res = await FormService.instance.updateProfile({
+    final payload = <String, dynamic>{
       'draft': _formData().toJson(),
-    });
+      ..._extraProfileUpdates(),
+    };
+    final res = await FormService.instance.updateProfile(payload);
     if (mounted) {
       setState(() {
         _draftSaving = false;
@@ -1289,6 +1442,10 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       final result = await FormService.instance.submitCitizenProfile(
         _formData(),
       );
+      final extras = _extraProfileUpdates();
+      if (extras.isNotEmpty) {
+        await FormService.instance.updateProfile(extras);
+      }
       await AppPreferences.instance.setStateName(
         _selectedState.isEmpty ? 'All States' : _selectedState,
       );
@@ -1318,6 +1475,133 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         setState(() => _isSubmitting = false);
       }
     }
+  }
+
+  void _showSearchablePickerSheet({
+    required String title,
+    required List<String> options,
+    required String currentValue,
+    required ValueChanged<String> onSelected,
+  }) {
+    final searchCtrl = TextEditingController();
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (context, setModalState) {
+          final query = searchCtrl.text.trim().toLowerCase();
+          final filtered = query.isEmpty
+              ? options
+              : options.where((o) => o.toLowerCase().contains(query)).toList();
+          return Padding(
+            padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 680, maxHeight: 540),
+                child: Material(
+                  color: Colors.white,
+                  borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const SizedBox(height: 10),
+                      Container(
+                        width: 40,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.grey.shade300,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 14, 12, 8),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                title,
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w800,
+                                  color: primaryNavyDark,
+                                ),
+                              ),
+                            ),
+                            if (currentValue.isNotEmpty)
+                              TextButton(
+                                onPressed: () {
+                                  Navigator.pop(sheetCtx);
+                                  onSelected('');
+                                },
+                                child: const Text('Clear'),
+                              ),
+                            IconButton(
+                              icon: const Icon(Icons.close_rounded),
+                              onPressed: () => Navigator.pop(sheetCtx),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 20),
+                        child: TextField(
+                          controller: searchCtrl,
+                          onChanged: (_) => setModalState(() {}),
+                          decoration: InputDecoration(
+                            hintText: 'Type to search...',
+                            prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                            isDense: true,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Expanded(
+                        child: filtered.isEmpty
+                            ? const Center(
+                                child: Text(
+                                  'No matching option found.',
+                                  style: TextStyle(color: textSoft),
+                                ),
+                              )
+                            : ListView.separated(
+                                itemCount: filtered.length,
+                                separatorBuilder: (_, _) => const Divider(height: 1),
+                                itemBuilder: (_, idx) {
+                                  final item = filtered[idx];
+                                  final isSel = item == currentValue;
+                                  return ListTile(
+                                    title: Text(
+                                      item,
+                                      style: TextStyle(
+                                        fontWeight: isSel ? FontWeight.w700 : FontWeight.w500,
+                                        color: isSel ? primaryNavy : textMain,
+                                      ),
+                                    ),
+                                    trailing: isSel
+                                        ? const Icon(Icons.check_circle_rounded, color: primaryNavy)
+                                        : null,
+                                    onTap: () {
+                                      Navigator.pop(sheetCtx);
+                                      onSelected(item);
+                                    },
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    ).whenComplete(searchCtrl.dispose);
   }
 
   @override
@@ -1440,6 +1724,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 760),
                   child: SingleChildScrollView(
+                controller: _formScrollController,
                 physics: const BouncingScrollPhysics(),
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
@@ -1824,6 +2109,15 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     ),
                   ),
                 ),
+                if (_dobController.text.trim().isNotEmpty)
+                  IconButton(
+                    tooltip: 'Clear date of birth',
+                    icon: const Icon(Icons.close_rounded, size: 18, color: textSoft),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: () => setState(() => _dobController.clear()),
+                  ),
+                const SizedBox(width: 6),
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 8,
@@ -1857,12 +2151,21 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         ),
         const SizedBox(height: 10),
         Column(
-          children: ['Male', 'Female', 'Transgender', 'Other'].map((gender) {
+          children: [
+            ('Male', Icons.male_rounded),
+            ('Female', Icons.female_rounded),
+            ('Transgender', Icons.transgender_rounded),
+            ('Other', Icons.person_outline_rounded),
+          ].map((entry) {
+            final gender = entry.$1;
+            final icon = entry.$2;
             final isSelected = _selectedGender == gender;
             return Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: InkWell(
-                onTap: () => setState(() => _selectedGender = gender),
+                onTap: () => setState(
+                  () => _selectedGender = isSelected ? '' : gender,
+                ),
                 borderRadius: BorderRadius.circular(8),
                 child: Container(
                   padding: const EdgeInsets.symmetric(
@@ -1877,14 +2180,21 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     ),
                   ),
                   child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        gender,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: isSelected ? Colors.white : textMain,
+                      Icon(
+                        icon,
+                        color: isSelected ? Colors.white : primaryNavy,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          gender,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: isSelected ? Colors.white : textMain,
+                          ),
                         ),
                       ),
                       Icon(
@@ -1926,9 +2236,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 return ChoiceChip(
                   label: Text(status),
                   selected: isSelected,
-                  onSelected: (val) {
-                    if (val) setState(() => _selectedMaritalStatus = status);
-                  },
+                  onSelected: (val) => setState(
+                    () => _selectedMaritalStatus = val ? status : '',
+                  ),
                   selectedColor: primaryNavy,
                   backgroundColor: Colors.white,
                   labelStyle: TextStyle(
@@ -1966,71 +2276,112 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         ),
         const SizedBox(height: 20),
 
-        // State Dropdown
-        _buildFieldLabel('State / Union Territory ', required: false),
+        // Searchable State Picker
+        _buildFieldLabel('State / Union Territory', required: false),
         const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: slateBorder),
+        InkWell(
+          onTap: () => _showSearchablePickerSheet(
+            title: 'Select State / Union Territory',
+            options: _statesList,
+            currentValue: _selectedState,
+            onSelected: (val) {
+              setState(() {
+                _selectedState = val;
+                _selectedDistrict = '';
+                _otherDistrictController.clear();
+                _selectedTehsil = '';
+                _tehsilController.clear();
+              });
+            },
           ),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              isExpanded: true,
-              value: _selectedState.isEmpty ? null : _selectedState,
-              hint: const Text('Choose state (optional)'),
-              items: _statesList
-                  .map((s) => DropdownMenuItem(value: s, child: Text(s)))
-                  .toList(),
-              onChanged: (val) {
-                if (val != null) {
-                  setState(() {
-                    _selectedState = val;
-                    final districts = _currentDistricts;
-                    if (!districts.contains(_selectedDistrict)) {
-                      _selectedDistrict = '';
-                    }
-                  });
-                }
-              },
+          borderRadius: BorderRadius.circular(8),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: slateBorder),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.map_outlined, color: primaryNavy, size: 18),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _selectedState.isNotEmpty
+                        ? _selectedState
+                        : 'Search & choose state (optional)',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: _selectedState.isNotEmpty ? textMain : textSoft,
+                      fontWeight: _selectedState.isNotEmpty
+                          ? FontWeight.w600
+                          : FontWeight.w400,
+                    ),
+                  ),
+                ),
+                const Icon(Icons.search_rounded, color: textSoft, size: 18),
+              ],
             ),
           ),
         ),
         const SizedBox(height: 20),
 
-        // District Dropdown
+        // Searchable District Picker
         _buildFieldLabel(
           'District / City (Filtered by State)',
           required: false,
         ),
         const SizedBox(height: 4),
-        Text(
-          'Select a district or choose "Other" to enter manually.',
-          style: const TextStyle(fontSize: 12, color: textSoft),
+        const Text(
+          'Search & select a district, or choose "Other" to enter manually.',
+          style: TextStyle(fontSize: 12, color: textSoft),
         ),
         const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: slateBorder),
+        InkWell(
+          onTap: () => _showSearchablePickerSheet(
+            title: _selectedState.isNotEmpty
+                ? 'Districts in $_selectedState'
+                : 'Select District / City',
+            options: _currentDistricts,
+            currentValue: _selectedDistrict,
+            onSelected: (val) {
+              setState(() {
+                _selectedDistrict = val;
+                if (val != 'Other') _otherDistrictController.clear();
+                _selectedTehsil = '';
+                _tehsilController.clear();
+              });
+            },
           ),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              isExpanded: true,
-              value: _currentDistricts.contains(_selectedDistrict)
-                  ? _selectedDistrict
-                  : null,
-              hint: const Text('Choose district (optional)'),
-              items: _currentDistricts
-                  .map((d) => DropdownMenuItem(value: d, child: Text(d)))
-                  .toList(),
-              onChanged: (val) {
-                if (val != null) setState(() => _selectedDistrict = val);
-              },
+          borderRadius: BorderRadius.circular(8),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: slateBorder),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.location_on_outlined, color: primaryNavy, size: 18),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _selectedDistrict.isNotEmpty
+                        ? _selectedDistrict
+                        : 'Search & choose district (optional)',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: _selectedDistrict.isNotEmpty ? textMain : textSoft,
+                      fontWeight: _selectedDistrict.isNotEmpty
+                          ? FontWeight.w600
+                          : FontWeight.w400,
+                    ),
+                  ),
+                ),
+                const Icon(Icons.search_rounded, color: textSoft, size: 18),
+              ],
             ),
           ),
         ),
@@ -2048,14 +2399,65 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         ],
         const SizedBox(height: 20),
 
-        // Tehsil
+        // Tehsil / Block (Searchable selector where available, or optional input)
         _buildFieldLabel('Tehsil / Block / Sub-district (Optional)'),
         const SizedBox(height: 8),
-        _buildTextField(
-          controller: _tehsilController,
-          hint: 'Leave blank if not sure',
-          prefixIcon: Icons.location_city_outlined,
-        ),
+        if (_currentTehsils.isNotEmpty) ...[
+          InkWell(
+            onTap: () => _showSearchablePickerSheet(
+              title: 'Select Tehsil / Block in $_selectedDistrict',
+              options: [..._currentTehsils, 'Other'],
+              currentValue: _selectedTehsil,
+              onSelected: (val) => setState(() {
+                _selectedTehsil = val;
+                if (val != 'Other') _tehsilController.text = val;
+              }),
+            ),
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: slateBorder),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.location_city_outlined, color: primaryNavy, size: 18),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      _selectedTehsil.isNotEmpty
+                          ? _selectedTehsil
+                          : 'Choose tehsil / block (optional)',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        color: _selectedTehsil.isNotEmpty ? textMain : textSoft,
+                        fontWeight: _selectedTehsil.isNotEmpty
+                            ? FontWeight.w600
+                            : FontWeight.w400,
+                      ),
+                    ),
+                  ),
+                  const Icon(Icons.arrow_drop_down_rounded, color: textSoft),
+                ],
+              ),
+            ),
+          ),
+          if (_selectedTehsil == 'Other') ...[
+            const SizedBox(height: 10),
+            _buildTextField(
+              controller: _tehsilController,
+              hint: 'Enter Tehsil / Block name',
+              prefixIcon: Icons.location_city_outlined,
+            ),
+          ],
+        ] else
+          _buildTextField(
+            controller: _tehsilController,
+            hint: 'Leave blank if not sure',
+            prefixIcon: Icons.location_city_outlined,
+          ),
         const SizedBox(height: 20),
 
         // Area Type
@@ -2116,28 +2518,40 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         ),
         const SizedBox(height: 16),
 
-        // Local Residence Checkbox
-        CheckboxListTile(
-          contentPadding: EdgeInsets.zero,
-          value: _localResidenceOutside,
-          activeColor: primaryNavy,
-          onChanged: (val) => setState(() {
-            _localResidenceOutsideTouched = true;
-            _localResidenceOutside = val ?? false;
+        // Local Residence Outside Native State (Explicit Yes / No / Unanswered)
+        _buildFieldLabel(
+          'Are you currently residing outside your native domicile state? (Optional)',
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          'Leave unselected if unsure or not applicable. Choose Yes or No only if applicable.',
+          style: TextStyle(fontSize: 12, color: textSoft),
+        ),
+        const SizedBox(height: 10),
+        _buildRadioCard(
+          title: 'Yes, residing outside native state',
+          desc: 'I have a current local residence outside my native domicile state',
+          icon: Icons.transfer_within_a_station_rounded,
+          value: 'yes',
+          groupValue: _localResidenceOutside == null
+              ? ''
+              : (_localResidenceOutside! ? 'yes' : 'no'),
+          onChanged: (v) => setState(() {
+            _localResidenceOutside = _localResidenceOutside == true ? null : true;
           }),
-          title: const Text(
-            'Current Local Residence Certificate (if residing outside native state)',
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: textMain,
-            ),
-          ),
-          subtitle: const Text(
-            'Applicable if currently residing in a different state from your native domicile.',
-            style: TextStyle(fontSize: 11, color: textSoft),
-          ),
-          controlAffinity: ListTileControlAffinity.leading,
+        ),
+        _buildRadioCard(
+          title: 'No, residing in my native state',
+          desc: 'I live in the same state as my native domicile',
+          icon: Icons.home_outlined,
+          value: 'no',
+          groupValue: _localResidenceOutside == null
+              ? ''
+              : (_localResidenceOutside! ? 'yes' : 'no'),
+          onChanged: (v) => setState(() {
+            _localResidenceOutside =
+                _localResidenceOutside == false ? null : false;
+          }),
         ),
         const SizedBox(height: 16),
       ],
@@ -2228,7 +2642,21 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
             final title = occ['title'] as String;
             final isSelected = _selectedOccupation == title;
             return InkWell(
-              onTap: () => setState(() => _selectedOccupation = title),
+              onTap: () => setState(() {
+                final next = isSelected ? '' : title;
+                _selectedOccupation = next;
+                if (next != 'Student') {
+                  _studyLevel = '';
+                  _selectedCourse = '';
+                  _institutionType = '';
+                  _schoolCollegeController.clear();
+                }
+                if (next != 'Farmer') _farmerLandStatus = '';
+                if (next != 'Salaried Employee') _employmentSector = '';
+                if (next != 'Business Owner' && next != 'Self-Employed') {
+                  _businessStatus = '';
+                }
+              }),
               borderRadius: BorderRadius.circular(8),
               child: Container(
                 padding: const EdgeInsets.all(10),
@@ -2277,7 +2705,219 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         ),
         const SizedBox(height: 24),
 
-        // Conditional Student Fields
+        // Conditional Farmer Fields (Never assume land ownership)
+        if (_selectedOccupation == 'Farmer') ...[
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: slateBorder),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.agriculture_outlined, color: primaryNavy, size: 20),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Agricultural Activity & Land Status (Optional)',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: primaryNavyDark,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Do you own agricultural land, lease/cultivate land, or work on a farm? We never assume land ownership.',
+                  style: TextStyle(fontSize: 12, color: textSoft),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    'Own agricultural land',
+                    'Leased / Tenant cultivator',
+                    'Sharecropper / Farm worker',
+                    'Not sure / Prefer not to say',
+                  ].map((status) {
+                    final isSel = _farmerLandStatus == status;
+                    return ChoiceChip(
+                      label: Text(status),
+                      selected: isSel,
+                      onSelected: (val) => setState(
+                        () => _farmerLandStatus = val ? status : '',
+                      ),
+                      selectedColor: primaryNavy,
+                      backgroundColor: Colors.white,
+                      labelStyle: TextStyle(
+                        color: isSel ? Colors.white : textMain,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 11.5,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(6),
+                        side: BorderSide(
+                          color: isSel ? primaryNavy : slateBorder,
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 10),
+                const Text(
+                  'Applicable farmer & land records can be declared in Step 5.',
+                  style: TextStyle(fontSize: 11.5, color: textMuted),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+        ],
+
+        // Conditional Salaried Employment Sector
+        if (_selectedOccupation == 'Salaried Employee') ...[
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: slateBorder),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.badge_outlined, color: primaryNavy, size: 20),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Employment Type (Optional)',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: primaryNavyDark,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    'Government / PSU',
+                    'Private Formal',
+                    'Contract / Temporary',
+                    'Prefer not to say',
+                  ].map((sector) {
+                    final isSel = _employmentSector == sector;
+                    return ChoiceChip(
+                      label: Text(sector),
+                      selected: isSel,
+                      onSelected: (val) => setState(
+                        () => _employmentSector = val ? sector : '',
+                      ),
+                      selectedColor: primaryNavy,
+                      backgroundColor: Colors.white,
+                      labelStyle: TextStyle(
+                        color: isSel ? Colors.white : textMain,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 11.5,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(6),
+                        side: BorderSide(
+                          color: isSel ? primaryNavy : slateBorder,
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+        ],
+
+        // Conditional Business / Self-Employed Details
+        if (_selectedOccupation == 'Business Owner' ||
+            _selectedOccupation == 'Self-Employed') ...[
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: slateBorder),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.storefront_outlined, color: primaryNavy, size: 20),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Enterprise & Work Profile (Optional)',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: primaryNavyDark,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    'Registered MSME / Udyam',
+                    'Small Shop / Street Vendor',
+                    'Home-based / Freelance',
+                    'Planning to Start / Skip',
+                  ].map((status) {
+                    final isSel = _businessStatus == status;
+                    return ChoiceChip(
+                      label: Text(status),
+                      selected: isSel,
+                      onSelected: (val) => setState(
+                        () => _businessStatus = val ? status : '',
+                      ),
+                      selectedColor: primaryNavy,
+                      backgroundColor: Colors.white,
+                      labelStyle: TextStyle(
+                        color: isSel ? Colors.white : textMain,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 11.5,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(6),
+                        side: BorderSide(
+                          color: isSel ? primaryNavy : slateBorder,
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+        ],
+
+        // Conditional Student Fields (never asks personal salary)
         if (_selectedOccupation == 'Student') ...[
           Container(
             padding: const EdgeInsets.all(16),
@@ -2354,37 +2994,45 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Showing eligible courses for $_studyLevel.',
+                  _studyLevel.isNotEmpty
+                      ? 'Showing eligible courses for $_studyLevel.'
+                      : 'Choose study level above or pick a course.',
                   style: const TextStyle(fontSize: 12, color: textSoft),
                 ),
                 const SizedBox(height: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: slateBorder),
+                InkWell(
+                  onTap: () => _showSearchablePickerSheet(
+                    title: 'Select Class / Course',
+                    options: _currentCourses,
+                    currentValue: _selectedCourse,
+                    onSelected: (val) => setState(() => _selectedCourse = val),
                   ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      isExpanded: true,
-                      value: _currentCourses.contains(_selectedCourse)
-                          ? _selectedCourse
-                          : null,
-                      items: _currentCourses
-                          .map(
-                            (c) => DropdownMenuItem(
-                              value: c,
-                              child: Text(
-                                c,
-                                style: const TextStyle(fontSize: 12),
-                              ),
+                  borderRadius: BorderRadius.circular(8),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: slateBorder),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            _selectedCourse.isNotEmpty
+                                ? _selectedCourse
+                                : 'Search & select class or course',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: _selectedCourse.isNotEmpty ? textMain : textSoft,
+                              fontWeight: _selectedCourse.isNotEmpty
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
                             ),
-                          )
-                          .toList(),
-                      onChanged: (val) {
-                        if (val != null) setState(() => _selectedCourse = val);
-                      },
+                          ),
+                        ),
+                        const Icon(Icons.search_rounded, color: textSoft, size: 18),
+                      ],
                     ),
                   ),
                 ),
@@ -2402,9 +3050,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     return ChoiceChip(
                       label: Text(inst),
                       selected: isSel,
-                      onSelected: (val) {
-                        if (val) setState(() => _institutionType = inst);
-                      },
+                      onSelected: (val) => setState(
+                        () => _institutionType = val ? inst : '',
+                      ),
                       selectedColor: primaryNavy,
                       backgroundColor: Colors.white,
                       labelStyle: TextStyle(
@@ -2436,7 +3084,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           const SizedBox(height: 20),
         ],
 
-        // Annual Household Income & Household Size Card
+        // Annual Family / Household Income & Household Size Card
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
@@ -2447,14 +3095,16 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Row(
+              Row(
                 children: [
-                  Icon(Icons.currency_rupee_rounded, color: primaryNavy, size: 20),
-                  SizedBox(width: 8),
+                  const Icon(Icons.currency_rupee_rounded, color: primaryNavy, size: 20),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Annual Family Income & Household Size',
-                      style: TextStyle(
+                      _selectedOccupation == 'Student'
+                          ? 'Family / Household Income & Household Size'
+                          : 'Annual Household Income & Household Size',
+                      style: const TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w700,
                         color: primaryNavyDark,
@@ -2464,16 +3114,50 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 ],
               ),
               const SizedBox(height: 4),
-              const Text(
-                'Optional numeric details used to verify income ceilings and household criteria.',
-                style: TextStyle(fontSize: 12, color: textSoft),
+              Text(
+                _selectedOccupation == 'Student'
+                    ? 'Ask only family/household income for scholarship ceilings (personal student salary is not requested).'
+                    : 'Choose a household income bracket or enter an approximate annual figure in rupees if required.',
+                style: const TextStyle(fontSize: 12, color: textSoft),
               ),
               const SizedBox(height: 14),
-              _buildFieldLabel('Annual household income in rupees (optional)'),
+              _buildFieldLabel('Household income range (optional)'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _incomeBrackets.map((bracket) {
+                  final isSel = _selectedIncomeBracket == bracket;
+                  return ChoiceChip(
+                    label: Text(bracket),
+                    selected: isSel,
+                    onSelected: (val) => setState(
+                      () => _selectedIncomeBracket = val ? bracket : '',
+                    ),
+                    selectedColor: primaryNavy,
+                    backgroundColor: Colors.white,
+                    labelStyle: TextStyle(
+                      color: isSel ? Colors.white : textMain,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 11.5,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6),
+                      side: BorderSide(
+                        color: isSel ? primaryNavy : slateBorder,
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 14),
+              _buildFieldLabel(
+                'Exact annual household income in ₹ (optional, for numeric limits)',
+              ),
               const SizedBox(height: 6),
               _buildTextField(
                 controller: _income,
-                hint: 'e.g., 180000 (leave blank if unsure)',
+                hint: 'e.g., 180000 (leave blank if using bracket or unsure)',
                 prefixIcon: Icons.currency_rupee_rounded,
                 keyboardType: TextInputType.number,
               ),
@@ -2525,36 +3209,48 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
 
-        // Social Category Dropdown
+        // Social Category Choice Chips (single-tap, optional & toggleable)
         _buildFieldLabel('Social Category', required: false),
         const SizedBox(height: 8),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: slateBorder),
-          ),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              isExpanded: true,
-              value: _categoriesList.contains(_socialCategory)
-                  ? _socialCategory
-                  : null,
-              hint: const Text('Choose category (optional)'),
-              items: _categoriesList
-                  .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                  .toList(),
-              onChanged: (val) {
-                if (val != null) setState(() => _socialCategory = val);
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: _categoriesList.map((c) {
+            final isSelected = _socialCategory == c;
+            return ChoiceChip(
+              label: Text(c),
+              selected: isSelected,
+              onSelected: (selected) {
+                setState(() {
+                  _socialCategory = selected ? c : '';
+                  if (!selected ||
+                      c == 'General (Unreserved)' ||
+                      c == 'Not Sure / General / Unspecified') {
+                    _casteCertStatus = '';
+                  }
+                });
               },
-            ),
-          ),
+              selectedColor: primaryNavy,
+              backgroundColor: Colors.white,
+              labelStyle: TextStyle(
+                color: isSelected ? Colors.white : textMain,
+                fontWeight: FontWeight.w600,
+                fontSize: 12,
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+                side: BorderSide(
+                  color: isSelected ? primaryNavy : slateBorder,
+                ),
+              ),
+            );
+          }).toList(),
         ),
         const SizedBox(height: 20),
 
-        // Caste Certificate Status (Conditional on Affirmative Category)
-        if (_socialCategory != 'General (Unreserved)' &&
+        // Conditional on Affirmative Category
+        if (_socialCategory.isNotEmpty &&
+            _socialCategory != 'General (Unreserved)' &&
             _socialCategory != 'Not Sure / General / Unspecified') ...[
           _buildFieldLabel(
             'Caste / Category Certificate Status',
@@ -2562,7 +3258,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           ),
           const SizedBox(height: 4),
           Text(
-            'State-issued physical or digital certificate required for $_socialCategory quota / fee exemptions.',
+            'State-issued certificate for $_socialCategory quota / fee exemptions.',
             style: const TextStyle(fontSize: 12, color: textSoft),
           ),
           const SizedBox(height: 10),
@@ -2575,18 +3271,26 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
             onChanged: (v) => setState(() => _casteCertStatus = v!),
           ),
           _buildRadioCard(
+            title: 'Application Pending',
+            desc: 'Application submitted at Tehsil or CSC center',
+            icon: Icons.pending_actions_outlined,
+            value: 'Application Pending',
+            groupValue: _casteCertStatus,
+            onChanged: (v) => setState(() => _casteCertStatus = v!),
+          ),
+          _buildRadioCard(
             title: 'No',
-            desc: 'Do not possess an official certificate document',
+            desc: 'Do not possess this certificate',
             icon: Icons.cancel_outlined,
             value: 'No',
             groupValue: _casteCertStatus,
             onChanged: (v) => setState(() => _casteCertStatus = v!),
           ),
           _buildRadioCard(
-            title: 'Not Sure / In Progress / Don\'t Know',
-            desc: 'Application in progress at Tehsil or CSC center',
-            icon: Icons.pending_actions_outlined,
-            value: 'Not Sure / In Progress / Don\'t Know',
+            title: 'Not Sure / Don\'t Know',
+            desc: 'Need guidance to check or apply if matched',
+            icon: Icons.help_outline,
+            value: 'Not Sure / Don\'t Know',
             groupValue: _casteCertStatus,
             onChanged: (v) => setState(() => _casteCertStatus = v!),
           ),
@@ -2615,9 +3319,12 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 return ChoiceChip(
                   label: Text(status),
                   selected: isSel,
-                  onSelected: (val) {
-                    if (val) setState(() => _pwdStatus = status);
-                  },
+                  onSelected: (val) => setState(() {
+                    _pwdStatus = val ? status : '';
+                    if (_pwdStatus != 'Yes') {
+                      _disabilityPctController.clear();
+                    }
+                  }),
                   selectedColor: primaryNavy,
                   backgroundColor: Colors.white,
                   labelStyle: TextStyle(
@@ -2632,6 +3339,17 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 );
               }).toList(),
         ),
+        if (_pwdStatus == 'Yes') ...[
+          const SizedBox(height: 12),
+          _buildFieldLabel('Disability Percentage % (Optional)'),
+          const SizedBox(height: 6),
+          _buildTextField(
+            controller: _disabilityPctController,
+            hint: 'e.g., 40 (leave blank if unsure)',
+            prefixIcon: Icons.accessible_rounded,
+            keyboardType: TextInputType.number,
+          ),
+        ],
         const SizedBox(height: 20),
 
         // Minority Community Status
@@ -2652,9 +3370,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
             return ChoiceChip(
               label: Text(status),
               selected: isSel,
-              onSelected: (val) {
-                if (val) setState(() => _minorityStatus = status);
-              },
+              onSelected: (val) => setState(
+                () => _minorityStatus = val ? status : '',
+              ),
               selectedColor: primaryNavy,
               backgroundColor: Colors.white,
               labelStyle: TextStyle(
@@ -2691,10 +3409,18 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           onChanged: (v) => setState(() => _incomeCertStatus = v!),
         ),
         _buildRadioCard(
-          title: 'Not Sure / Don\'t Have',
-          desc: 'Will need guidance to apply if matched',
+          title: 'No',
+          desc: 'I do not currently hold an income certificate',
           icon: Icons.cancel_outlined,
-          value: 'Not Sure / Don\'t Have',
+          value: 'No',
+          groupValue: _incomeCertStatus,
+          onChanged: (v) => setState(() => _incomeCertStatus = v!),
+        ),
+        _buildRadioCard(
+          title: 'Not Sure / Don\'t Know',
+          desc: 'Will need guidance to apply if matched',
+          icon: Icons.help_outline,
+          value: 'Not Sure / Don\'t Know',
           groupValue: _incomeCertStatus,
           onChanged: (v) => setState(() => _incomeCertStatus = v!),
         ),
@@ -2705,41 +3431,6 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   // =========================================================================
   // STEP 5: DOCUMENTS & REVIEW
   // =========================================================================
-  static const Map<String, ({String tag, String desc})> _docMetadata = {
-    'Aadhaar Card': (
-      tag: 'COMMON ID',
-      desc: 'Used for identity verification and receiving DBT subsidies.',
-    ),
-    'Aadhaar Card (UIDAI)': (
-      tag: 'COMMON ID',
-      desc: 'Used for identity verification and receiving DBT subsidies.',
-    ),
-    'Enrolment and auto-debit consent form': (
-      tag: 'CONSENT',
-      desc: 'Bank or post office enrolment consent for pension or insurance.',
-    ),
-    'Mobile number': (
-      tag: 'CONTACT',
-      desc: 'Active mobile number for OTP alerts and account updates.',
-    ),
-    'Savings bank account or Jan Dhan account details with IFSC': (
-      tag: 'BANK / DBT',
-      desc: 'Active savings or PMJDY account linked for Direct Benefit Transfer.',
-    ),
-    'Annual Income Certificate': (
-      tag: 'INCOME',
-      desc: 'Tehsildar or revenue authority issued income certificate.',
-    ),
-    'State Domicile / Resident Certificate': (
-      tag: 'RESIDENCE',
-      desc: 'Validates resident eligibility for state welfare programs.',
-    ),
-    'Digital Caste Certificate (SC/ST/OBC)': (
-      tag: 'CATEGORY',
-      desc: 'State revenue barcode-verified community record.',
-    ),
-  };
-
   static const Map<String, String> _reviewFieldLabels = {
     'full_name': 'Preferred Name',
     'dob': 'Date of Birth',
@@ -2757,7 +3448,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     'education_course': 'Current Class / Course',
     'institution_type': 'Institution Type',
     'school_or_college_name': 'School / College Name',
-    'annual_income': 'Annual Household Income (₹)',
+    'annual_income': 'Annual Household Income',
     'social_category': 'Social Category',
     'caste_certificate_status': 'Caste Certificate Status',
     'pwd_status': 'Person with Disability (PwD)',
@@ -2766,20 +3457,40 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
   };
 
   Widget _buildStep5DocumentsReview() {
-    final allDocs = {..._documents, ..._selectedDocuments}.toList();
+    final docGroups = DocumentCatalog.buildFormGroups(
+      occupation: _selectedOccupation,
+      previewSuggestions: _documents,
+      savedDocuments: _selectedDocuments,
+    );
+    final allSelectableNames = [
+      for (final group in docGroups)
+        for (final item in group.items) item.name,
+    ];
+    final declaredDocs = DocumentCatalog.normalizeList(_selectedDocuments);
     final data = _formData().toJson();
-    final reviewEntries = data.entries.where((item) {
-      if (['email', 'clerk_user_id', 'language', 'documents'].contains(item.key)) {
-        return false;
-      }
-      final val = item.value;
-      if (val == null) return false;
-      if (val == false) {
-        return item.key == 'local_residence_outside' &&
-            _localResidenceOutsideTouched;
-      }
-      return val.toString().trim().isNotEmpty;
-    }).toList();
+    final reviewEntries = <MapEntry<String, dynamic>>[
+      ...data.entries.where((item) {
+        if (['email', 'clerk_user_id', 'language', 'documents'].contains(item.key)) {
+          return false;
+        }
+        final val = item.value;
+        if (val == null) return false;
+        if (val == false) return item.key == 'local_residence_outside';
+        return val.toString().trim().isNotEmpty;
+      }),
+      if (_selectedOccupation == 'Farmer' && _farmerLandStatus.isNotEmpty)
+        MapEntry('Agricultural Status', _farmerLandStatus),
+      if (_selectedOccupation == 'Salaried Employee' && _employmentSector.isNotEmpty)
+        MapEntry('Employment Sector', _employmentSector),
+      if ((_selectedOccupation == 'Business Owner' ||
+              _selectedOccupation == 'Self-Employed') &&
+          _businessStatus.isNotEmpty)
+        MapEntry('Enterprise Status', _businessStatus),
+      if (_consent &&
+          _pwdStatus == 'Yes' &&
+          _disabilityPctController.text.trim().isNotEmpty)
+        MapEntry('Disability Percentage', '${_disabilityPctController.text.trim()}%'),
+    ];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2788,7 +3499,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           badge: 'Step 5 of 5: Documents & Review',
           title: 'Available Documents & Records',
           subtitle:
-              'Tick only what you have. No identity numbers or scans are needed. This does not verify documents.',
+              'Declare the documents you currently possess. No uploads, scans, or ID numbers are needed.',
         ),
         const SizedBox(height: 16),
 
@@ -2806,7 +3517,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
               SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  'Mark the ones you know you have, and leave uncertain documents unchecked for provisional matching.',
+                  'Self-declared only. Leaving any document unchecked will never reject you — uncertain items remain provisional.',
                   style: TextStyle(fontSize: 12, color: primaryNavyDark),
                 ),
               ),
@@ -2837,139 +3548,167 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 ),
               ),
             ),
-            if (allDocs.isNotEmpty)
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  TextButton(
-                    onPressed: () {
-                      setState(() => _selectedDocuments.addAll(allDocs));
-                    },
-                    child: const Text('Select All', style: TextStyle(fontSize: 12)),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  onPressed: () {
+                    setState(() => _selectedDocuments.addAll(allSelectableNames));
+                  },
+                  child: const Text('Select All', style: TextStyle(fontSize: 12)),
+                ),
+                TextButton(
+                  onPressed: () {
+                    setState(() => _selectedDocuments.clear());
+                  },
+                  child: const Text(
+                    'Clear All',
+                    style: TextStyle(fontSize: 12, color: Colors.redAccent),
                   ),
-                  TextButton(
-                    onPressed: () {
-                      setState(() => _selectedDocuments.clear());
-                    },
-                    child: const Text(
-                      'Clear All',
-                      style: TextStyle(fontSize: 12, color: Colors.redAccent),
-                    ),
-                  ),
-                ],
-              ),
+                ),
+              ],
+            ),
           ],
         ),
         const SizedBox(height: 12),
 
-        // Styled Document Checklist Card
-        Padding(
-          padding: const EdgeInsets.only(bottom: 16),
-          child: Material(
-            color: Colors.white,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(8),
-              side: const BorderSide(color: slateBorder),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: allDocs.isEmpty
-              ? const Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Row(
-                    children: [
-                      Icon(Icons.description_outlined, color: textSoft, size: 20),
-                      SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'No specific document requirements matched your current inputs yet.',
-                          style: TextStyle(fontSize: 12.5, color: textMuted),
+        // Expandable Document Category Cards (4 core + dynamic groups)
+        for (final group in docGroups)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: Material(
+              color: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+                side: const BorderSide(color: slateBorder),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: ExpansionTile(
+                initiallyExpanded: group.id == 'identity' ||
+                    group.id == 'residence' ||
+                    group.id == 'agriculture' ||
+                    group.id == 'additional' ||
+                    group.items.any((item) =>
+                        DocumentCatalog.containsDocument(_selectedDocuments, item.name) ||
+                        DocumentCatalog.containsDocument(_documents, item.name)),
+                shape: const Border(),
+                leading: Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: primaryNavy.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Icon(group.icon, color: primaryNavy, size: 19),
+                ),
+                title: Text(
+                  group.title,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: primaryNavyDark,
+                  ),
+                ),
+                subtitle: Text(
+                  '${group.subtitle} (${group.items.where((it) => DocumentCatalog.containsDocument(_selectedDocuments, it.name)).length}/${group.items.length} selected)',
+                  style: const TextStyle(fontSize: 11, color: textSoft),
+                ),
+                children: group.items.map((item) {
+                  final isChecked = DocumentCatalog.containsDocument(
+                    _selectedDocuments,
+                    item.name,
+                  );
+                  final isSuggested = DocumentCatalog.containsDocument(
+                    _documents,
+                    item.name,
+                  );
+                  return CheckboxListTile(
+                    value: isChecked,
+                    activeColor: primaryNavy,
+                    onChanged: (on) => setState(() {
+                      if (on == true) {
+                        _selectedDocuments.add(item.name);
+                      } else {
+                        _selectedDocuments.removeWhere(
+                          (d) =>
+                              DocumentCatalog.canonicalName(d).toLowerCase() ==
+                              item.name.toLowerCase(),
+                        );
+                      }
+                    }),
+                    title: Row(
+                      children: [
+                        Icon(
+                          item.icon,
+                          size: 18,
+                          color: isChecked ? primaryNavy : textSoft,
                         ),
-                      ),
-                    ],
-                  ),
-                )
-              : ExpansionTile(
-                  initiallyExpanded: true,
-                  shape: const Border(),
-                  title: const Text(
-                    'Document Readiness Checklist',
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                      color: primaryNavyDark,
-                    ),
-                  ),
-                  subtitle: Text(
-                    'Self-reported readiness (${_selectedDocuments.length}/${allDocs.length} selected)',
-                    style: const TextStyle(fontSize: 11, color: textSoft),
-                  ),
-                  children: allDocs.map((doc) {
-                    final isChecked = _selectedDocuments.contains(doc);
-                    final meta = _docMetadata[doc];
-                    return CheckboxListTile(
-                      value: isChecked,
-                      activeColor: primaryNavy,
-                      onChanged: (on) => setState(() {
-                        if (on == true) {
-                          _selectedDocuments.add(doc);
-                        } else {
-                          _selectedDocuments.remove(doc);
-                        }
-                      }),
-                      title: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              doc,
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            item.name,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: isChecked ? FontWeight.w700 : FontWeight.w600,
+                              color: textMain,
+                            ),
+                          ),
+                        ),
+                        if (isSuggested && item.tag != 'SUGGESTED') ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFEFF4FF),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: const Text(
+                              'SUGGESTED',
                               style: TextStyle(
-                                fontSize: 13,
-                                fontWeight:
-                                    isChecked ? FontWeight.w700 : FontWeight.w600,
-                                color: textMain,
+                                fontSize: 9,
+                                fontWeight: FontWeight.w700,
+                                color: accentBlue,
                               ),
                             ),
                           ),
-                          if (meta != null) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFFF1F5F9),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Text(
-                                meta.tag,
-                                style: const TextStyle(
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.w700,
-                                  color: textSoft,
-                                ),
-                              ),
-                            ),
-                          ],
                         ],
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF1F5F9),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            item.tag,
+                            style: const TextStyle(
+                              fontSize: 9,
+                              fontWeight: FontWeight.w700,
+                              color: textSoft,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        item.description,
+                        style: const TextStyle(fontSize: 11, color: textSoft),
                       ),
-                      subtitle: meta != null
-                          ? Padding(
-                              padding: const EdgeInsets.only(top: 2),
-                              child: Text(
-                                meta.desc,
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  color: textSoft,
-                                ),
-                              ),
-                            )
-                          : null,
-                      controlAffinity: ListTileControlAffinity.leading,
-                    );
-                  }).toList(),
-                ),
+                    ),
+                    controlAffinity: ListTileControlAffinity.leading,
+                  );
+                }).toList(),
+              ),
+            ),
           ),
-        ),
 
         // ── Inline Document Preview Failure Retry Banner ──
         if (_docsFailed) ...[
@@ -2987,7 +3726,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 const SizedBox(width: 8),
                 const Expanded(
                   child: Text(
-                    'Could not refresh personalized document requirements.',
+                    'Personalized document preview could not load. You can still declare any document above.',
                     style: TextStyle(fontSize: 12, color: Color(0xFF991B1B)),
                   ),
                 ),
@@ -3031,12 +3770,12 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                 ],
               ),
               const SizedBox(height: 10),
-              if (reviewEntries.isEmpty)
+              if (reviewEntries.isEmpty && declaredDocs.isEmpty)
                 const Text(
                   'No optional details entered yet. You can save now and update your profile anytime.',
                   style: TextStyle(fontSize: 12, color: textSoft),
                 )
-              else
+              else ...[
                 ...reviewEntries.map(
                   (item) => Padding(
                     padding: const EdgeInsets.symmetric(vertical: 5),
@@ -3070,6 +3809,55 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                     ),
                   ),
                 ),
+                if (declaredDocs.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SizedBox(
+                        width: 140,
+                        child: Text(
+                          'Declared Documents',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: textSoft,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: declaredDocs
+                              .map(
+                                (doc) => Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFEFF4FF),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    doc,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: primaryNavy,
+                                    ),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
               const Divider(height: 20, color: Color(0xFFE2E8F0)),
               const Text(
                 'Saving this profile does not submit an application. You can edit it later.',
@@ -3103,7 +3891,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       );
       if (mounted) {
         setState(() {
-          _documents = List<String>.from(res['documents']);
+          _documents = DocumentCatalog.normalizeList(
+            res['documents'] as List? ?? const [],
+          );
           _docsFailed = false;
         });
       }
