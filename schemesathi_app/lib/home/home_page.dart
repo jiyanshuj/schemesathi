@@ -2422,11 +2422,15 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
             cat == 'document' ||
             cat == 'document_missing' ||
             cat == 'policy_change' ||
+            cat == 'newly_eligible' ||
             prio == 'urgent' ||
             prio == 'high';
       } else if (_notificationsFilter == 'New Schemes') {
         final cat = (n['category'] as String? ?? '').toLowerCase();
-        return cat == 'new_scheme' || cat == 'event' || cat == 'policy_change';
+        return cat == 'new_scheme' ||
+            cat == 'newly_eligible' ||
+            cat == 'event' ||
+            cat == 'policy_change';
       }
       return true;
     }).toList();
