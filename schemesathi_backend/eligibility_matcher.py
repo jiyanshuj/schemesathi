@@ -8,7 +8,7 @@ import logging
 import os
 import re
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
 from pymongo import ASCENDING, UpdateOne
@@ -21,42 +21,112 @@ logger = logging.getLogger("schemesathi.matcher")
 
 
 class NotificationDispatcher:
-    """Delivers persistent notifications to optional webhook endpoints without external paid APIs."""
+    """Delivers notifications to webhook endpoints with persistent delivery & retry state."""
 
-    def __init__(self, webhook_url: Optional[str] = None, post_fn: Optional[Callable[[str, dict], Any]] = None) -> None:
+    def __init__(
+        self,
+        webhook_url: Optional[str] = None,
+        post_fn: Optional[Callable[[str, dict], Any]] = None,
+        notifications_col: Any = None,
+    ) -> None:
         self.webhook_url = (webhook_url or os.getenv("NOTIFY_WEBHOOK_URL", "")).strip()
         self.post_fn = post_fn
+        self.notifications_col = notifications_col
 
-    def dispatch(self, items: Sequence[Dict[str, Any]]) -> int:
+    def _send_one(self, row: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+        payload = {
+            "clerk_user_id": row["clerk_user_id"],
+            "category": row["category"],
+            "scheme_key": row.get("scheme_slug"),
+            "title": row["title"],
+            "message": row["message"],
+            "action_url": row.get("action_url"),
+            "timestamp": row.get("timestamp"),
+        }
+        try:
+            if self.post_fn is not None:
+                self.post_fn(self.webhook_url, payload)
+            else:
+                req = Request(
+                    self.webhook_url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "User-Agent": "SchemeSathi-Notifier/1.0"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=4):
+                    pass
+            return True, None
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"[:200]
+            logger.warning("Notification webhook dispatch failed (queued for retry): %s", err)
+            return False, err
+
+    def dispatch(
+        self,
+        items: Sequence[Dict[str, Any]],
+        max_retries: int = 5,
+        notifications_col: Any = None,
+    ) -> Dict[str, int]:
         if not self.webhook_url or not items:
-            return 0
-        sent = 0
+            return {"delivered": 0, "failed": 0}
+        target_col = notifications_col if notifications_col is not None else self.notifications_col
+        now = datetime.now(timezone.utc)
+        delivered = failed = 0
         for row in items:
-            try:
-                payload = {
-                    "clerk_user_id": row["clerk_user_id"],
-                    "category": row["category"],
-                    "scheme_key": row.get("scheme_slug"),
-                    "title": row["title"],
-                    "message": row["message"],
-                    "action_url": row.get("action_url"),
-                    "timestamp": row.get("timestamp"),
+            ok, err = self._send_one(row)
+            attempts = int(row.get("delivery_attempts") or 0) + 1
+            if ok:
+                delivered += 1
+                update_doc = {
+                    "$set": {
+                        "delivery_status": "delivered",
+                        "delivery_attempts": attempts,
+                        "delivered_at": now,
+                        "next_delivery_retry_at": None,
+                        "last_delivery_error": None,
+                    }
                 }
-                if self.post_fn is not None:
-                    self.post_fn(self.webhook_url, payload)
-                else:
-                    req = Request(
-                        self.webhook_url,
-                        data=json.dumps(payload).encode("utf-8"),
-                        headers={"Content-Type": "application/json", "User-Agent": "SchemeSathi-Notifier/1.0"},
-                        method="POST",
-                    )
-                    with urlopen(req, timeout=4):
-                        pass
-                sent += 1
-            except Exception as exc:
-                logger.warning("Notification webhook dispatch skipped: %s", type(exc).__name__)
-        return sent
+            else:
+                failed += 1
+                exhausted = attempts >= max_retries
+                backoff_secs = min(3600, 60 * (2 ** (attempts - 1)))
+                update_doc = {
+                    "$set": {
+                        "delivery_status": "exhausted" if exhausted else "failed_retrying",
+                        "delivery_attempts": attempts,
+                        "next_delivery_retry_at": None if exhausted else (now + timedelta(seconds=backoff_secs)),
+                        "last_delivery_error": err,
+                    }
+                }
+            if target_col is not None and row.get("dedup_key"):
+                target_col.update_one(
+                    {"clerk_user_id": row["clerk_user_id"], "dedup_key": row["dedup_key"]},
+                    update_doc,
+                )
+        return {"delivered": delivered, "failed": failed}
+
+    def retry_pending(self, notifications_col: Any, limit: int = 100, max_retries: int = 5) -> Dict[str, int]:
+        """Retry previously failed notification deliveries whose backoff window elapsed."""
+        if not self.webhook_url or notifications_col is None:
+            return {"retried": 0, "delivered": 0, "failed": 0}
+        now = datetime.now(timezone.utc)
+        self.notifications_col = notifications_col
+        due = list(
+            notifications_col.find(
+                {
+                    "delivery_status": {"$in": ["pending", "failed_retrying"]},
+                    "delivery_attempts": {"$lt": max_retries},
+                    "$or": [
+                        {"next_delivery_retry_at": None},
+                        {"next_delivery_retry_at": {"$exists": False}},
+                        {"next_delivery_retry_at": {"$lte": now}},
+                    ],
+                },
+                {"_id": 0},
+            ).limit(limit)
+        )
+        res = self.dispatch(due, max_retries=max_retries, notifications_col=notifications_col)
+        return {"retried": len(due), **res}
 
 
 def _relevance_sort_key(item: Dict[str, Any], user_occ: str) -> tuple:
@@ -92,7 +162,7 @@ class BackgroundEligibilityMatcher:
         self.profiles_col = profiles_col
         self.snapshots_col = snapshots_col
         self.notifications_col = notifications_col
-        self.dispatcher = dispatcher or NotificationDispatcher()
+        self.dispatcher = dispatcher or NotificationDispatcher(notifications_col=notifications_col)
         self.deadline_alert_days = deadline_alert_days
         self._ensure_indexes()
 
@@ -293,6 +363,9 @@ class BackgroundEligibilityMatcher:
 
         newly_created: List[Dict[str, Any]] = []
         if pending_alerts:
+            for item in pending_alerts:
+                item.setdefault("delivery_status", "pending")
+                item.setdefault("delivery_attempts", 0)
             ops = [
                 UpdateOne(
                     {"clerk_user_id": item["clerk_user_id"], "dedup_key": item["dedup_key"]},
@@ -305,7 +378,7 @@ class BackgroundEligibilityMatcher:
             if res.upserted_count:
                 upserted_ids = set(res.upserted_ids.values())
                 newly_created = list(self.notifications_col.find({"_id": {"$in": list(upserted_ids)}}, {"_id": 0}))
-                self.dispatcher.dispatch(newly_created)
+                self.dispatcher.dispatch(newly_created, notifications_col=self.notifications_col)
 
         return {
             "snapshot": snapshot,
@@ -316,22 +389,115 @@ class BackgroundEligibilityMatcher:
         self,
         *,
         changed_states: Optional[Iterable[str]] = None,
-        batch_limit: int = 500,
+        batch_size: int = 200,
+        max_users: Optional[int] = None,
     ) -> Dict[str, int]:
-        """Recalculate citizens in changed states (or all active users if Central changed / birthday sweep)."""
+        """Paginate through ALL affected citizen profiles via _id keyset cursor (no 500-user cap)."""
         states = {s.strip() for s in (changed_states or []) if s and s.strip()}
-        query: Dict[str, Any] = {"clerk_user_id": {"$type": "string"}}
+        base_query: Dict[str, Any] = {"clerk_user_id": {"$type": "string"}}
         if states and not any(s.casefold() in ("central", "all india", "national") for s in states):
-            query["$or"] = [
+            base_query["$or"] = [
                 {"state": {"$in": list(states)}},
                 {"state": None},
                 {"state": {"$exists": False}},
             ]
-        users = list(self.profiles_col.find(query).limit(batch_limit))
+
         users_updated = 0
         alerts_created = 0
-        for prof in users:
-            out = self.evaluate_profile_snapshot(prof)
-            users_updated += 1
-            alerts_created += out["notifications_created"]
+        last_id = None
+        while True:
+            page_query = dict(base_query)
+            if last_id is not None:
+                page_query["_id"] = {"$gt": last_id}
+            take = batch_size if max_users is None else min(batch_size, max(0, max_users - users_updated))
+            if max_users is not None and take <= 0:
+                break
+            batch = list(self.profiles_col.find(page_query).sort([("_id", ASCENDING)]).limit(take))
+            if not batch:
+                break
+            for prof in batch:
+                last_id = prof["_id"]
+                out = self.evaluate_profile_snapshot(prof)
+                users_updated += 1
+                alerts_created += out["notifications_created"]
+            if len(batch) < take:
+                break
         return {"users_recalculated": users_updated, "notifications_created": alerts_created}
+
+
+class BackgroundTaskQueue:
+    """Durable MongoDB task queue for decoupled profile match recomputation with retries."""
+
+    def __init__(self, tasks_col: Any) -> None:
+        self.tasks_col = tasks_col
+        try:
+            self.tasks_col.create_index([("task_key", ASCENDING)], unique=True, name="uniq_bg_task_key")
+            self.tasks_col.create_index([("status", ASCENDING), ("next_run_at", ASCENDING)], name="bg_task_due")
+        except Exception:
+            pass
+
+    def enqueue_user_recompute(self, clerk_user_id: str) -> None:
+        now = datetime.now(timezone.utc)
+        self.tasks_col.update_one(
+            {"task_key": f"recompute_user:{clerk_user_id}"},
+            {
+                "$set": {
+                    "task_type": "recompute_user",
+                    "clerk_user_id": clerk_user_id,
+                    "status": "pending",
+                    "next_run_at": now,
+                    "updated_at": now,
+                },
+                "$setOnInsert": {"attempts": 0, "created_at": now},
+            },
+            upsert=True,
+        )
+
+    def process_pending(self, matcher: BackgroundEligibilityMatcher, batch_size: int = 100, max_attempts: int = 5) -> Dict[str, int]:
+        now = datetime.now(timezone.utc)
+        processed = succeeded = failed = 0
+        while True:
+            due = list(
+                self.tasks_col.find(
+                    {
+                        "status": "pending",
+                        "$or": [{"next_run_at": None}, {"next_run_at": {"$lte": now}}],
+                    }
+                )
+                .sort([("next_run_at", ASCENDING), ("_id", ASCENDING)])
+                .limit(batch_size)
+            )
+            if not due:
+                break
+            for job in due:
+                processed += 1
+                uid = job.get("clerk_user_id")
+                try:
+                    prof = matcher.profiles_col.find_one({"clerk_user_id": uid}) if uid else None
+                    if prof:
+                        matcher.evaluate_profile_snapshot(prof)
+                    self.tasks_col.update_one(
+                        {"_id": job["_id"]},
+                        {"$set": {"status": "done", "completed_at": datetime.now(timezone.utc), "last_error": None}},
+                    )
+                    succeeded += 1
+                except Exception as exc:
+                    failed += 1
+                    attempts = int(job.get("attempts") or 0) + 1
+                    exhausted = attempts >= max_attempts
+                    backoff = min(3600, 30 * (2 ** (attempts - 1)))
+                    self.tasks_col.update_one(
+                        {"_id": job["_id"]},
+                        {
+                            "$set": {
+                                "status": "failed" if exhausted else "pending",
+                                "attempts": attempts,
+                                "next_run_at": None if exhausted else (datetime.now(timezone.utc) + timedelta(seconds=backoff)),
+                                "last_error": f"{type(exc).__name__}: {exc}"[:200],
+                                "updated_at": datetime.now(timezone.utc),
+                            }
+                        },
+                    )
+            if len(due) < batch_size:
+                break
+        return {"processed": processed, "succeeded": succeeded, "failed": failed}

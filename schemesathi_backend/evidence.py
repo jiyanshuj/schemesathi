@@ -209,11 +209,61 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
         if not re.search(r"government|govt|public\s+sector", qf):
             return False, "Government employee exclusion absent from quotation"
 
+    if ctype == "disability":
+        if not re.search(r"\b(?:disab\w*|divyang|pwd|udid|handicap\w*|impair\w*)\b", qf):
+            return False, "Disability condition absent from quotation"
+
+    if ctype == "community" and criterion.allowed_values:
+        if not any(v.casefold() in qf for v in criterion.allowed_values):
+            return False, f"Community {criterion.allowed_values} absent from quotation"
+
+    if ctype == "education" and criterion.allowed_values:
+        edu_syns = ("10th", "matric", "12th", "higher secondary", "senior secondary", "diploma", "iti", "graduate", "bachelor", "postgraduate", "master", "vedic", "school", "college", "course")
+        if not (any(v.casefold() in qf for v in criterion.allowed_values) or any(s in qf for s in edu_syns)):
+            return False, f"Education requirement {criterion.allowed_values} absent from quotation"
+
+    if ctype == "date":
+        if not re.search(r"\b(?:20\d{2}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]20\d{2}|january|february|march|april|may|june|july|august|september|october|november|december)\b", qf):
+            return False, "Date boundary absent from quotation"
+
+    if ctype in ("custom", "documents"):
+        domain_terms = [
+            t for t in re.findall(r"[a-z]{3,}", f"{criterion.field_name} {criterion.description}".casefold())
+            if t not in {"the", "and", "for", "with", "must", "not", "are", "you", "applicant", "member", "status", "hold", "valid"}
+        ]
+        vals = [str(v).casefold() for v in (*(criterion.allowed_values or []), *(criterion.excluded_values or []))]
+        has_domain = any(t in qf for t in domain_terms) or any(len(v) >= 3 and v in qf for v in vals if v not in ("yes", "true", "false"))
+        if not has_domain:
+            return False, f"Custom/document condition '{criterion.field_name}' not grounded in quotation"
+
     return True, "ok"
 
 
-def verify_scheme_rules_semantically(rules, passages) -> tuple[bool, list[str]]:
-    """Run structural + semantic entailment verification for machine auto-publication."""
+def detect_omitted_conditions(rules, source_text: str) -> list[str]:
+    """Detect important official source constraints missing from extracted rules."""
+    sf = " ".join((source_text or "").split()).casefold()
+    if not sf:
+        return []
+    all_c = list(criteria(rules.root_group))
+    ctypes = {c.condition_type.value for c in all_c}
+    fields = {c.field_name for c in all_c}
+    omitted: list[str] = []
+
+    if "age" not in ctypes and re.search(r"\b(?:aged?\s*(?:between|above|below|under|up\s*to|\d{1,2}\s*(?:to|-)\s*\d{1,2})|minimum\s+age|maximum\s+age)\b", sf):
+        omitted.append("omitted_condition: Source text states an age limit missing from extracted rules")
+    if "income" not in ctypes and re.search(r"\b(?:annual\s*(?:family\s*)?income|income\s*(?:limit|ceiling|not\s*exceed|below|up\s*to))\b", sf):
+        omitted.append("omitted_condition: Source text states an income limit missing from extracted rules")
+    if "disability" not in ctypes and re.search(r"\b(?:minimum\s+\d{2}\s*%\s*disab|divyang|benchmark\s+disabilit)\b", sf):
+        omitted.append("omitted_condition: Source text states a disability threshold missing from extracted rules")
+    if not any(c.excluded_values for c in all_c) and re.search(r"\b(?:income[-\s]*tax\s*pay(?:er|ee)|government\s+employees?\s+(?:are\s+)?(?:not\s+eligible|excluded)|institutional\s+land\s*holders?\s+(?:are\s+)?excluded)\b", sf):
+        omitted.append("omitted_condition: Source text states an exclusion rule missing from extracted rules")
+    if "category" not in ctypes and "social_category" not in fields and re.search(r"\b(?:exclusively\s+for\s+(?:sc|st|obc|scheduled\s+caste|scheduled\s+tribe))\b", sf):
+        omitted.append("omitted_condition: Source text restricts social category missing from extracted rules")
+    return omitted
+
+
+def verify_scheme_rules_semantically(rules, passages, source_text: str | None = None) -> tuple[bool, list[str]]:
+    """Run structural, semantic entailment, and omitted-condition verification."""
     errors: list[str] = []
     try:
         validate_coverage(rules, passages)
@@ -240,6 +290,9 @@ def verify_scheme_rules_semantically(rules, passages) -> tuple[bool, list[str]]:
             last_reason = reason
         if not ok_any:
             errors.append(f"{c.rule_id}: {last_reason}")
+
+    combined_source = source_text if source_text is not None else " ".join(p.quote for p in passages)
+    errors.extend(detect_omitted_conditions(rules, combined_source))
 
     return len(errors) == 0, errors
 

@@ -1191,3 +1191,183 @@ def test_machine_auto_publish_background_matching_and_dedup_notifications(monkey
         db.drop_collection(prof_col.name)
         db.drop_collection(snap_col.name)
         db.drop_collection(notif_col.name)
+
+
+def test_ai_extractor_strict_llm_income_year_date_doc_digits_and_partial_flag():
+    # 1. LLM strict income ('below'), exact date verification (reject year-only guess), occupation/cat consumption
+    raw = (
+        "Benefit criteria apply for weavers in 2026: "
+        "Below Rs 2,50,000 household income for OBC artisan entrepreneurs."
+    )
+    rules = ee.StructuredRuleExtractor.extract_from_scheme(
+        scheme_key="llm_strict_fixes",
+        name="Artisan Grant",
+        state="All India",
+        raw_eligibility=raw,
+        raw_documents="Class 10th Marksheet, Form 16, 10+2 Certificate",
+        local_llm_qa=lambda prompt, ctx: (
+            "below 250000" if "income" in prompt.lower() else
+            "2026-01-01" if "last date" in prompt.lower() else  # ONLY year '2026' is in text -> MUST be rejected!
+            "Artisan" if "occupation" in prompt.lower() else
+            "OBC" if "category" in prompt.lower() else
+            ""
+        ),
+    )
+    inc = next(c for c in rules.root_group.conditions if c.condition_type == ee.ConditionType.INCOME)
+    assert inc.max_value == 250000.0 and inc.max_exclusive is True
+    assert rules.application_end_date is None  # year-only hallucinated deadline rejected!
+    assert any(c.condition_type == ee.ConditionType.OCCUPATION and "Worker" in (c.allowed_values or []) for c in rules.root_group.conditions)
+    assert any(c.condition_type == ee.ConditionType.CATEGORY and "OBC" in (c.allowed_values or []) for c in rules.root_group.conditions)
+
+    # 2. Partial clause detection: artisan weaver passbook constraint marks needs_admin_review
+    assert rules.approval_status == ee.ApprovalStatus.NEEDS_ADMIN_REVIEW
+    assert any(not c.is_clear for c in rules.root_group.conditions)
+
+    # 3. Document parser preserves numeric tokens inside document names!
+    doc_names = [d.doc_name for d in rules.required_documents]
+    assert "Class 10th Marksheet" in doc_names
+    assert "Form 16" in doc_names
+    assert "10+2 Certificate" in doc_names
+
+    # 4. Unsupported custom condition & omitted source condition must fail semantic verifier
+    custom_c = ee.Criterion(
+        rule_id="c1",
+        condition_type=ee.ConditionType.CUSTOM,
+        field_name="handloom_passbook",
+        description="Hold handloom weaver passbook",
+        allowed_values=["Yes"],
+    )
+    assert evidence.verify_rule_against_passage(custom_c, "Applicants living in India can apply online.")[0] is False
+    partial_rules = ee.StructuredSchemeRules(
+        scheme_key="omit_s",
+        root_group=ee.ConditionGroup(
+            conditions=[
+                ee.Criterion(rule_id="st", condition_type=ee.ConditionType.STATE, field_name="state", description="Goa", allowed_values=["Goa"]),
+            ]
+        ),
+    )
+    omitted = evidence.detect_omitted_conditions(partial_rules, "Goa residents with annual income limit up to Rs 2 lakh.")
+    assert any("income limit" in o for o in omitted)
+
+
+def test_fair_autopublish_queue_505_users_task_queue_webhook_retries_and_worker_health(monkeypatch):
+    from database import db
+    from auto_publisher import AutoRulePublisher
+    from eligibility_matcher import BackgroundEligibilityMatcher, BackgroundTaskQueue, NotificationDispatcher
+    import scheme_updater_worker as suw
+
+    col = db["test_fair_s_" + uuid4().hex[:8]]
+    prof_col = db["test_fair_p_" + uuid4().hex[:8]]
+    snap_col = db["test_fair_sn_" + uuid4().hex[:8]]
+    notif_col = db["test_fair_n_" + uuid4().hex[:8]]
+    tasks_col = db["test_fair_t_" + uuid4().hex[:8]]
+
+    try:
+        # 1. Insert 3 permanently failing schemes BEFORE 1 valid ready scheme -> valid scheme MUST NOT starve even with limit=1 per cooldown!
+        for idx in range(3):
+            col.insert_one({
+                "scheme_key": f"bad_front_{idx}",
+                "name": f"Broken Front {idx}",
+                "state": "Goa",
+                "is_active": True,
+                "published": False,
+                "approval_status": "pending_review",
+                "source_url": "https://example.com/bad",
+                "content_hash": f"hb{idx}",
+                "revision": 0,
+                "auto_verify_attempts": 1,
+                "data": {"title": f"Broken Front {idx}"},
+                "structured_rules": ee.StructuredRuleExtractor.extract_from_scheme(
+                    f"bad_front_{idx}", f"Broken Front {idx}", "Goa", "Residents aged 18 to 30.", "Aadhaar Card", use_local_llm=False
+                ).model_dump(mode="json"),
+            })
+        good_url = "https://goa.gov.in/valid-youth-2026"
+        good_txt = "Permanent residents of Goa aged between 18 and 30 years are eligible. Documents: Aadhaar Card."
+        good_rules = ee.StructuredRuleExtractor.extract_from_scheme(
+            "good_tail", "Goa Youth Plan", "Goa", "Residents aged 18 to 30 years.", "Aadhaar Card", source_url=good_url, use_local_llm=False
+        )
+        col.insert_one({
+            "scheme_key": "good_tail",
+            "name": "Goa Youth Plan",
+            "state": "Goa",
+            "is_active": True,
+            "published": False,
+            "approval_status": "pending_review",
+            "source_url": good_url,
+            "content_hash": "hg",
+            "revision": 0,
+            "auto_verify_attempts": 0,
+            "data": {"title": "Goa Youth Plan", "official_link": good_url},
+            "structured_rules": good_rules.model_dump(mode="json"),
+        })
+
+        pub = AutoRulePublisher(col, source_fetcher=lambda u: {None: good_txt} if u == good_url else {})
+        batch1 = pub.run_batch(limit=1)
+        # Fair sort puts attempts=0 candidate first, publishing good_tail despite 3 earlier failing docs!
+        assert batch1["auto_published"] == 1 and batch1["published_keys"] == ["good_tail"]
+
+        # Failing bad_front docs now get cooldown next_retry_at so next limit=0 sweep skips cooling-down records!
+        pub.run_batch(limit=0)
+        cooldown_count = col.count_documents({"auto_verify_next_retry_at": {"$gt": datetime.now(timezone.utc)}})
+        assert cooldown_count == 3
+        batch3 = pub.run_batch(limit=0)
+        assert batch3["checked"] == 0
+
+        # 2. Verify > 500 users pagination (505 citizen profiles, zero 500-user cap!)
+        now = datetime.now(timezone.utc)
+        prof_col.insert_many([
+            {
+                "clerk_user_id": f"bulk_user_{i}",
+                "state": "Goa",
+                "dob": "2000-01-01",
+                "documents": ["Aadhaar Card"],
+                "reminders_enabled": (i == 0),
+                "updated_at": now,
+            }
+            for i in range(505)
+        ])
+
+        calls = {"count": 0}
+        def flaky_post(url, payload):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise ConnectionError("Temporary webhook outage")
+
+        disp = NotificationDispatcher(webhook_url="https://notify.example.local/hook", post_fn=flaky_post, notifications_col=notif_col)
+        matcher = BackgroundEligibilityMatcher(
+            schemes_col=col, profiles_col=prof_col, snapshots_col=snap_col, notifications_col=notif_col, dispatcher=disp
+        )
+        all_out = matcher.recalculate_affected_users(changed_states=["Goa"], batch_size=200)
+        assert all_out["users_recalculated"] == 505
+        assert snap_col.count_documents({}) == 505
+
+        # First webhook failed -> failed_retrying stored -> clear backoff & retry succeeds!
+        notif_col.update_many({}, {"$set": {"next_delivery_retry_at": now - timedelta(seconds=5)}})
+        retry_res = disp.retry_pending(notif_col)
+        assert retry_res["retried"] >= 1 and retry_res["delivered"] >= 1
+
+        # 3. Verify BackgroundTaskQueue enqueues & processes user recompute durably
+        queue = BackgroundTaskQueue(tasks_col)
+        queue.enqueue_user_recompute("bulk_user_1")
+        t_out = queue.process_pending(matcher)
+        assert t_out["processed"] == 1 and t_out["succeeded"] == 1
+
+        # 4. Verify worker telemetry status reflects downstream stage errors cleanly (partial, not fake 'ok'!)
+        monkeypatch.setenv("SNAPSHOTS_COLLECTION", snap_col.name)
+        monkeypatch.setenv("NOTIFICATIONS_COLLECTION", notif_col.name)
+        monkeypatch.setenv("PROFILES_COLLECTION", prof_col.name)
+        monkeypatch.setenv("TASKS_COLLECTION", tasks_col.name)
+        cfg = suw.UpdaterConfig(
+            mongo_uri=os.environ["MONGO_URI"], mongo_db=db.name, schemes_collection=col.name, redis_enabled=False, states=("Goa",)
+        )
+        with suw.SchemeUpdater(config=cfg, scraper_func=lambda s: [{"slug": "x", "title": "Goa X", "eligibility": "Goa"}]) as up:
+            monkeypatch.setattr(up, "reprocess_incomplete_schemes", lambda **kw: (_ for _ in ()).throw(RuntimeError("reprocess boom")))
+            pipe = up.run_autonomous_pipeline(states=["Goa"], auto_publish=False, recalculate_users=False)
+        assert pipe["telemetry"]["status"] == "partial"
+        assert "reprocess:RuntimeError" in pipe["telemetry"]["stage_errors"]
+    finally:
+        db.drop_collection(col.name)
+        db.drop_collection(prof_col.name)
+        db.drop_collection(snap_col.name)
+        db.drop_collection(notif_col.name)
+        db.drop_collection(tasks_col.name)
