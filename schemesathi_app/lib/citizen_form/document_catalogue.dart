@@ -1,0 +1,441 @@
+import 'package:flutter/material.dart';
+
+/// Metadata for a self-declared citizen document or record.
+class DocumentCatalogItem {
+  final String name;
+  final String categoryId;
+  final String tag;
+  final String description;
+  final IconData icon;
+  final List<String> aliases;
+  final String? guidanceUrl;
+  final bool farmerRelevant;
+
+  const DocumentCatalogItem({
+    required this.name,
+    required this.categoryId,
+    required this.tag,
+    required this.description,
+    required this.icon,
+    this.aliases = const [],
+    this.guidanceUrl,
+    this.farmerRelevant = false,
+  });
+}
+
+/// Grouping of citizen documents shown in Step 5 and My Documents.
+class DocumentCategoryGroup {
+  final String id;
+  final String title;
+  final String subtitle;
+  final IconData icon;
+  final List<DocumentCatalogItem> items;
+
+  const DocumentCategoryGroup({
+    required this.id,
+    required this.title,
+    required this.subtitle,
+    required this.icon,
+    required this.items,
+  });
+}
+
+/// Shared centralized citizen document catalogue across Step 5 of the
+/// Citizen Profile Form and the My Documents modal.
+///
+/// Selecting any item only records self-declared possession; it does not verify
+/// document authenticity or establish scheme eligibility on its own.
+class DocumentCatalog {
+  DocumentCatalog._();
+
+  static const List<DocumentCategoryGroup> coreGroups = [
+    DocumentCategoryGroup(
+      id: 'identity',
+      title: '1. Identity & Personal IDs',
+      subtitle: 'Aadhaar, PAN, Voter ID, Driving Licence',
+      icon: Icons.badge_outlined,
+      items: [
+        DocumentCatalogItem(
+          name: 'Aadhaar Card',
+          categoryId: 'identity',
+          tag: 'COMMON ID',
+          description:
+              'Commonly used for citizen identity matching and DBT bank seeding.',
+          icon: Icons.fingerprint_rounded,
+          aliases: ['Aadhaar Card (UIDAI)', 'Aadhaar'],
+          guidanceUrl: 'https://uidai.gov.in',
+        ),
+        DocumentCatalogItem(
+          name: 'PAN Card',
+          categoryId: 'identity',
+          tag: 'TAX / BANKING',
+          description:
+              'Permanent Account Number used for higher stipends, MSME credit and banking.',
+          icon: Icons.credit_card_rounded,
+          aliases: ['Permanent Account Number (PAN) Card', 'PAN'],
+        ),
+        DocumentCatalogItem(
+          name: 'Voter ID Card',
+          categoryId: 'identity',
+          tag: 'ELECTORAL',
+          description:
+              'Electoral Photo Identity Card (EPIC) issued by Election Commission of India.',
+          icon: Icons.how_to_vote_outlined,
+          aliases: ['Voter ID Card (EPIC)', 'Voter ID'],
+        ),
+        DocumentCatalogItem(
+          name: 'Driving Licence',
+          categoryId: 'identity',
+          tag: 'TRANSPORT',
+          description:
+              'Official driving licence for commercial worker & mobility schemes.',
+          icon: Icons.directions_car_outlined,
+          aliases: ['Driving Licence (DL)', 'DL'],
+          guidanceUrl: 'https://parivahan.gov.in',
+        ),
+      ],
+    ),
+    DocumentCategoryGroup(
+      id: 'residence',
+      title: '2. Residence & Household',
+      subtitle: 'Samagra ID, Domicile, Ration Card, DBT Bank Account',
+      icon: Icons.home_work_outlined,
+      items: [
+        DocumentCatalogItem(
+          name: 'Samagra Family ID',
+          categoryId: 'residence',
+          tag: 'STATE ID',
+          description:
+              'State family registry ID (such as Samagra in MP or Parivar Pehchan Patra).',
+          icon: Icons.groups_outlined,
+        ),
+        DocumentCatalogItem(
+          name: 'Domicile Certificate',
+          categoryId: 'residence',
+          tag: 'RESIDENCE',
+          description:
+              'State residence certificate confirming domicile for state welfare quotas.',
+          icon: Icons.location_city_outlined,
+          aliases: [
+            'State Domicile / Resident Certificate',
+            'Domicile / Resident Certificate',
+          ],
+        ),
+        DocumentCatalogItem(
+          name: 'Ration Card',
+          categoryId: 'residence',
+          tag: 'FOOD SECURITY',
+          description:
+              'NFSA or State PDS household card identifying family members.',
+          icon: Icons.receipt_long_outlined,
+          aliases: ['Ration Card (NFSA or State PDS)'],
+        ),
+        DocumentCatalogItem(
+          name: 'Aadhaar-linked Bank Account',
+          categoryId: 'residence',
+          tag: 'ACTIVE DBT',
+          description:
+              'Active savings or Jan Dhan bank account seeded for Direct Benefit Transfer.',
+          icon: Icons.account_balance_outlined,
+          aliases: [
+            'Aadhaar-Seeded Bank Account',
+            'Aadhaar-linked bank account status',
+            'Savings bank account or Jan Dhan account details with IFSC',
+          ],
+          guidanceUrl: 'https://pmjdy.gov.in',
+        ),
+      ],
+    ),
+    DocumentCategoryGroup(
+      id: 'income_category',
+      title: '3. Income & Category Proofs',
+      subtitle: 'Income, BPL, Caste & OBC-NCL Certificates',
+      icon: Icons.verified_outlined,
+      items: [
+        DocumentCatalogItem(
+          name: 'Income Certificate',
+          categoryId: 'income_category',
+          tag: 'INCOME',
+          description:
+              'Revenue or Tehsildar issued household annual income certificate.',
+          icon: Icons.currency_rupee_rounded,
+          aliases: ['Annual Income Certificate'],
+        ),
+        DocumentCatalogItem(
+          name: 'BPL Card',
+          categoryId: 'income_category',
+          tag: 'BPL',
+          description:
+              'Below Poverty Line / Antyodaya card for priority household fee waivers.',
+          icon: Icons.volunteer_activism_outlined,
+          aliases: ['Below Poverty Line (BPL) Card'],
+        ),
+        DocumentCatalogItem(
+          name: 'Caste Certificate',
+          categoryId: 'income_category',
+          tag: 'CATEGORY',
+          description:
+              'State revenue issued SC / ST / OBC category certificate.',
+          icon: Icons.assignment_ind_outlined,
+          aliases: ['Digital Caste Certificate (SC/ST/OBC)'],
+        ),
+        DocumentCatalogItem(
+          name: 'OBC Non-Creamy Layer Certificate',
+          categoryId: 'income_category',
+          tag: 'OBC-NCL',
+          description:
+              'Valid OBC Non-Creamy Layer certificate for central and state reservations.',
+          icon: Icons.workspace_premium_outlined,
+          aliases: ['OBC Non-Creamy Layer (NCL) Certificate'],
+        ),
+      ],
+    ),
+    DocumentCategoryGroup(
+      id: 'academic_special',
+      title: '4. Academic & Special Records',
+      subtitle: 'Marksheets, Student ID, Health, UDID, e-Shram, Udyam',
+      icon: Icons.school_outlined,
+      items: [
+        DocumentCatalogItem(
+          name: 'Class 10th or 12th Marksheet',
+          categoryId: 'academic_special',
+          tag: 'EDUCATION',
+          description:
+              'Academic marksheet used for date of birth and scholarship merit checks.',
+          icon: Icons.menu_book_outlined,
+        ),
+        DocumentCatalogItem(
+          name: 'College Bonafide Certificate',
+          categoryId: 'academic_special',
+          tag: 'STUDENT',
+          description:
+              'Institution certificate confirming active school or college enrolment.',
+          icon: Icons.school_outlined,
+          aliases: ['College Bonafide / Enrolment Certificate'],
+        ),
+        DocumentCatalogItem(
+          name: 'APAAR / ABC Student ID',
+          categoryId: 'academic_special',
+          tag: 'ONE NATION ID',
+          description:
+              'Academic Bank of Credits / APAAR student identifier.',
+          icon: Icons.qr_code_2_rounded,
+          guidanceUrl: 'https://www.abc.gov.in',
+        ),
+        DocumentCatalogItem(
+          name: 'Ayushman Bharat Card',
+          categoryId: 'academic_special',
+          tag: 'HEALTH',
+          description:
+              'PM-JAY beneficiary health card for cashless hospital treatment.',
+          icon: Icons.health_and_safety_outlined,
+          aliases: ['Ayushman Bharat (PM-JAY) Card'],
+          guidanceUrl: 'https://beneficiary.nha.gov.in',
+        ),
+        DocumentCatalogItem(
+          name: 'UDID Card',
+          categoryId: 'academic_special',
+          tag: 'DISABILITY',
+          description:
+              'Unique Disability ID card for disability pensions and assistive aid schemes.',
+          icon: Icons.accessible_rounded,
+          aliases: ['Unique Disability ID (UDID) Card'],
+          guidanceUrl: 'https://www.swavlambancard.gov.in',
+        ),
+        DocumentCatalogItem(
+          name: 'e-Shram Registration',
+          categoryId: 'academic_special',
+          tag: 'WORKER ID',
+          description:
+              'Universal Account Number card for unorganized sector workers.',
+          icon: Icons.engineering_outlined,
+          aliases: ['e-Shram Universal Account Number (UAN)'],
+          guidanceUrl: 'https://eshram.gov.in',
+        ),
+        DocumentCatalogItem(
+          name: 'MSME Udyam Registration',
+          categoryId: 'academic_special',
+          tag: 'ENTERPRISE',
+          description:
+              'Official Udyam registration certificate for micro and small enterprises.',
+          icon: Icons.storefront_outlined,
+          guidanceUrl: 'https://udyamregistration.gov.in',
+        ),
+        DocumentCatalogItem(
+          name: 'DigiLocker Account',
+          categoryId: 'academic_special',
+          tag: 'DIGITAL',
+          description:
+              'Verified digital wallet for accessing issued government certificates.',
+          icon: Icons.folder_shared_outlined,
+          aliases: ['DigiLocker Verified Account'],
+          guidanceUrl: 'https://www.digilocker.gov.in',
+        ),
+      ],
+    ),
+  ];
+
+  static const List<DocumentCatalogItem> agriculturalRecords = [
+    DocumentCatalogItem(
+      name: 'Agricultural Land Record (Khatauni / 7/12 Extract)',
+      categoryId: 'agriculture',
+      tag: 'LAND RECORD',
+      description:
+          'State revenue Record of Rights (RoR / Khatauni / 7/12) showing cultivable holding, if owned.',
+      icon: Icons.agriculture_outlined,
+      farmerRelevant: true,
+    ),
+    DocumentCatalogItem(
+      name: 'Farmer Registration / PM-KISAN ID',
+      categoryId: 'agriculture',
+      tag: 'FARMER ID',
+      description:
+          'State AgriStack Farmer Registry or PM-KISAN beneficiary registration record.',
+      icon: Icons.eco_outlined,
+      farmerRelevant: true,
+      guidanceUrl: 'https://pmkisan.gov.in',
+    ),
+    DocumentCatalogItem(
+      name: 'Kisan Credit Card / Crop Loan Passbook',
+      categoryId: 'agriculture',
+      tag: 'AGRI CREDIT',
+      description:
+          'Bank passbook or Kisan Credit Card record for agricultural credit and crop insurance.',
+      icon: Icons.account_balance_wallet_outlined,
+      farmerRelevant: true,
+    ),
+  ];
+
+  static final Map<String, DocumentCatalogItem> _byNormalizedKey = _buildIndex();
+
+  static String _norm(String raw) =>
+      raw.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+
+  static Map<String, DocumentCatalogItem> _buildIndex() {
+    final map = <String, DocumentCatalogItem>{};
+    for (final group in coreGroups) {
+      for (final item in group.items) {
+        map[_norm(item.name)] = item;
+        for (final alias in item.aliases) {
+          map[_norm(alias)] = item;
+        }
+      }
+    }
+    for (final item in agriculturalRecords) {
+      map[_norm(item.name)] = item;
+      for (final alias in item.aliases) {
+        map[_norm(alias)] = item;
+      }
+    }
+    return map;
+  }
+
+  /// Resolves a stored or API document label to its canonical catalog entry
+  /// when known, or returns null for custom/unfamiliar entries.
+  static DocumentCatalogItem? findItem(String name) => _byNormalizedKey[_norm(name)];
+
+  /// Normalizes a document name for deduplication and matching, preserving
+  /// any unfamiliar or backend-specific entry verbatim (whitespace-trimmed).
+  static String canonicalName(String raw) {
+    final cleaned = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (cleaned.isEmpty) return '';
+    return _byNormalizedKey[_norm(cleaned)]?.name ?? cleaned;
+  }
+
+  /// Normalizes and deduplicates a list of declared document names while
+  /// preserving insertion order and unfamiliar entries.
+  static List<String> normalizeList(Iterable<dynamic> rawDocs) {
+    final seen = <String>{};
+    final result = <String>[];
+    for (final entry in rawDocs) {
+      if (entry == null) continue;
+      final canonical = canonicalName(entry.toString());
+      if (canonical.isEmpty) continue;
+      final key = _norm(canonical);
+      if (seen.add(key)) {
+        result.add(canonical);
+      }
+    }
+    return result;
+  }
+
+  /// Checks whether [targetName] matches any entry in [declaredDocs]
+  /// (case-insensitive, alias-aware).
+  static bool containsDocument(Iterable<String> declaredDocs, String targetName) {
+    final targetKey = _norm(canonicalName(targetName));
+    if (targetKey.isEmpty) return false;
+    return declaredDocs.any((d) => _norm(canonicalName(d)) == targetKey);
+  }
+
+  /// Returns groups in Step 5 combining the 4 core categories plus any dynamic
+  /// farmer records, API preview suggestions, and previously saved custom items.
+  static List<DocumentCategoryGroup> buildFormGroups({
+    required String occupation,
+    required Iterable<String> previewSuggestions,
+    required Iterable<String> savedDocuments,
+  }) {
+    final groups = <DocumentCategoryGroup>[...coreGroups];
+    final knownNames = <String>{
+      for (final g in coreGroups)
+        for (final item in g.items) _norm(item.name),
+    };
+
+    final showFarmerGroup = occupation == 'Farmer' ||
+        agriculturalRecords.any(
+          (item) =>
+              containsDocument(savedDocuments, item.name) ||
+              containsDocument(previewSuggestions, item.name),
+        );
+    if (showFarmerGroup) {
+      groups.add(
+        const DocumentCategoryGroup(
+          id: 'agriculture',
+          title: '5. Farmer & Land Records (Optional)',
+          subtitle: 'Agricultural land records, Farmer ID & KCC',
+          icon: Icons.agriculture_outlined,
+          items: agriculturalRecords,
+        ),
+      );
+      for (final item in agriculturalRecords) {
+        knownNames.add(_norm(item.name));
+      }
+    }
+
+    final extraItems = <DocumentCatalogItem>[];
+    final extraSeen = <String>{};
+    for (final raw in [...previewSuggestions, ...savedDocuments]) {
+      final canonical = canonicalName(raw);
+      if (canonical.isEmpty) continue;
+      final key = _norm(canonical);
+      if (knownNames.contains(key) || !extraSeen.add(key)) continue;
+      final meta = findItem(canonical);
+      extraItems.add(
+        meta ??
+            DocumentCatalogItem(
+              name: canonical,
+              categoryId: 'additional',
+              tag: containsDocument(previewSuggestions, canonical)
+                  ? 'SUGGESTED'
+                  : 'SAVED',
+              description: containsDocument(previewSuggestions, canonical)
+                  ? 'Requested by one or more matching scheme guidelines.'
+                  : 'Previously declared on your citizen profile.',
+              icon: Icons.description_outlined,
+            ),
+      );
+    }
+
+    if (extraItems.isNotEmpty) {
+      groups.add(
+        DocumentCategoryGroup(
+          id: 'additional',
+          title: '${groups.length + 1}. Scheme-Suggested & Saved Records',
+          subtitle: 'Additional requirements from matching schemes or saved profile',
+          icon: Icons.auto_awesome_outlined,
+          items: extraItems,
+        ),
+      );
+    }
+    return groups;
+  }
+}
