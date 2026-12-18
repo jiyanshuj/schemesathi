@@ -202,10 +202,15 @@ def _build_citizen_profile(req, user):
         raise HTTPException(401, "Profile access requires a session")
     else:
         profile = CitizenProfile()
-    for field, value in (req.answers or {}).items():
+    answers_in = dict(req.answers or {})
+    if profile.scheme_answers.get("profile:sensitive_consent") is False and answers_in.get("profile:sensitive_consent") is not True:
+        for k in list(answers_in):
+            if k in UserProfileService._SENSITIVE_PROFILE_FIELDS or UserProfileService._SENSITIVE_ANSWER_RE.search(k):
+                answers_in.pop(k, None)
+    for field, value in answers_in.items():
         # Flutter sends both the rule ID and the requested field. A rule named
         # "age" can request a full date of birth, which is not an integer age.
-        if field == "age" and "dob" in req.answers and req.answers["dob"] == value:
+        if field == "age" and "dob" in answers_in and answers_in["dob"] == value:
             continue
         if field in {"age", "dob", "state", "gender", "occupation", "annual_income",
                      "social_category", "community", "disability_percentage", "pwd_status",
@@ -214,7 +219,7 @@ def _build_citizen_profile(req, user):
                 profile = CitizenProfile.model_validate({**profile.model_dump(), field: value})
             except ValueError:
                 raise HTTPException(422, "Invalid answer")
-    profile.scheme_answers.update(req.answers or {})
+    profile.scheme_answers.update(answers_in)
     return profile
 
 
@@ -963,7 +968,13 @@ class Question(BaseModel):
 @app.post("/schemes/{scheme_key}/ask")
 def ask(scheme_key: str, body: Question):
     doc = lookup(scheme_key)
-    return answer(body.question, verified(doc, _get_scheme_rules_from_doc(doc)))
+    rules = _get_scheme_rules_from_doc(doc)
+    return answer(
+        body.question,
+        verified(doc, rules),
+        scheme_key=scheme_key,
+        rule_version=rules.rule_version,
+    )
 
 
 def relevant(profile, include_unmet=False):

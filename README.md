@@ -103,17 +103,28 @@ An authorized database operator can also use `publish_catalogue.py` from the bac
 
 ### Optional offline language model
 
-Python has no bundled language model. Install `python -m pip install -r requirements-local.txt` in the backend directory. To reproduce the tested setup, download the open model once on a connected machine and copy that directory to the backend host.
+Python has no bundled language model. Install `python -m pip install -r requirements-local.txt` (`torch`, `transformers`, `sentence-transformers`, `scikit-learn`, `safetensors`) in the backend directory. To reproduce the tested local setup, download the open model once on a connected machine outside the repository:
 
 ```powershell
 python -c "from pathlib import Path; from huggingface_hub import snapshot_download; snapshot_download('google/flan-t5-small', revision='0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab', local_dir=Path.home() / 'flan-t5-small', allow_patterns=['*.json','spiece.model','model.safetensors'])"
 ```
 
-Set `LOCAL_MODEL_DIR` in the backend environment to the absolute model folder and restart FastAPI. Keep weights outside the repository. The assistant retrieves text from the current scheme's reviewed passages. It can highlight an exact span. Without weights it still returns the matching passage. Without matching evidence it reports that information is unavailable. Inference uses local files only. Database, authentication and official-source updates have separate network requirements.
+Set `LOCAL_MODEL_DIR` (and optionally `LOCAL_EMBEDDING_DIR` for a local `SentenceTransformer` model directory) in the backend environment to the absolute model folder and restart FastAPI. Keep weights outside the repository. The assistant classifies question intent, scores passages locally, checks scheme-specific isolation, and extracts verbatim highlights via `LOCAL_MODEL_DIR`. If official passages do not cover the requested intent (for example, a missing deadline), the assistant explicitly reports that information as unavailable instead of guessing. Inference uses local files only.
+
+Repeat the 67-question multilingual evaluation suite across all 6 languages (`en`, `hi`, `mr`, `bn`, `gu`, `ta`):
+
+```powershell
+Set-Location schemesathi_backend
+python eval_local_ai.py
+```
+
+### Candidate rules batch (pending review)
+
+`schemesathi_backend/candidate_rules_batch.json` prepares unapproved official Central, Madhya Pradesh, and Rajasthan candidates (`approval_status="pending_review"`, `rule_version=1`) with verified primary `.gov.in`/`.nic.in` source URLs, exact quotations, conditions, exceptions, boundary test cases, and required documents. Candidates remain unapproved until inspected by an authorized reviewer via `publish_catalogue.py` or `POST /admin/schemes/{scheme_key}/review`.
 
 ## Tests
 
-The backend suite requires a running disposable MongoDB server. It defaults to loopback port 27017, uses a randomly named database and drops that database at teardown. Use `TEST_MONGO_URI` only with a designated test deployment.
+The backend suite requires a running disposable MongoDB server (for example a temporary local `mongod --dbpath <temp_dir> --bind_ip 127.0.0.1 --port 27017` instance outside the repository). It defaults to loopback port 27017, uses a randomly named database, and drops that database at teardown. Never point `TEST_MONGO_URI` at the production Atlas deployment.
 
 ```powershell
 Set-Location schemesathi_backend

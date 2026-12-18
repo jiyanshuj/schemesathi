@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from database import client, MONGO_DB
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, field_validator
 
 collection = client[os.getenv("DB_NAME", MONGO_DB)][os.getenv("COLLECTION_NAME", "form_submissions")]
 
@@ -46,6 +46,24 @@ class FormData(BaseModel):
     household_size: Optional[int] = Field(None, ge=1)
     # Legacy fields
     annual_income: Optional[str] = Field(default=None, max_length=100)
+
+    @field_validator("household_size", mode="before")
+    @classmethod
+    def _reject_bool_household_size(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("household_size cannot be boolean")
+        return value
+
+    @field_validator("annual_income", mode="before")
+    @classmethod
+    def _coerce_numeric_income(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("annual_income cannot be boolean")
+        if isinstance(value, (int, float)):
+            return str(value)
+        return value
     tenth_board: Optional[str] = Field(default=None, max_length=100)
     tenth_marks: Optional[str] = Field(default=None, max_length=50)
     twelfth_board: Optional[str] = Field(default=None, max_length=100)
@@ -78,7 +96,7 @@ def save_form(data: FormData) -> dict:
 
     now = datetime.now(timezone.utc)
     document["updated_at"] = now
-    if "household_size" in data.model_fields_set:
+    if "household_size" in data.model_fields_set and data.household_size is not None:
         document["household_size"] = data.household_size
     document["submitted"] = True
     document["draft"] = {}
@@ -123,14 +141,21 @@ def save_form(data: FormData) -> dict:
                     if sorted([str(x) for x in v]) != sorted([str(x) for x in exist_val]):
                         has_changes = True
                         break
-                elif str(v or "").strip() != str(exist_val or "").strip():
-                    has_changes = True
-                    break
+                else:
+                    norm_new = "" if v is None else str(v).strip()
+                    norm_old = "" if exist_val is None else str(exist_val).strip()
+                    if norm_new != norm_old:
+                        has_changes = True
+                        break
             if not has_changes and any(k in existing_profile for k in explicit_nulls):
                 has_changes = True
         else:
             existing_profile = {}
-            document.setdefault("documents", [])
+            if "documents" not in data.model_fields_set:
+                document.setdefault("documents", [])
+
+        for k in explicit_nulls:
+            document.pop(k, None)
 
         merged_profile = {**existing_profile, **document}
         for k in explicit_nulls:
@@ -139,12 +164,14 @@ def save_form(data: FormData) -> dict:
         document["profile_completion_percentage"] = pct
         document["missing_core_fields"] = missing
 
+        # Guarantee zero conflicting update paths between $set and $unset (including new inserts)
+        unset_fields = {k: "" for k in explicit_nulls if k not in document}
         update_ops: dict = {
             "$set": document,
             "$setOnInsert": {"created_at": now},
         }
-        if explicit_nulls:
-            update_ops["$unset"] = {k: "" for k in explicit_nulls}
+        if unset_fields:
+            update_ops["$unset"] = unset_fields
 
         prof_result = profiles_collection.update_one(
             profile_filter,
