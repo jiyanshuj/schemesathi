@@ -633,23 +633,36 @@ class SchemeUpdater:
         if not docs:
             raise ScrapeError("no valid scheme records after validation")
 
-        existing: Dict[str, Optional[str]] = {}
+        existing: Dict[str, Dict[str, Any]] = {}
         for chunk in _chunks(docs.keys(), LOOKUP_CHUNK):
             cursor = self.collection.find(
-                {"scheme_key": {"$in": chunk}}, {"scheme_key": 1, "content_hash": 1, "import_hash": 1}
+                {"scheme_key": {"$in": chunk}},
+                {
+                    "scheme_key": 1,
+                    "content_hash": 1,
+                    "import_hash": 1,
+                    "original_eligibility_text": 1,
+                    "original_documents_text": 1,
+                    "application_end_date": 1,
+                    "official_expiry_date": 1,
+                },
             )
             for row in cursor:
-                existing[row["scheme_key"]] = row.get("import_hash") or row.get("content_hash")
+                existing[row["scheme_key"]] = row
 
         now = datetime.now(timezone.utc)
+        today_iso = now.date().isoformat()
+        retired_re = re.compile(r"\b(discontinued|superseded|withdrawn|abolished|terminated|defunct)\b", re.I)
         ops: List[UpdateOne] = []
         unchanged_keys: List[str] = []
         for key, doc in docs.items():
-            if key in existing and existing[key] == doc.content_hash:
+            prev = existing.get(key)
+            prev_hash = (prev.get("import_hash") or prev.get("content_hash")) if prev else None
+            if prev is not None and prev_hash == doc.content_hash:
                 unchanged_keys.append(key)
                 continue
 
-            # New or changed content: Extract structured rules according to flowchart
+            # New or changed content: Extract structured rules via heuristics + local inbuilt LLM
             raw_eligibility = (
                 doc.data.get("eligibility")
                 or doc.data.get("Eligibility Criteria")
@@ -673,6 +686,26 @@ class SchemeUpdater:
                 auto_approve=False,  # Enters admin approval pipeline
             )
 
+            is_retired = bool(retired_re.search(doc.name or ""))
+            app_status = "closed" if is_retired else extracted_rules.application_status.value
+            is_active = (not is_retired) and extracted_rules.is_active
+            if extracted_rules.official_expiry_date and extracted_rules.official_expiry_date < today_iso:
+                app_status = "closed"
+                is_active = False
+
+            diff_parts: List[str] = []
+            if prev is not None:
+                if (prev.get("original_eligibility_text") or "") != raw_eligibility:
+                    diff_parts.append("Eligibility criteria updated")
+                if (prev.get("original_documents_text") or "") != raw_documents:
+                    diff_parts.append("Required documents updated")
+                if prev.get("application_end_date") != extracted_rules.application_end_date:
+                    diff_parts.append("Application deadline updated")
+                if is_retired or not is_active:
+                    diff_parts.append("Scheme marked inactive/closed")
+                if not diff_parts:
+                    diff_parts.append("Scheme details updated")
+
             set_fields: Dict[str, Any] = {
                 "name": doc.name,
                 "state": doc.state,
@@ -682,17 +715,24 @@ class SchemeUpdater:
                 "data": doc.data,
                 "published": False,
                 "citations": [],
-                "is_active": True,
-                "is_new": (key not in existing),  # Mark as new scheme if inserting for first time
-                "application_status": "open",
+                "is_active": is_active,
+                "is_new": (prev is None),  # Mark as new scheme if inserting for first time
+                "application_status": app_status,
+                "application_start_date": extracted_rules.application_start_date,
+                "application_end_date": extracted_rules.application_end_date,
+                "official_expiry_date": extracted_rules.official_expiry_date,
                 "structured_rules": extracted_rules.model_dump(mode="json"),
                 "original_eligibility_text": raw_eligibility,
                 "original_documents_text": raw_documents,
                 "approval_status": extracted_rules.approval_status.value,
                 "consecutive_fetch_failures": 0,
+                "missed_scrape_cycles": 0,
                 "updated_at": now,
                 "last_seen_at": now,
             }
+            if diff_parts:
+                set_fields["rule_diff_summary"] = "; ".join(diff_parts)
+                set_fields["policy_changed_at"] = now
 
             ops.append(
                 UpdateOne(
@@ -730,6 +770,7 @@ class SchemeUpdater:
                     UpdateOne(
                         {"scheme_key": k},
                         {"$set": {"last_seen_at": now,
+                                  "missed_scrape_cycles": 0,
                                   "data.scraped_at": docs[k].data.get("scraped_at")}},
                     ) for k in chunk
                 ], ordered=False)
@@ -737,9 +778,175 @@ class SchemeUpdater:
                 logger.warning("[%s] could not update last_seen_at: %s", state, exc)
                 break
 
+        # Lifecycle maintenance: expire dated schemes and detect schemes removed upstream
+        try:
+            self.mark_stale_and_expired(state, seen_keys=set(docs.keys()), now=now)
+        except PyMongoError as exc:
+            logger.warning("[%s] lifecycle expiry check skipped: %s", state, exc)
+
         if write_errors:
             result.error = "MongoDB write errors, e.g.: %s" % "; ".join(write_errors)
         return result
+
+    def mark_stale_and_expired(
+        self,
+        state: Optional[str] = None,
+        seen_keys: Optional[Set[str]] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, int]:
+        """Mark expired schemes closed and track missing schemes after healthy scrapes."""
+        now = now or datetime.now(timezone.utc)
+        today_iso = now.date().isoformat()
+        scope: Dict[str, Any] = {"state": state} if state else {}
+
+        exp_res = self.collection.update_many(
+            {
+                **scope,
+                "is_active": {"$ne": False},
+                "official_expiry_date": {"$type": "string", "$lt": today_iso},
+            },
+            {"$set": {"is_active": False, "application_status": "closed", "updated_at": now}},
+        )
+        end_res = self.collection.update_many(
+            {
+                **scope,
+                "application_status": "open",
+                "application_end_date": {"$type": "string", "$lt": today_iso},
+            },
+            {"$set": {"application_status": "closed", "updated_at": now}},
+        )
+
+        retired_count = 0
+        if state and seen_keys:
+            threshold = env_int("MISSED_CYCLES_BEFORE_INACTIVE", 3, minimum=1)
+            unseen_query = {
+                "state": state,
+                "scheme_key": {"$nin": list(seen_keys)},
+                "is_active": {"$ne": False},
+                "data.source": {"$in": ["MyScheme API", "GitHub dataset"]},
+            }
+            self.collection.update_many(unseen_query, {"$inc": {"missed_scrape_cycles": 1}})
+            ret = self.collection.update_many(
+                {**unseen_query, "missed_scrape_cycles": {"$gte": threshold}},
+                {
+                    "$set": {
+                        "is_active": False,
+                        "application_status": "closed",
+                        "rule_diff_summary": "Not present in recent official scrapes; marked inactive",
+                        "updated_at": now,
+                    }
+                },
+            )
+            retired_count = ret.modified_count
+        return {
+            "expired_inactive": exp_res.modified_count,
+            "deadline_closed": end_res.modified_count,
+            "missing_retired": retired_count,
+        }
+
+    def reprocess_incomplete_schemes(
+        self,
+        limit: int = 100,
+        fetch_official: bool = False,
+        max_attempts: int = 3,
+        local_llm_qa: Any = None,
+    ) -> Dict[str, int]:
+        """Automatically reprocess needs_admin_review / uncertain schemes without auto-approving."""
+        query = {
+            "is_active": {"$ne": False},
+            "published": {"$ne": True},
+            "$or": [
+                {"approval_status": "needs_admin_review"},
+                {"structured_rules.extraction_metadata.confidence_score": {"$lt": 0.7}},
+                {"structured_rules": {"$exists": False}},
+            ],
+        }
+        docs = list(self.collection.find(query, {"history": 0}).limit(limit))
+        processed = improved = skipped = 0
+        for doc in docs:
+            meta = (doc.get("structured_rules") or {}).get("extraction_metadata") or {}
+            attempts = int(meta.get("reprocess_attempts") or 0)
+            if attempts >= max_attempts:
+                skipped += 1
+                continue
+            extra_text = None
+            if fetch_official and doc.get("source_url"):
+                try:
+                    import evidence as ev
+                    if ev.official(doc["source_url"]):
+                        pages = ev.text_of(doc["source_url"])
+                        extra_text = "\n".join(pages.values())[:2500]
+                except Exception:
+                    pass
+            reason = "evidence_unavailable" if doc.get("evidence_unavailable") else "uncertain_or_incomplete_rules"
+            new_rules = StructuredRuleExtractor.reprocess_scheme_doc(
+                doc,
+                extra_eligibility_text=extra_text,
+                local_llm_qa=local_llm_qa,
+                reason=reason,
+            )
+            processed += 1
+            old_conf = float(meta.get("confidence_score") or 0.0)
+            new_conf = float((new_rules.extraction_metadata.confidence_score if new_rules.extraction_metadata else 0.0))
+            if new_rules.approval_status != ApprovalStatus.NEEDS_ADMIN_REVIEW or new_conf > old_conf:
+                improved += 1
+            self.collection.update_one(
+                {"_id": doc["_id"]},
+                {
+                    "$set": {
+                        "structured_rules": new_rules.model_dump(mode="json"),
+                        "approval_status": new_rules.approval_status.value,
+                        "application_start_date": new_rules.application_start_date,
+                        "application_end_date": new_rules.application_end_date,
+                        "official_expiry_date": new_rules.official_expiry_date,
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                },
+            )
+        return {"processed": processed, "improved": improved, "skipped_max_attempts": skipped}
+
+    def run_autonomous_pipeline(
+        self,
+        states: Optional[Sequence[str]] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
+        verify_directories: bool = False,
+        recheck_evidence: bool = False,
+        reprocess_limit: int = 100,
+    ) -> Dict[str, Any]:
+        """Execute full cycle: Scrape -> Extract/Diff/Expire -> Reprocess -> Verify -> Evidence Check -> Cache."""
+        summary = self.run_update(states=states, should_stop=should_stop)
+        reprocess_stats = self.reprocess_incomplete_schemes(limit=reprocess_limit)
+        verify_stats = None
+        if verify_directories:
+            try:
+                from pathlib import Path
+                import verify_catalogue
+                verify_stats = verify_catalogue.run(
+                    self.collection,
+                    Path(env_str("VERIFICATION_DIR", str(Path(BASE_DIR) / "logs" / "verification"))),
+                    cached_only=False,
+                    apply=True,
+                )
+            except Exception as exc:
+                logger.warning("Automated directory verification skipped: %s", exc)
+        evidence_checked = 0
+        if recheck_evidence:
+            try:
+                import evidence as ev
+                for record in self.collection.find(
+                    {"published": True, "revision": {"$exists": True}, "citations.0": {"$exists": True}},
+                    {"history": 0},
+                ):
+                    ev.recheck(self.collection, record)
+                    evidence_checked += 1
+            except Exception as exc:
+                logger.warning("Automated evidence recheck skipped: %s", exc)
+        return {
+            "update_summary": summary,
+            "reprocess": reprocess_stats,
+            "directory_verify": verify_stats,
+            "evidence_rechecked": evidence_checked,
+        }
 
     # -- cache ---------------------------------------------------------------- #
     def _state_key(self, state: str) -> str:
@@ -1103,7 +1310,10 @@ def configure_logging() -> None:
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s [%(name)s] %(message)s", handlers=handlers)
 
 
-def run_cycle(stop_event: Optional[threading.Event] = None) -> int:
+def run_cycle(
+    stop_event: Optional[threading.Event] = None,
+    autonomous_pipeline: bool = False,
+) -> int:
     lock_path = env_str("WORKER_LOCK_FILE", os.path.join(BASE_DIR, "logs", "scheme_updater.lock"))
     lock = SingleRunLock(lock_path)
     if not lock.acquire():
@@ -1111,7 +1321,22 @@ def run_cycle(stop_event: Optional[threading.Event] = None) -> int:
         return 2
     try:
         with SchemeUpdater() as updater:
-            summary = updater.run_update(should_stop=(stop_event.is_set if stop_event else None))
+            stop_cb = stop_event.is_set if stop_event else None
+            if autonomous_pipeline:
+                out = updater.run_autonomous_pipeline(
+                    should_stop=stop_cb,
+                    verify_directories=env_bool("ENABLE_DIRECTORY_VERIFY", True),
+                    recheck_evidence=env_bool("ENABLE_EVIDENCE_RECHECK", True),
+                    reprocess_limit=env_int("REPROCESS_LIMIT", 100, minimum=1),
+                )
+                summary = out["update_summary"]
+                logger.info(
+                    "Autonomous pipeline extras: reprocess=%s evidence_rechecked=%s",
+                    out["reprocess"],
+                    out["evidence_rechecked"],
+                )
+            else:
+                summary = updater.run_update(should_stop=stop_cb)
         return 0 if summary.success else 1
     except Exception:
         logger.exception("Scheme update cycle crashed")
@@ -1124,7 +1349,14 @@ def main() -> int:
     configure_logging()
     parser = argparse.ArgumentParser(description="SchemeSathi scheme updater and scheduled worker")
     parser.add_argument("--once", action="store_true", help="run one update cycle and exit")
+    parser.add_argument(
+        "--pipeline",
+        action="store_true",
+        help="run full autonomous pipeline (scrape + extract/expire + reprocess + verify + evidence)",
+    )
     args = parser.parse_args()
+
+    use_pipeline = args.pipeline or env_bool("ENABLE_AUTONOMOUS_PIPELINE", False)
 
     stop_event = threading.Event()
     def request_stop(signum: int, _frame: Any) -> None:
@@ -1140,20 +1372,25 @@ def main() -> int:
                 pass
 
     if args.once:
-        return run_cycle(stop_event)
+        return run_cycle(stop_event, autonomous_pipeline=use_pipeline)
 
     interval_hours = env_float("UPDATE_INTERVAL_HOURS", 6.0, minimum=0.1)
     run_on_startup = env_bool("RUN_ON_STARTUP", True)
-    logger.info("Worker started; interval=%s hours; run_on_startup=%s", interval_hours, run_on_startup)
+    logger.info(
+        "Worker started; interval=%s hours; run_on_startup=%s; pipeline=%s",
+        interval_hours,
+        run_on_startup,
+        use_pipeline,
+    )
 
     if run_on_startup and not stop_event.is_set():
-        run_cycle(stop_event)
+        run_cycle(stop_event, autonomous_pipeline=use_pipeline)
 
     while not stop_event.is_set():
         # Event.wait supports prompt shutdown without busy-waiting.
         if stop_event.wait(interval_hours * 3600):
             break
-        run_cycle(stop_event)
+        run_cycle(stop_event, autonomous_pipeline=use_pipeline)
 
     logger.info("Worker stopped")
     return 0

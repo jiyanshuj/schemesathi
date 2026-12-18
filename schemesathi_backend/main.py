@@ -72,19 +72,31 @@ async def limit_expensive_requests(request: Request, call_next):
     path = request.url.path
     if request.method == "POST" and (path.endswith("/ask") or path.endswith("/review")
                                      or path in ("/eligibility/recommendations", "/documents/preview", "/submit")):
-        key = (_client_ip(request), path.rsplit("/", 1)[-1])
-        now = monotonic()
-        with _rate_lock:
-            recent = _requests[key]
-            while recent and recent[0] <= now - 60:
-                recent.popleft()
-            if len(recent) >= int(os.getenv("GUIDANCE_REQUESTS_PER_MINUTE", "30")):
-                return JSONResponse({"detail": "Please retry in a minute."}, status_code=429)
-            recent.append(now)
-            if len(_requests) > 2000:
-                for address in list(_requests):
-                    if _requests[address][-1] <= now - 60:
-                        del _requests[address]
+        limit = int(os.getenv("GUIDANCE_REQUESTS_PER_MINUTE", "30"))
+        client_ip = _client_ip(request)
+        endpoint_tag = path.rsplit("/", 1)[-1]
+        allowed = None
+        try:
+            import redis_cache
+            allowed = redis_cache.distributed_rate_limit(f"{client_ip}:{endpoint_tag}", limit, 60)
+        except Exception:
+            allowed = None
+        if allowed is False:
+            return JSONResponse({"detail": "Please retry in a minute."}, status_code=429)
+        if allowed is None:
+            key = (client_ip, endpoint_tag)
+            now = monotonic()
+            with _rate_lock:
+                recent = _requests[key]
+                while recent and recent[0] <= now - 60:
+                    recent.popleft()
+                if len(recent) >= limit:
+                    return JSONResponse({"detail": "Please retry in a minute."}, status_code=429)
+                recent.append(now)
+                if len(_requests) > 2000:
+                    for address in list(_requests):
+                        if _requests[address][-1] <= now - 60:
+                            del _requests[address]
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     return response
@@ -865,6 +877,66 @@ def seed_structured_rules(limit: int = Query(200, ge=1, le=2000)):
     except PyMongoError:
         raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
 
+
+@app.post("/admin/schemes/reprocess", dependencies=[Depends(require_reviewer)])
+def reprocess_uncertain_schemes(limit: int = Query(100, ge=1, le=500)):
+    """
+    Re-extract uncertain/incomplete scheme rules using upgraded heuristics + local FLAN-T5 LLM.
+    Preserves approval gates (never auto-approves uncertain rules).
+    """
+    try:
+        query = {
+            "is_active": {"$ne": False},
+            "published": {"$ne": True},
+            "$or": [
+                {"approval_status": "needs_admin_review"},
+                {"structured_rules.extraction_metadata.confidence_score": {"$lt": 0.7}},
+                {"structured_rules": {"$exists": False}},
+            ],
+        }
+        docs = list(schemes_collection.find(query, {"history": 0}).limit(limit))
+        processed = improved = 0
+        now = datetime.now(timezone.utc)
+        ops: List[UpdateOne] = []
+        for doc in docs:
+            meta = (doc.get("structured_rules") or {}).get("extraction_metadata") or {}
+            old_conf = float(meta.get("confidence_score") or 0.0)
+            new_rules = StructuredRuleExtractor.reprocess_scheme_doc(
+                doc,
+                reason="admin_reprocess_incomplete",
+            )
+            processed += 1
+            new_conf = float(
+                new_rules.extraction_metadata.confidence_score
+                if new_rules.extraction_metadata else 0.0
+            )
+            if new_rules.approval_status != ApprovalStatus.NEEDS_ADMIN_REVIEW or new_conf > old_conf:
+                improved += 1
+            ops.append(
+                UpdateOne(
+                    {"_id": doc["_id"], "published": {"$ne": True}},
+                    {
+                        "$set": {
+                            "structured_rules": new_rules.model_dump(mode="json"),
+                            "approval_status": new_rules.approval_status.value,
+                            "application_start_date": new_rules.application_start_date,
+                            "application_end_date": new_rules.application_end_date,
+                            "official_expiry_date": new_rules.official_expiry_date,
+                            "updated_at": now,
+                        }
+                    },
+                )
+            )
+        if ops:
+            schemes_collection.bulk_write(ops, ordered=False)
+        return {
+            "status": "success",
+            "processed": processed,
+            "improved": improved,
+        }
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="Database unavailable. Please retry.") from None
+
 @app.post("/admin/schemes/{scheme_key}/review")
 def review(scheme_key: str, body: AdminReviewRequest, reviewer: ClerkUser = Depends(require_reviewer)):
     doc = schemes_collection.find_one({"scheme_key": scheme_key})
@@ -1007,20 +1079,66 @@ def alerts(saved):
         return [], []
     profile = UserProfileService.to_engine_profile(saved)
     today = _today_ist()
+    read = saved.get("notifications_read_at")
     events, updates = [], []
     for key, day in (saved.get("reminder_dates") or {}).items():
         if day >= today.isoformat():
             events.append({"title": key, "subtitle": "Your reminder · " + day, "date": day})
     seen_deadlines = set()
+    seen_starts = set()
     for doc, rules, result in relevant(profile, include_unmet=True):
         link = result["source_url"]
         title = doc.get("name") or doc["scheme_key"]
         published = doc.get("published_at")
-        if published and result["status"] != "ineligible":
-            read = saved.get("notifications_read_at")
+        policy_changed = doc.get("policy_changed_at")
+        diff_summary = doc.get("rule_diff_summary")
+        if policy_changed and diff_summary and result["status"] != "ineligible":
+            updates.append({
+                "title": title,
+                "message": f"Policy update: {diff_summary}",
+                "category": "policy_change",
+                "action_url": link,
+                "scheme_slug": doc["scheme_key"],
+                "timestamp": policy_changed.date().isoformat() if hasattr(policy_changed, "date") else str(policy_changed)[:10],
+                "is_read": bool(read and hasattr(policy_changed, "tzinfo") and read >= policy_changed),
+            })
+        elif published and result["status"] != "ineligible":
             updates.append({"title": title, "message": "Reviewed catalogue update", "category": "new_scheme",
                             "action_url": link, "scheme_slug": doc["scheme_key"],
                             "timestamp": published.date().isoformat(), "is_read": bool(read and read >= published)})
+
+        missing_mandatory = result.get("mandatory_documents_missing") or []
+        missing_any = result.get("missing_documents") or []
+        missing_docs_for_alert = missing_mandatory or missing_any
+        if result["status"] != "ineligible" and missing_docs_for_alert:
+            preview_docs = ", ".join(missing_docs_for_alert[:2])
+            if len(missing_docs_for_alert) > 2:
+                preview_docs += f" (+{len(missing_docs_for_alert) - 2} more)"
+            profile_updated = saved.get("updated_at")
+            updates.append({
+                "title": title,
+                "message": f"Missing documents: {preview_docs}",
+                "category": "document_missing",
+                "action_url": link,
+                "scheme_slug": doc["scheme_key"],
+                "timestamp": today.isoformat(),
+                "is_read": bool(read and (profile_updated is None or read >= profile_updated)),
+            })
+
+        start_date = rules.application_start_date or doc.get("application_start_date")
+        if start_date and start_date > today.isoformat() and result["status"] != "ineligible":
+            s_key = (doc["scheme_key"], start_date)
+            if s_key not in seen_starts:
+                seen_starts.add(s_key)
+                events.append({
+                    "title": title,
+                    "subtitle": f"{start_date} · Application window opens",
+                    "milestone_date": start_date,
+                    "action_url": link,
+                    "scheme_slug": doc["scheme_key"],
+                    "action_label": "View schedule",
+                })
+
         deadline = rules.application_end_date or rules.official_expiry_date
         if deadline and deadline >= today.isoformat() and result["status"] != "ineligible":
             d_key = (doc["scheme_key"], deadline)
