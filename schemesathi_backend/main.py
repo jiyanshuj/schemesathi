@@ -1,7 +1,6 @@
 import os
 import re
 from datetime import date, datetime, timezone
-from zoneinfo import ZoneInfo
 from typing import Literal
 from collections import defaultdict, deque
 from time import monotonic
@@ -50,29 +49,12 @@ _requests = defaultdict(deque)
 _rate_lock = Lock()
 
 
-_REAL_DATE = date
-
-
-def _today_ist() -> date:
-    if date is not _REAL_DATE:
-        return date.today()
-    return datetime.now(ZoneInfo("Asia/Kolkata")).date()
-
-
-def _client_ip(request: Request) -> str:
-    if os.getenv("TRUST_PROXY_HEADERS") == "1":
-        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-        if forwarded:
-            return forwarded
-    return request.client.host if request.client else "local"
-
-
 @app.middleware("http")
 async def limit_expensive_requests(request: Request, call_next):
     path = request.url.path
     if request.method == "POST" and (path.endswith("/ask") or path.endswith("/review")
-                                     or path in ("/eligibility/recommendations", "/documents/preview", "/submit")):
-        key = (_client_ip(request), path.rsplit("/", 1)[-1])
+                                     or path in ("/eligibility/recommendations", "/documents/preview")):
+        key = (request.client.host if request.client else "local", path.rsplit("/", 1)[-1])
         now = monotonic()
         with _rate_lock:
             recent = _requests[key]
@@ -92,11 +74,7 @@ async def limit_expensive_requests(request: Request, call_next):
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        o.strip()
-        for o in os.getenv("CORS_ORIGINS", "http://127.0.0.1:8080,http://localhost:8080").split(",")
-        if o.strip()
-    ],
+    allow_origins=os.getenv("CORS_ORIGINS", "http://127.0.0.1:8080,http://localhost:8080").split(","),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -165,7 +143,7 @@ def catalogue_record(doc):
 def public_filter():
     return {"published": True, "approval_status": "approved", "is_active": {"$ne": False},
             "$and": [{"$or": [{"official_expiry_date": None},
-                               {"official_expiry_date": {"$gte": _today_ist().isoformat()}}]}]}
+                               {"official_expiry_date": {"$gte": date.today().isoformat()}}]}]}
 
 
 def catalogue_filter():
@@ -176,7 +154,7 @@ def catalogue_filter():
                  "approval_status": {"$in": PENDING}, "is_active": True,
                  "evidence_conflict": {"$ne": True}, "evidence_unavailable": {"$ne": True},
                  "$or": [{"official_expiry_date": None},
-                         {"official_expiry_date": {"$gte": _today_ist().isoformat()}}],
+                         {"official_expiry_date": {"$gte": date.today().isoformat()}}],
                  "$expr": {"$and": [{"$eq": ["$content_hash", "$listing.content_hash"]},
                                    {"$eq": ["$state", "$listing.state"]},
                                    {"$eq": ["$name", "$listing.name"]},
@@ -779,7 +757,7 @@ def list_pending_review_schemes(
                 {"published": {"$exists": False}, "approval_status": {"$ne": "rejected"}},
                 {"published": True, "evidence_unavailable": True},
                 {"published": True, "evidence_conflict": True},
-                {"published": True, "citations.valid_until": {"$lt": _today_ist().isoformat()}},
+                {"published": True, "citations.valid_until": {"$lt": date.today().isoformat()}},
                 {"structured_rules.approval_status": {"$in": ["pending_review", "needs_admin_review"]}},
             ]
         }
@@ -995,12 +973,11 @@ def alerts(saved):
     if not saved.get("reminders_enabled"):
         return [], []
     profile = UserProfileService.to_engine_profile(saved)
-    today = _today_ist()
+    today = date.today()
     events, updates = [], []
     for key, day in (saved.get("reminder_dates") or {}).items():
         if day >= today.isoformat():
             events.append({"title": key, "subtitle": "Your reminder · " + day, "date": day})
-    seen_deadlines = set()
     for doc, rules, result in relevant(profile, include_unmet=True):
         link = result["source_url"]
         title = doc.get("name") or doc["scheme_key"]
@@ -1010,25 +987,11 @@ def alerts(saved):
             updates.append({"title": title, "message": "Reviewed catalogue update", "category": "new_scheme",
                             "action_url": link, "scheme_slug": doc["scheme_key"],
                             "timestamp": published.date().isoformat(), "is_read": bool(read and read >= published)})
-        deadline = rules.application_end_date or rules.official_expiry_date
-        if deadline and deadline >= today.isoformat() and result["status"] != "ineligible":
-            d_key = (doc["scheme_key"], deadline)
-            if d_key not in seen_deadlines:
-                seen_deadlines.add(d_key)
-                events.append({
-                    "title": title,
-                    "subtitle": f"{deadline} · Application / validity deadline",
-                    "milestone_date": deadline,
-                    "action_url": link,
-                    "scheme_slug": doc["scheme_key"],
-                    "action_label": "View deadline",
-                })
         if profile.dob and profile.calculate_age() is not None:
             for c in criteria(rules.root_group):
                 if c.condition_type.value != "age" or c.min_value is None or profile.calculate_age() >= c.min_value:
                     continue
-                # Clear dob during simulation so calculate_age() uses target milestone age.
-                future = profile.model_copy(update={"age": int(c.min_value), "dob": None})
+                future = profile.model_copy(update={"age": int(c.min_value)})
                 if EligibilityEngine().evaluate(rules, future).status == EvaluationStatus.INELIGIBLE:
                     continue
                 if not c.min_value.is_integer():
@@ -1060,10 +1023,8 @@ def notifications(user: ClerkUser = Depends(require_owner)):
     saved = UserProfileService.get_profile(clerk_user_id=user.clerk_user_id) or {}
     events, updates = alerts(saved)
     read = saved.get("notifications_read_at")
-    profile_updated = saved.get("updated_at")
-    events_already_read = bool(read and (profile_updated is None or read >= profile_updated))
     rows = [dict(e, message=e["subtitle"], category="document",
-                 is_read=events_already_read) for e in events] + updates[:50]
+                 is_read=bool(read and read.date() == date.today())) for e in events] + updates[:50]
     return {"notifications": rows, "total": len(rows),
             "unread_count": sum(not e.get("is_read") for e in rows)}
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 import re
 import math
 from datetime import date, datetime, timezone
-from zoneinfo import ZoneInfo
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from pydantic import BaseModel, Field, field_validator
@@ -163,9 +162,8 @@ class CitizenProfile(BaseModel):
     state: Optional[str] = None
     district: Optional[str] = None
     tehsil: Optional[str] = None
-    area_type: Optional[str] = None  # rural / urban / peri_urban
+    area_type: Optional[str] = None  # rural / urban
     domicile_status: Optional[str] = None  # yes / in_progress / no
-    local_residence_outside: Optional[bool] = None
     
     # Occupation & Education
     occupation: Optional[str] = None
@@ -174,7 +172,7 @@ class CitizenProfile(BaseModel):
     institution_type: Optional[str] = None
     school_or_college_name: Optional[str] = None
     
-    household_size: Optional[int] = Field(None, ge=1)
+    household_size: Optional[int] = None
     # Financial & Social
     annual_income: Optional[Union[float, int, str]] = None
     social_category: Optional[str] = None  # General / OBC / SC / ST / EWS
@@ -188,13 +186,6 @@ class CitizenProfile(BaseModel):
     
     # Scheme-specific answered questions: { question_or_rule_id: answer }
     scheme_answers: Dict[str, Any] = Field(default_factory=dict)
-
-    @field_validator("annual_income", mode="before")
-    @classmethod
-    def reject_bool_income(cls, value):
-        if isinstance(value, bool):
-            return None
-        return value
 
     @field_validator("state", "district", "gender", "occupation", "social_category", "pwd_status",
                      "minority_status", "community", "area_type", "study_level", "education_course")
@@ -216,45 +207,41 @@ class CitizenProfile(BaseModel):
         return None
 
     def calculate_age(self) -> Optional[int]:
-        dob = self.birth_date()
-        today = _today_ist()
-        if dob and dob <= today:
-            return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
-        if self.dob and re.fullmatch(r"\d{1,3}", self.dob.strip()):
-            return int(self.dob.strip())
         if self.age is not None:
             return self.age
+        dob = self.birth_date()
+        today = date.today()
+        if dob and dob <= today:
+            return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+        if self.dob and re.fullmatch(r"\d{1,3}", self.dob):
+            return int(self.dob)
         return None
 
     def get_parsed_income(self) -> Optional[float]:
         """Extract numeric annual income from number or string like '₹2,50,000' or '2.5 Lakh'."""
-        if self.annual_income is None or isinstance(self.annual_income, bool):
+        if self.annual_income is None:
             return None
         if isinstance(self.annual_income, (int, float)):
-            return float(self.annual_income) if 0 <= self.annual_income < float("inf") and not math.isnan(self.annual_income) else None
+            return float(self.annual_income) if 0 <= self.annual_income < float("inf") else None
         
         raw = str(self.annual_income).strip().lower()
         if not re.fullmatch(r"(?:₹|rs\.?\s*)?\s*[\d,]+(?:\.\d+)?\s*(?:lakh|lac|l|crore|cr)?", raw):
             return None
         
-        # Check Lakh / Cr notations (reject mixed comma-thousand values like '1,25,000 Lakh')
-        lakh_match = re.search(r"([\d,]+(?:\.\d+)?)\s*(?:lakh|lac|l)$", raw)
+        # Check Lakh / Cr notations
+        lakh_match = re.search(r"([\d\.]+)\s*(?:lakh|lac|l)", raw)
         if lakh_match:
-            if "," in lakh_match.group(1):
-                return None
             try:
                 return float(lakh_match.group(1)) * 100000.0
             except ValueError:
-                return None
+                pass
         
-        cr_match = re.search(r"([\d,]+(?:\.\d+)?)\s*(?:crore|cr)$", raw)
+        cr_match = re.search(r"([\d\.]+)\s*(?:crore|cr)", raw)
         if cr_match:
-            if "," in cr_match.group(1):
-                return None
             try:
                 return float(cr_match.group(1)) * 10000000.0
             except ValueError:
-                return None
+                pass
         
         # Strip currency symbols and commas
         clean = re.sub(r"[^\d\.]", "", raw)
@@ -306,65 +293,14 @@ class EvaluationResult(BaseModel):
 # --------------------------------------------------------------------------- #
 # Helpers for Matching Conditions
 # --------------------------------------------------------------------------- #
-_REAL_DATE = date
-
-
-def _today_ist() -> date:
-    """Return IST date cleanly unless tests patched module `date`."""
-    if date is not _REAL_DATE:
-        return date.today()
-    return datetime.now(ZoneInfo("Asia/Kolkata")).date()
-
-
 def _norm(text: Any) -> str:
     if text is None:
         return ""
     return re.sub(r"\s+", " ", str(text)).strip().casefold()
 
 
-def _norm_for_field(val: Any, cond_type: ConditionType) -> str:
-    normed = _norm(val)
-    if cond_type == ConditionType.STATE:
-        return normed.removesuffix(" (nct)")
-    if cond_type == ConditionType.GENDER and normed == "women":
-        return "female"
-    return normed
-
-
-_DOC_ALIAS_GROUPS = (
-    ("aadhaar card", "aadhaar card (uidai)"),
-    ("pan card", "permanent account number (pan) card"),
-    ("voter id card", "voter id card (epic)"),
-    ("driving licence", "driving licence (dl)"),
-    ("ration card", "ration card (nfsa or state pds)"),
-    ("domicile certificate", "state domicile / resident certificate", "domicile / resident certificate"),
-    ("aadhaar-linked bank account", "aadhaar-seeded bank account", "aadhaar-linked bank account status"),
-    ("income certificate", "annual income certificate"),
-    ("bpl card", "below poverty line (bpl) card"),
-    ("caste certificate", "digital caste certificate (sc/st/obc)"),
-    ("obc non-creamy layer certificate", "obc non-creamy layer (ncl) certificate"),
-    ("college bonafide certificate", "college bonafide / enrolment certificate"),
-    ("ayushman bharat card", "ayushman bharat (pm-jay) card"),
-    ("udid card", "unique disability id (udid) card"),
-    ("e-shram registration", "e-shram universal account number (uan)"),
-    ("digilocker account", "digilocker verified account"),
-)
-
-_DOC_CANONICAL_MAP = {
-    alias: group[0]
-    for group in _DOC_ALIAS_GROUPS
-    for alias in group
-}
-
-
-def _canonical_doc(name: str) -> str:
-    n = _norm(name)
-    return _DOC_CANONICAL_MAP.get(n, n)
-
-
 def _is_doc_present(doc_name: str, citizen_docs: Sequence[str]) -> bool:
-    target = _canonical_doc(doc_name)
-    return bool(target) and target in {_canonical_doc(d) for d in citizen_docs}
+    return bool(_norm(doc_name)) and _norm(doc_name) in {_norm(d) for d in citizen_docs}
 
 
 # --------------------------------------------------------------------------- #
@@ -393,7 +329,7 @@ class EligibilityEngine:
         # Rule 1: Expiry & Inactivity Check
         # "Expired or inactive schemes: Never recommend them as currently active."
         # ------------------------------------------------------------------- #
-        now_date_str = _today_ist().isoformat()
+        now_date_str = date.today().isoformat()
         is_expired = False
         if scheme.official_expiry_date and scheme.expiry_verified:
             if scheme.official_expiry_date < now_date_str:
@@ -593,7 +529,7 @@ class EligibilityEngine:
             if t == ConditionType.DOCUMENTS:
                 # Document criteria require an explicit answer, never infer from possession.
                 value = answer
-            if value is None or _norm(value) in ("", "unknown", "not provided", "not sure", "prefer not to disclose"):
+            if value is None or _norm(value) in ("", "unknown", "not provided", "not sure", "prefer not to disclose", "peri_urban"):
                 return unknown()
             ok = True
             if t == ConditionType.DATE:
@@ -611,11 +547,11 @@ class EligibilityEngine:
                     return unknown()
                 ok &= (c.min_value is None or number >= c.min_value) and (c.max_value is None or number <= c.max_value)
             if c.allowed_values:
-                ok &= _norm_for_field(value, t) in (_norm_for_field(v, t) for v in c.allowed_values)
+                ok &= _norm(value) in map(_norm, c.allowed_values)
             if c.excluded_values:
-                ok &= _norm_for_field(value, t) not in (_norm_for_field(v, t) for v in c.excluded_values)
+                ok &= _norm(value) not in map(_norm, c.excluded_values)
             if c.exact_value is not None:
-                ok &= _norm_for_field(value, t) == _norm_for_field(c.exact_value, t)
+                ok &= _norm(value) == _norm(c.exact_value)
             if not (c.allowed_values or c.excluded_values or c.min_date or c.max_date) and all(
                     v is None for v in [c.min_value, c.max_value, c.exact_value]):
                 if _norm(value) not in ("true", "yes", "1", "false", "no", "0"):
@@ -644,7 +580,7 @@ class EligibilityEngine:
                 # Some policies use completed years for entry but the nearest
                 # birthday for the upper age. An age in years alone is ambiguous.
                 dob = p.birth_date()
-                today = _today_ist()
+                today = date.today()
                 try:
                     last = dob.replace(year=dob.year + age)
                     upcoming = last.replace(year=last.year + 1)
@@ -779,8 +715,6 @@ class EligibilityEngine:
             # Check custom scheme answers first (e.g. specialized course/institution question)
             ans = p.scheme_answers.get(c.rule_id) or p.scheme_answers.get(c.field_name)
             allowed = [_norm(x) for x in (c.allowed_values or [])]
-            if not allowed or "any" in allowed or "all" in allowed:
-                return EvaluationStatus.ELIGIBLE, "No education restriction", None, None
             
             if c.field_name == "institution":
                 inst = ans or p.school_or_college_name or p.institution_type
@@ -884,11 +818,7 @@ class EligibilityEngine:
             
             if c.max_value is not None:
                 if p.disability_percentage is None:
-                    q = c.question or "What is your certified disability percentage?"
-                    item = MissingInfoItem(
-                        rule_id=c.rule_id, field_name="disability_percentage", question=q, description=c.description
-                    )
-                    return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
+                    return unknown()
                 if p.disability_percentage > c.max_value:
                     return E.INELIGIBLE, c.description, None, None
             return EvaluationStatus.ELIGIBLE, "Disability requirement met", None, None
@@ -1000,31 +930,20 @@ class StructuredRuleExtractor:
                 warnings.append(f"Inconsistent age range found: {min_a} > {max_a}")
         else:
             above_age = re.search(r"(?:above|more\s*than|minimum|at least|age\s*is|age\s*should\s*be\s*more\s*than)\s*(\d{1,2})\s*(?:years|yrs)?", elig_text, re.I)
-            upper_age = re.search(r"(?:up\s*to|maximum\s*age|below|not\s*exceed(?:ing)?)\s*(\d{1,2})\s*(?:years|yrs)", elig_text, re.I)
-            if above_age or upper_age:
-                min_a = float(above_age.group(1)) if above_age else None
-                max_a = float(upper_age.group(1)) if upper_age else None
-                if min_a is not None and max_a is not None and min_a > max_a:
-                    warnings.append(f"Inconsistent age bounds: {min_a} > {max_a}")
-                else:
-                    desc_parts = []
-                    if min_a is not None:
-                        desc_parts.append(f"Minimum age {int(min_a)} years")
-                    if max_a is not None:
-                        desc_parts.append(f"Maximum age {int(max_a)} years")
-                    conditions.append(
-                        Criterion(
-                            rule_id=f"{scheme_key}_age_{rule_counter}",
-                            condition_type=ConditionType.AGE,
-                            field_name="dob",
-                            description=", ".join(desc_parts),
-                            min_value=min_a,
-                            max_value=max_a,
-                            question="What is your date of birth or age?",
-                            is_clear=True,
-                        )
+            if above_age:
+                min_a = float(above_age.group(1))
+                conditions.append(
+                    Criterion(
+                        rule_id=f"{scheme_key}_age_{rule_counter}",
+                        condition_type=ConditionType.AGE,
+                        field_name="dob",
+                        description=f"Minimum age {int(min_a)} years",
+                        min_value=min_a,
+                        question="What is your date of birth or age?",
+                        is_clear=True,
                     )
-                    rule_counter += 1
+                )
+                rule_counter += 1
 
         # 2b. Senior citizen / Old age / Pension age heuristic
         if re.search(r"\b(vridhavastha|vridh|senior\s*citizen|old\s*age\s*pension)\b", elig_text + " " + name, re.I) and not any(c.condition_type == ConditionType.AGE for c in conditions):
@@ -1177,15 +1096,12 @@ class StructuredRuleExtractor:
 
         # 7b. Disability condition (Divyang)
         if re.search(r"\b(disabled|disability|divyang|handicapped|nisaktjan|visually\s*challenged|orthopedic)\b", elig_text + " " + name, re.I):
-            pct_match = re.search(r"(?:at least|minimum|>=|above)?\s*(\d{2,3})\s*%\s*(?:or\s*(?:more|above))?", elig_text, re.I)
-            min_pct = float(pct_match.group(1)) if pct_match and 1 <= int(pct_match.group(1)) <= 100 else None
             conditions.append(
                 Criterion(
                     rule_id=f"{scheme_key}_pwd_{rule_counter}",
                     condition_type=ConditionType.DISABILITY,
                     field_name="pwd_status",
-                    description=f"Must have a disability (PwD){f' (minimum {int(min_pct)}%)' if min_pct else ''}",
-                    min_value=min_pct,
+                    description="Must have a disability (PwD)",
                     allowed_values=["Yes", "yes"],
                     question="Do you have a person with disability (PwD) certificate?",
                     is_clear=True,

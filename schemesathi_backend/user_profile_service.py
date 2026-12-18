@@ -42,11 +42,11 @@ except Exception:
 # Models
 # --------------------------------------------------------------------------- #
 class UserSyncPayload(BaseModel):
-    clerk_user_id: str = Field(max_length=150, description="Unique Clerk user ID, e.g. user_2nK...")
-    email: Optional[str] = Field(default=None, max_length=254)
-    full_name: Optional[str] = Field(default=None, max_length=150)
-    avatar_url: Optional[str] = Field(default=None, max_length=2048)
-    provider: Optional[str] = Field(default="google", max_length=40)
+    clerk_user_id: str = Field(description="Unique Clerk user ID, e.g. user_2nK...")
+    email: Optional[str] = None
+    full_name: Optional[str] = None
+    avatar_url: Optional[str] = None
+    provider: Optional[str] = "google"
 
 
 class CitizenProfileUpdatePayload(BaseModel):
@@ -321,20 +321,6 @@ class UserProfileService:
 
         set_payload = {**update_dict}
         unset = {}
-        clearable_fields = {
-            "full_name", "dob", "gender", "marital_status", "state", "district",
-            "tehsil", "area_type", "domicile_status", "local_residence_outside",
-            "family_id", "occupation", "study_level", "education_course",
-            "institution_type", "school_or_college_name", "social_category",
-            "caste_certificate_status", "community", "pwd_status",
-            "disability_percentage", "minority_status", "income_certificate_status",
-            "annual_income", "household_size", "language",
-        }
-        for field in clearable_fields:
-            if field in payload.model_fields_set and getattr(payload, field) is None:
-                set_payload.pop(field, None)
-                unset[field] = ""
-
         if scheme_answers_update:
             for k, v in scheme_answers_update.items():
                 if v is None:
@@ -342,19 +328,12 @@ class UserProfileService:
                 else:
                     set_payload[f"scheme_answers.{k}"] = v
 
-        # Fetch current to recompute completion percentage accurately
+        # Fetch current to recompute completion percentage
         current = profiles_collection.find_one(query) or {}
         merged = {**current, **update_dict}
-        for field in list(unset):
-            if "." not in field:
-                merged.pop(field, None)
         if scheme_answers_update:
-            existing_ans = dict(merged.get("scheme_answers") or {})
-            for k, v in scheme_answers_update.items():
-                if v is None:
-                    existing_ans.pop(k, None)
-                else:
-                    existing_ans[k] = v
+            existing_ans = merged.get("scheme_answers") or {}
+            existing_ans.update(scheme_answers_update)
             merged["scheme_answers"] = existing_ans
 
         pct, missing = calculate_profile_completion(merged)
@@ -397,7 +376,6 @@ class UserProfileService:
             tehsil=profile_dict.get("tehsil"),
             area_type=profile_dict.get("area_type"),
             domicile_status=profile_dict.get("domicile_status"),
-            local_residence_outside=profile_dict.get("local_residence_outside"),
             occupation=profile_dict.get("occupation"),
             study_level=profile_dict.get("study_level"),
             education_course=profile_dict.get("education_course"),

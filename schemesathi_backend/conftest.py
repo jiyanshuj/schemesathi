@@ -13,12 +13,8 @@ os.environ.update(MONGO_URI=os.environ.get("TEST_MONGO_URI", "mongodb://127.0.0.
 @pytest.fixture(scope="session", autouse=True)
 def cleanup():
     yield
-    from pymongo.errors import PyMongoError
     from database import client
-    try:
-        client.drop_database(name)
-    except PyMongoError:
-        pass
+    client.drop_database(name)
 
 
 @pytest.fixture(autouse=True)
