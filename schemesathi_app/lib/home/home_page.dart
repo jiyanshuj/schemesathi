@@ -595,9 +595,9 @@ class _SchemeSathiHomePageState extends State<SchemeSathiHomePage> {
                           const Text('👋', style: TextStyle(fontSize: 15)),
                         ],
                       ),
-                      const Text(
-                        "Let's build a better tomorrow",
-                        style: TextStyle(
+                      Text(
+                        AppStrings.tr('hero_tagline'),
+                        style: const TextStyle(
                           fontSize: 11.5, color: _muted,
                           fontWeight: FontWeight.w500, fontFamily: 'Plus Jakarta Sans',
                         ),
