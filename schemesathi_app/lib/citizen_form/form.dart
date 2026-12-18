@@ -1036,7 +1036,28 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       final saved = await FormService.request('/profile');
       final Map<String, dynamic> profile = Map<String, dynamic>.from(saved);
       final rawDraft = saved['draft'];
-      if (rawDraft is Map<String, dynamic> && rawDraft.isNotEmpty) {
+      final bool hasDraft =
+          rawDraft is Map<String, dynamic> && rawDraft.isNotEmpty;
+      final bool isFullDraftSnapshot = hasDraft &&
+          rawDraft.containsKey('pwd_status') &&
+          rawDraft.containsKey('social_category') &&
+          rawDraft.containsKey('caste_certificate_status') &&
+          rawDraft.containsKey('minority_status') &&
+          rawDraft.containsKey('income_certificate_status');
+      const clearableDraftKeys = {
+        'social_category',
+        'caste_certificate_status',
+        'pwd_status',
+        'minority_status',
+        'income_certificate_status',
+        'tehsil',
+        'study_level',
+        'education_course',
+        'institution_type',
+        'school_or_college_name',
+        'annual_income',
+      };
+      if (hasDraft) {
         for (final entry in rawDraft.entries) {
           final k = entry.key;
           final v = entry.value;
@@ -1047,29 +1068,42 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
             }
           } else if (k == 'local_residence_outside') {
             profile[k] = v;
+          } else if (isFullDraftSnapshot &&
+              clearableDraftKeys.contains(k) &&
+              v is String &&
+              v.trim().isEmpty) {
+            profile[k] = '';
           } else if (v != null && (v is! String || v.trim().isNotEmpty)) {
             profile[k] = v;
           }
         }
       }
+      final localDraftExtras =
+          hasDraft ? await FormService.loadDraftExtras() : null;
 
       if (mounted) {
         _serverHasPwdPct = saved['disability_percentage'] != null;
-        final rawAns = profile['scheme_answers'];
+        final rawAns = saved['scheme_answers'];
         _existingSchemeAnswers = rawAns is Map
             ? Map<String, dynamic>.from(rawAns)
             : {};
+        String pickExtra(String localKey, String answerKey) {
+          if (hasDraft &&
+              localDraftExtras != null &&
+              localDraftExtras.containsKey(localKey)) {
+            return (localDraftExtras[localKey] ?? '').toString();
+          }
+          return (_existingSchemeAnswers[answerKey] ?? '').toString();
+        }
+
         _farmerLandStatus =
-            (_existingSchemeAnswers['profile:farmer_land_status'] ?? '')
-                .toString();
+            pickExtra('farmer_land_status', 'profile:farmer_land_status');
         _employmentSector =
-            (_existingSchemeAnswers['profile:employment_sector'] ?? '')
-                .toString();
+            pickExtra('employment_sector', 'profile:employment_sector');
         _businessStatus =
-            (_existingSchemeAnswers['profile:business_status'] ?? '')
-                .toString();
+            pickExtra('business_status', 'profile:business_status');
         var loadedBracket =
-            (_existingSchemeAnswers['profile:income_bracket'] ?? '').toString();
+            pickExtra('income_bracket', 'profile:income_bracket');
         if (loadedBracket == 'Below ₹1,00,000') {
           loadedBracket = 'Up to ₹1,00,000';
         }
@@ -1090,18 +1124,43 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         }
 
         _household.text = profile['household_size']?.toString() ?? '';
-        if (profile['disability_percentage'] != null) {
-          _disabilityPctController.text =
-              profile['disability_percentage'].toString();
-        }
-        _consent = [
+
+        final bool draftSensitiveAny = [
           'social_category',
           'caste_certificate_status',
           'pwd_status',
           'minority_status',
           'income_certificate_status',
-          'disability_percentage',
         ].any((key) => (profile[key] ?? '').toString().trim().isNotEmpty);
+        final dynamic submittedConsentFlag =
+            _existingSchemeAnswers['profile:sensitive_consent'];
+        final dynamic localConsentFlag =
+            localDraftExtras?['sensitive_consent'];
+
+        if (localConsentFlag is bool) {
+          _consent = localConsentFlag;
+        } else if (isFullDraftSnapshot && !draftSensitiveAny) {
+          _consent = false;
+        } else if (submittedConsentFlag is bool) {
+          // Never allow previously retained server disability_percentage to
+          // reactivate explicitly withdrawn consent across reloads.
+          _consent = submittedConsentFlag;
+        } else {
+          _consent =
+              draftSensitiveAny || (!hasDraft && _serverHasPwdPct);
+        }
+
+        if (!_consent) {
+          _disabilityPctController.clear();
+        } else if (hasDraft &&
+            localDraftExtras != null &&
+            localDraftExtras.containsKey('disability_percentage')) {
+          _disabilityPctController.text =
+              (localDraftExtras['disability_percentage'] ?? '').toString();
+        } else if (profile['disability_percentage'] != null) {
+          _disabilityPctController.text =
+              profile['disability_percentage'].toString();
+        }
       }
       if (mounted) {
         setState(() {
@@ -1391,90 +1450,55 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
 
   List<({String docName, String statusLabel, String reason, VoidCallback onKeepStatusUncheckDoc, VoidCallback onMarkAvailable})>
       _detectDeclarationConflicts() {
-    final normalized = DocumentCatalog.normalizeList(
-      _selectedDocuments,
+    final conflicts = DocumentCatalog.findDeclarationConflicts(
+      declaredDocs: _selectedDocuments,
+      incomeCertStatus: _incomeCertStatus,
+      casteCertStatus: _casteCertStatus,
+      domicileStatus: _selectedDomicileStatus,
+      includeSensitiveStatuses: _consent,
       stateName: _selectedState,
     );
-    final conflicts =
-        <({String docName, String statusLabel, String reason, VoidCallback onKeepStatusUncheckDoc, VoidCallback onMarkAvailable})>[];
-
-    void checkConflict({
-      required String docName,
-      required String status,
-      required bool isPendingOrAbsent,
-      required String humanStatus,
-      required VoidCallback markAvailable,
-    }) {
-      if (isPendingOrAbsent &&
-          DocumentCatalog.containsDocument(
-            normalized,
-            docName,
-            stateName: _selectedState,
-          )) {
-        conflicts.add((
-          docName: docName,
-          statusLabel: humanStatus,
-          reason:
-              'You marked $docName as "$humanStatus", while also checking it under Available Documents.',
+    return [
+      for (final c in conflicts)
+        (
+          docName: c.docName,
+          statusLabel: c.humanStatus,
+          reason: c.reason,
           onKeepStatusUncheckDoc: () {
             setState(() {
-              _selectedDocuments.removeWhere(
-                (d) =>
-                    DocumentCatalog.canonicalName(d, stateName: _selectedState)
-                        .toLowerCase() ==
-                    docName.toLowerCase(),
+              final next = DocumentCatalog.applyDocumentDelta(
+                _selectedDocuments,
+                c.docName,
+                declared: false,
+                stateName: _selectedState,
               );
+              _selectedDocuments
+                ..clear()
+                ..addAll(next);
               _primarySubmissionSaved = false;
             });
           },
           onMarkAvailable: () {
             setState(() {
-              markAvailable();
+              switch (c.profileFieldKey) {
+                case 'income_certificate_status':
+                  _incomeCertStatus = c.availableStatusValue;
+                case 'caste_certificate_status':
+                  _casteCertStatus = c.availableStatusValue;
+                case 'domicile_status':
+                  _selectedDomicileStatus = c.availableStatusValue;
+              }
               _primarySubmissionSaved = false;
             });
           },
-        ));
-      }
-    }
-
-    if (_consent) {
-      checkConflict(
-        docName: 'Income Certificate',
-        status: _incomeCertStatus,
-        isPendingOrAbsent: _incomeCertStatus == 'Application Pending' ||
-            _incomeCertStatus == 'No' ||
-            _incomeCertStatus == "Not Sure / Don't Know",
-        humanStatus: _incomeCertStatus,
-        markAvailable: () => _incomeCertStatus = 'Yes (Available & Valid)',
-      );
-      checkConflict(
-        docName: 'Caste Certificate',
-        status: _casteCertStatus,
-        isPendingOrAbsent: _casteCertStatus == 'Application Pending' ||
-            _casteCertStatus == 'No' ||
-            _casteCertStatus == "Not Sure / Don't Know",
-        humanStatus: _casteCertStatus,
-        markAvailable: () => _casteCertStatus = 'Yes (Available)',
-      );
-    }
-
-    checkConflict(
-      docName: 'Domicile Certificate',
-      status: _selectedDomicileStatus,
-      isPendingOrAbsent:
-          _selectedDomicileStatus == 'in_progress' ||
-          _selectedDomicileStatus == 'no',
-      humanStatus: _selectedDomicileStatus == 'in_progress'
-          ? 'Applied / In Progress'
-          : 'Do not have',
-      markAvailable: () => _selectedDomicileStatus = 'yes',
-    );
-
-    return conflicts;
+        ),
+    ];
   }
 
   Map<String, dynamic> _extraProfileUpdates() {
-    final schemeUpdates = <String, dynamic>{};
+    final schemeUpdates = <String, dynamic>{
+      'profile:sensitive_consent': _consent,
+    };
     final effectiveBracket =
         _income.text.trim().isNotEmpty ? '' : _selectedIncomeBracket;
     final desired = {
@@ -1497,7 +1521,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     }
     final pct = double.tryParse(_disabilityPctController.text.trim());
     return {
-      if (schemeUpdates.isNotEmpty) 'scheme_answers': schemeUpdates,
+      'scheme_answers': schemeUpdates,
       if (_consent && _pwdStatus == 'Yes' && pct != null && pct >= 0 && pct <= 100)
         'disability_percentage': pct,
     };
@@ -1559,17 +1583,33 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       _draftSaving = true;
       _draftMessage = null;
     });
+    // Persist ONLY inside `draft` and account-scoped local draft extras so saving
+    // a draft never mutates the submitted profile or recommendation inputs.
     final payload = <String, dynamic>{
       'draft': _formData().toJson(),
-      ..._extraProfileUpdates(),
     };
+    await FormService.saveDraftExtras({
+      'sensitive_consent': _consent,
+      'farmer_land_status':
+          _selectedOccupation == 'Farmer' ? _farmerLandStatus : '',
+      'employment_sector':
+          _selectedOccupation == 'Salaried Employee' ? _employmentSector : '',
+      'business_status': (_selectedOccupation == 'Business Owner' ||
+              _selectedOccupation == 'Self-Employed')
+          ? _businessStatus
+          : '',
+      'income_bracket':
+          _income.text.trim().isNotEmpty ? '' : _selectedIncomeBracket,
+      'disability_percentage':
+          _consent ? _disabilityPctController.text.trim() : '',
+    });
     final res = await FormService.instance.updateProfile(payload);
     if (mounted) {
       setState(() {
         _draftSaving = false;
         _draftMessage = res == null
             ? 'Draft could not be saved'
-            : 'Draft saved';
+            : AppStrings.tr('draft_saved_msg');
       });
     }
   }
@@ -1609,6 +1649,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           return;
         }
       }
+      await FormService.clearDraftExtras();
       await AppPreferences.instance.setStateName(
         _selectedState.isEmpty ? 'All States' : _selectedState,
       );
@@ -1853,7 +1894,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                               SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  'Sensitive fields are hidden and omitted from this submission. Note: a previously saved disability percentage on the server remains stored until backend field unsetting is enabled.',
+                                  'Sensitive fields are hidden and omitted from this submission. Note: a previously saved disability percentage on the server remains stored because backend field deletion is not supported, and will not be reactivated or used while consent is off.',
                                   style: TextStyle(fontSize: 11.5, color: Color(0xFF92400E)),
                                 ),
                               ),
@@ -3733,7 +3774,10 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                       _primarySubmissionSaved = false;
                     });
                   },
-                  child: const Text('Select All', style: TextStyle(fontSize: 12)),
+                  child: Text(
+                    AppStrings.tr('select_all'),
+                    style: const TextStyle(fontSize: 12),
+                  ),
                 ),
                 TextButton(
                   onPressed: () {
@@ -3742,9 +3786,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
                       _primarySubmissionSaved = false;
                     });
                   },
-                  child: const Text(
-                    'Clear All',
-                    style: TextStyle(fontSize: 12, color: Colors.redAccent),
+                  child: Text(
+                    AppStrings.tr('clear_all'),
+                    style: const TextStyle(fontSize: 12, color: Colors.redAccent),
                   ),
                 ),
               ],

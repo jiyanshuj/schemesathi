@@ -226,14 +226,6 @@ class _GuideState extends State<Guide> {
     if (saving) return;
     saving = true;
     final payload = Map<String, dynamic>.from(changes);
-    if (payload.containsKey('documents') &&
-        profile['draft'] is Map &&
-        (profile['draft'] as Map).isNotEmpty) {
-      payload['draft'] = {
-        ...Map<String, dynamic>.from(profile['draft'] as Map),
-        'documents': payload['documents'],
-      };
-    }
     setState(() => busy = true);
     try {
       final result = await FormService.instance.updateProfile(payload);
@@ -249,6 +241,200 @@ class _GuideState extends State<Guide> {
     } finally {
       saving = false;
     }
+  }
+
+  List<DocumentDeclarationConflict> _profileDeclarationConflicts() {
+    final answersMap = Map<String, dynamic>.from(
+      (profile['scheme_answers'] as Map?) ?? const {},
+    );
+    final includeSensitive = answersMap['profile:sensitive_consent'] != false;
+    final submittedDocs = DocumentCatalog.normalizeList(
+      profile['documents'] as List? ?? const [],
+      stateName: _profileState,
+    );
+    return DocumentCatalog.findDeclarationConflicts(
+      declaredDocs: submittedDocs,
+      incomeCertStatus: profile['income_certificate_status']?.toString(),
+      casteCertStatus: profile['caste_certificate_status']?.toString(),
+      domicileStatus: profile['domicile_status']?.toString(),
+      includeSensitiveStatuses: includeSensitive,
+      stateName: _profileState,
+    );
+  }
+
+  Json _buildDocumentDeltaUpdate(
+    String rawDocName, {
+    required bool declared,
+    Map<String, dynamic>? extraSubmittedFields,
+  }) {
+    final submittedDocs = DocumentCatalog.applyDocumentDelta(
+      profile['documents'] as List? ?? const [],
+      rawDocName,
+      declared: declared,
+      stateName: _profileState,
+    );
+    final updates = <String, dynamic>{
+      'documents': submittedDocs,
+      ...?extraSubmittedFields,
+    };
+    final rawDraft = profile['draft'];
+    if (rawDraft is Map && rawDraft.isNotEmpty) {
+      final nextDraft = Map<String, dynamic>.from(rawDraft);
+      if (nextDraft['documents'] is List) {
+        nextDraft['documents'] = DocumentCatalog.applyDocumentDelta(
+          nextDraft['documents'] as List,
+          rawDocName,
+          declared: declared,
+          stateName: _profileState,
+        );
+      }
+      if (extraSubmittedFields != null) {
+        for (final entry in extraSubmittedFields.entries) {
+          if (nextDraft.containsKey(entry.key)) {
+            nextDraft[entry.key] = entry.value;
+          }
+        }
+      }
+      updates['draft'] = nextDraft;
+    }
+    return updates;
+  }
+
+  Future<void> _toggleDocumentDeclaration(
+    String rawDocName,
+    bool declared,
+  ) async {
+    if (saving) return;
+    if (declared) {
+      final answersMap = Map<String, dynamic>.from(
+        (profile['scheme_answers'] as Map?) ?? const {},
+      );
+      final includeSensitive =
+          answersMap['profile:sensitive_consent'] != false;
+      final conflict = DocumentCatalog.potentialConflictOnDeclare(
+        targetDoc: rawDocName,
+        incomeCertStatus: profile['income_certificate_status']?.toString(),
+        casteCertStatus: profile['caste_certificate_status']?.toString(),
+        domicileStatus: profile['domicile_status']?.toString(),
+        includeSensitiveStatuses: includeSensitive,
+        stateName: _profileState,
+      );
+      if (conflict != null) {
+        final resolve = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Resolve Certificate Conflict'),
+            content: Text(
+              'You currently marked ${conflict.docName} as "${conflict.humanStatus}" on your profile.\n\nWould you like to update that status to Available along with declaring this document, or keep it as "${conflict.humanStatus}"?',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text('Keep "${conflict.humanStatus}"'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Declare & Update Status'),
+              ),
+            ],
+          ),
+        );
+        if (resolve != true || !mounted) return;
+        await save(
+          _buildDocumentDeltaUpdate(
+            rawDocName,
+            declared: true,
+            extraSubmittedFields: {
+              conflict.profileFieldKey: conflict.availableStatusValue,
+            },
+          ),
+        );
+        return;
+      }
+    }
+    await save(_buildDocumentDeltaUpdate(rawDocName, declared: declared));
+  }
+
+  Widget _buildConflictResolutionCards() {
+    final conflicts = _profileDeclarationConflicts();
+    if (conflicts.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 10, bottom: 8),
+      child: _sectionBox(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Icon(
+                  Icons.warning_amber_rounded,
+                  color: Color(0xFFD97706),
+                  size: 19,
+                ),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Resolve Conflicting Certificate Declarations',
+                    style: TextStyle(
+                      fontFamily: 'Plus Jakarta Sans',
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF92400E),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            for (final c in conflicts) ...[
+              const SizedBox(height: 8),
+              Text(
+                c.reason,
+                style: const TextStyle(fontSize: 12, color: Color(0xFF78350F)),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  OutlinedButton(
+                    onPressed: () => _toggleDocumentDeclaration(c.docName, false),
+                    child: Text(
+                      'Keep "${c.humanStatus}" & uncheck',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: _indigo,
+                    ),
+                    onPressed: () {
+                      final updates = <String, dynamic>{
+                        c.profileFieldKey: c.availableStatusValue,
+                      };
+                      final rawDraft = profile['draft'];
+                      if (rawDraft is Map && rawDraft.isNotEmpty) {
+                        final nextDraft = Map<String, dynamic>.from(rawDraft);
+                        if (nextDraft.containsKey(c.profileFieldKey)) {
+                          nextDraft[c.profileFieldKey] = c.availableStatusValue;
+                        }
+                        updates['draft'] = nextDraft;
+                      }
+                      save(updates);
+                    },
+                    child: Text(
+                      'Mark ${c.docName} as Available',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+        bg: const Color(0xFFFFFBEB),
+        border: const Color(0xFFFDE68A),
+      ),
+    );
   }
 
   Future<void> _launchOfficialUrl(dynamic url) async {
@@ -749,9 +935,9 @@ class _GuideState extends State<Guide> {
               ),
             ),
             icon: const Icon(Icons.open_in_new_rounded, size: 18),
-            label: const Text(
-              'View official source',
-              style: TextStyle(
+            label: Text(
+              AppStrings.tr('view_official_source'),
+              style: const TextStyle(
                 fontFamily: 'Plus Jakarta Sans',
                 fontSize: 14,
                 fontWeight: FontWeight.w700,
@@ -871,7 +1057,7 @@ class _GuideState extends State<Guide> {
                 ),
                 onPressed: () => openGuide(context, 'documents'),
                 icon: const Icon(Icons.checklist_rounded, size: 16),
-                label: const Text('Track My Documents'),
+                label: Text(AppStrings.tr('track_my_docs')),
               ),
             ],
           ),
@@ -1318,10 +1504,14 @@ class _GuideState extends State<Guide> {
                   if (mounted) load();
                 },
                 icon: const Icon(Icons.edit_outlined, size: 15),
-                label: const Text('Edit in My Documents', style: TextStyle(fontSize: 12)),
+                label: Text(
+                  AppStrings.tr('edit_in_my_docs'),
+                  style: const TextStyle(fontSize: 12),
+                ),
               ),
             ],
           ),
+          _buildConflictResolutionCards(),
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
@@ -1395,7 +1585,7 @@ class _GuideState extends State<Guide> {
             ),
 
           // Ask About These Sources Card
-          heading('Ask about these sources', icon: Icons.smart_toy_rounded),
+          heading(AppStrings.tr('ask_about_sources'), icon: Icons.smart_toy_rounded),
           _sectionBox(
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1493,9 +1683,9 @@ class _GuideState extends State<Guide> {
                               ),
                             ),
                             icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                            label: const Text(
-                              'Official portal',
-                              style: TextStyle(
+                            label: Text(
+                              AppStrings.tr('official_portal'),
+                              style: const TextStyle(
                                 fontFamily: 'Plus Jakarta Sans',
                                 fontSize: 13.5,
                                 fontWeight: FontWeight.w700,
@@ -1516,9 +1706,9 @@ class _GuideState extends State<Guide> {
                             ),
                           ),
                           icon: const Icon(Icons.link_rounded, size: 18),
-                          label: const Text(
-                            'Portal Link',
-                            style: TextStyle(
+                          label: Text(
+                            AppStrings.tr('portal_link'),
+                            style: const TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 13.5,
                               fontWeight: FontWeight.w700,
@@ -1593,26 +1783,7 @@ class _GuideState extends State<Guide> {
                   color: _muted,
                 ),
               ),
-              onChanged: (v) => save({
-                'documents': v == true
-                    ? DocumentCatalog.normalizeList(
-                        [...have, name],
-                        stateName: _profileState,
-                      )
-                    : have
-                        .where(
-                          (d) =>
-                              DocumentCatalog.canonicalName(
-                                d,
-                                stateName: _profileState,
-                              ).toLowerCase() !=
-                              DocumentCatalog.canonicalName(
-                                name,
-                                stateName: _profileState,
-                              ).toLowerCase(),
-                        )
-                        .toList(),
-              }),
+              onChanged: (v) => _toggleDocumentDeclaration(name, v == true),
             ),
             if (guidanceUrl != null)
               Padding(
@@ -1685,6 +1856,7 @@ class _GuideState extends State<Guide> {
           bg: const Color(0xFFEFF4FF),
           border: const Color(0xFFCBDDF8),
         ),
+        _buildConflictResolutionCards(),
 
         // 1. My Available Documents (independent of matching schemes)
         heading(
@@ -1751,21 +1923,8 @@ class _GuideState extends State<Guide> {
                                 color: _red,
                                 size: 20,
                               ),
-                              onPressed: () => save({
-                                'documents': availableDocs
-                                    .where(
-                                      (d) =>
-                                          DocumentCatalog.canonicalName(
-                                            d,
-                                            stateName: stateName,
-                                          ).toLowerCase() !=
-                                          DocumentCatalog.canonicalName(
-                                            docName,
-                                            stateName: stateName,
-                                          ).toLowerCase(),
-                                    )
-                                    .toList(),
-                              }),
+                              onPressed: () =>
+                                  _toggleDocumentDeclaration(docName, false),
                             ),
                           ],
                         ),
@@ -1836,13 +1995,12 @@ class _GuideState extends State<Guide> {
                           trailing: hasDoc
                               ? const Icon(Icons.check_circle_rounded, color: _green)
                               : OutlinedButton(
-                                  onPressed: () => save({
-                                    'documents': DocumentCatalog.normalizeList(
-                                      [...availableDocs, item.name],
-                                      stateName: stateName,
-                                    ),
-                                  }),
-                                  child: const Text('Declare', style: TextStyle(fontSize: 11.5)),
+                                  onPressed: () =>
+                                      _toggleDocumentDeclaration(item.name, true),
+                                  child: Text(
+                                    AppStrings.tr('declare'),
+                                    style: const TextStyle(fontSize: 11.5),
+                                  ),
                                 ),
                         );
                       },
@@ -1955,14 +2113,13 @@ class _GuideState extends State<Guide> {
                               vertical: 4,
                             ),
                           ),
-                          onPressed: () => save({
-                            'documents': DocumentCatalog.normalizeList(
-                              [...availableDocs, item.name],
-                              stateName: stateName,
-                            ),
-                          }),
+                          onPressed: () =>
+                              _toggleDocumentDeclaration(item.name, true),
                           icon: const Icon(Icons.add_rounded, size: 15),
-                          label: const Text('Declare', style: TextStyle(fontSize: 11.5)),
+                          label: Text(
+                            AppStrings.tr('declare'),
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
                         ),
                       ),
                   ],
