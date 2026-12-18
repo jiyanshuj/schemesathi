@@ -22,7 +22,7 @@ class CitizenFormData {
   final String tehsil;
   final String areaType;
   final String domicileStatus;
-  final bool localResidenceOutside;
+  final bool? localResidenceOutside;
   final String familyId;
 
   // Step 3: Occupation & Study
@@ -64,7 +64,7 @@ class CitizenFormData {
     this.tehsil = '',
     this.areaType = '',
     this.domicileStatus = '',
-    this.localResidenceOutside = false,
+    this.localResidenceOutside,
     this.familyId = '',
     required this.occupation,
     this.studyLevel = '',
@@ -100,7 +100,8 @@ class CitizenFormData {
       'tehsil': tehsil,
       'area_type': areaType,
       'domicile_status': domicileStatus,
-      'local_residence_outside': localResidenceOutside,
+      if (localResidenceOutside != null)
+        'local_residence_outside': localResidenceOutside,
       'household_size': householdSize,
       'occupation': occupation,
       'study_level': studyLevel,
