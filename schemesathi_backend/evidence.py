@@ -209,9 +209,9 @@ _STOP_WORDS = {
 # Used for local zero-external-API passage retrieval without network calls.
 _CIVIC_CONCEPTS: dict[str, set[str]] = {
     "farmer": {
-        "farmer", "farmers", "agriculture", "agricultural", "kisan", "krishi", "krishak",
+        "farmer", "farmers", "farming", "agriculture", "agricultural", "kisan", "krishi", "krishak",
         "cultivator", "crop", "land", "holding", "khatauni", "किसान", "किसानों", "कृषि",
-        "कृषक", "खेती", "भूमि", "शेतकरी", "शेती", "কৃষক", "কৃষি", "ખેડૂત", "ખેતી", "விவசாயி", "வேளாண்",
+        "कृषक", "खेती", "भूमि", "शेतकरी", "शेती", "কৃষক", "কৃষি", "ખેડૂત", "ખેતી", "விவசாயி", "விவசாயிகள்", "விவசாய", "வேளாண்",
     },
     "income": {
         "income", "salary", "earning", "earnings", "wage", "wages",
@@ -261,7 +261,7 @@ _CIVIC_CONCEPTS: dict[str, set[str]] = {
     "apply": {
         "apply", "application", "enroll", "enrol", "enrolment", "register", "registration",
         "portal", "online", "offline", "process", "procedure", "steps", "submit", "csc",
-        "आवेदन", "पंजीकरण", "प्रक्रिया", "अर्ज", "আবেদন", "અરજી", "விண்ணப்பம்", "விண்ணப்பிக்க", "ஆன்லைன்",
+        "आवेदन", "पंजीकरण", "प्रक्रिया", "अर्ज", "আবেদন", "અરજી", "விண்ணப்பம்", "விண்ணப்பிக்க", "விண்ணப்பி", "ஆன்லைன்",
     },
     "eligibility": {
         "eligible", "eligibility", "qualify", "criteria", "condition", "conditions", "resident",
@@ -291,7 +291,8 @@ _INTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"राज्य|निवासी|राज्याचे|রাজ্য|રાજ્ય|மாநிலம்)", re.I)),
     ("process", re.compile(
         r"(how\s+to\s+apply|application\s*process|procedure|steps\s+to\s+apply|where\s+to\s+apply|\bportal\b|"
-        r"कैसे\s*आवेदन|प्रक्रिया|अर्ज\s*कसा|আবেদন\s*প্রক্রিয়া|અરજી\s*પ્રક્રિયા|எப்படி\s*விண்ணப்ப)", re.I)),
+        r"कैसे\s*आवेदन|प्रक्रिया|अर्ज\s*कसा|আবেদন\s*প্রক্রিয়া|અરજી\s*પ્રક્રિયા|"
+        r"எப்படி\s*விண்ணப்ப|விண்ணப்பம்.*எப்படி|ஆன்லைன்\s*விண்ணப்பம்|விண்ணப்பிக்க\s*எப்படி)", re.I)),
     ("benefit", re.compile(
         r"(benefit|benefits|how\s*much|amount|money|assistance|stipend|pension|grant|subsidy|fellowship|scholarships?\s*amount|"
         r"कितना\s*लाभ|लाभ|राशि|सहायता|पेंशन|मदत|সুবিধা|সাহায্য|લાભ|સહાય|உதவி|நலன்)", re.I)),
@@ -327,7 +328,7 @@ _INTENT_EVIDENCE_PATTERNS: dict[str, re.Pattern[str]] = {
         r"राज्य|निवासी|राज्याचे|রাজ্য|રાજ્ય|மாநிலம்)", re.I),
     "process": re.compile(
         r"(apply|portal|website|online|offline|steps|procedure|process|register|submit|verify|csc|gram\s*panchayat|"
-        r"https?://|आवेदन|प्रक्रिया|अर्ज|আবেদন|અરજી|விண்ணப்ப)", re.I),
+        r"https?://|आवेदन|प्रक्रिया|अर्ज|আবেদন|અરજી|விண்ணப்பம்|விண்ணப்பிக்க|ஆன்லைன்)", re.I),
     "benefit": re.compile(
         r"(benefit|amount|rs\.?|₹|inr|assistance|aid|grant|stipend|pension|subsidy|loan|fellowship|"
         r"insurance|coverage|reimburse|waiver|support|scholarship|per\s*(?:year|month|annum)|"
@@ -421,18 +422,56 @@ def _tfidf_similarity(question: str, quotes: list[str]) -> list[float]:
         return out
 
 
-def _score_citation(question: str, citation: dict, intent: str | None = None, tfidf_sim: float | None = None, scheme_concepts: set[str] | None = None) -> float:
+_GENERIC_AVAILABILITY_WORDS = frozenset({
+    "provide", "provides", "give", "gives", "offer", "offers", "under", "scheme", "yojana",
+    "eligible", "eligibility", "receive", "available", "benefit", "benefits", "subsidy",
+    "subsidized", "subsidised", "free", "much", "many", "tell", "about", "what", "which",
+    "does", "will", "would", "could", "should", "have", "there", "their", "them", "this",
+    "that", "with", "from", "into", "through", "apply", "online", "application", "farming",
+    "farmer", "farmers", "student", "students", "women", "citizen", "citizens", "help",
+    "money", "financial", "assistance", "support", "government", "india", "indian",
+})
+
+
+def _flan_encoder_similarity(question: str, quotes: list[str], seq_dir: str) -> list[float] | None:
+    """Compute local FLAN-T5 encoder cosine similarity without external APIs or extra weights."""
+    if not seq_dir or not quotes:
+        return None
+    try:
+        tokenizer, model = load_model(seq_dir)
+        encoder = getattr(model, "get_encoder", lambda: None)()
+        if encoder is None:
+            return None
+        import torch
+        texts = [question] + quotes
+        encoded = tokenizer(texts, return_tensors="pt", padding=True, truncation=True, max_length=256)
+        with torch.no_grad():
+            out = encoder(**encoded)
+            hidden = out.last_hidden_state
+            mask = encoded["attention_mask"].unsqueeze(-1).float()
+            pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+            normed = torch.nn.functional.normalize(pooled, p=2, dim=1)
+            q_vec = normed[0:1]
+            sims = torch.matmul(normed[1:], q_vec.transpose(0, 1)).squeeze(1)
+        return [max(0.0, float(v)) for v in sims.tolist()]
+    except Exception:
+        return None
+
+
+def _score_citation(question: str, citation: dict, intent: str | None = None, tfidf_sim: float | None = None, scheme_concepts: set[str] | None = None, all_scheme_stems: set[str] | None = None) -> float:
     q_raw, q_stems, q_concepts = _tokens_and_concepts(question)
     if not q_raw and not q_concepts:
         return 0.0
     intent = intent or classify_question_intent(question)
     quote = str(citation.get("quote") or "")
     header = f"{citation.get('title', '')} {citation.get('section', '')}"
+    _, title_stems, _ = _tokens_and_concepts(str(citation.get("title") or ""))
     c_raw, c_stems, c_concepts = _tokens_and_concepts(quote)
     h_raw, h_stems, h_concepts = _tokens_and_concepts(header)
 
-    direct_stem_hits = len(q_stems & c_stems)
-    header_stem_hits = len(q_stems & h_stems)
+    topical_c_stems = q_stems & (c_stems - title_stems)
+    direct_stem_hits = len(topical_c_stems)
+    header_stem_hits = len(q_stems & (h_stems - title_stems))
     matched_concepts = q_concepts & (c_concepts | h_concepts)
     concept_hits = len(matched_concepts)
     if direct_stem_hits == 0 and concept_hits == 0:
@@ -449,6 +488,24 @@ def _score_citation(question: str, citation: dict, intent: str | None = None, tf
         if pool_stakeholders and not (asked_stakeholders & pool_stakeholders):
             return 0.0
         if passage_stakeholders and not (asked_stakeholders & passage_stakeholders):
+            return 0.0
+
+    # Specific-entity availability guard for boolean questions ("Does X provide electric tractors?"):
+    # if the question names specific ASCII entity terms outside generic/scheme-title vocabulary
+    # that do not appear anywhere in the scheme's evidence, do not match a generic passage.
+    if intent in ("general", "benefit") and re.match(r"^\s*(?:does|do|is|are|can|will)\b", (question or "").casefold()):
+        pool_stems = all_scheme_stems if all_scheme_stems is not None else (c_stems | h_stems)
+        unmatched_specific = [
+            t for t in q_raw
+            if t.isascii() and len(t) >= 4
+            and t not in _GENERIC_AVAILABILITY_WORDS
+            and t not in title_stems
+            and _stem(t) not in title_stems
+            and t not in pool_stems
+            and _stem(t) not in pool_stems
+            and not (_TERM_TO_CONCEPT.get(t, set()) & (c_concepts | h_concepts))
+        ]
+        if unmatched_specific:
             return 0.0
 
     # Require substantive grounding: generic queries with only 1 broad concept and zero lexical overlap abstain.
@@ -554,11 +611,27 @@ def answer(question, citations, scheme_key=None, rule_version=None):
     quotes = [str(c.get("quote") or "") for c in filtered]
     tfidf_sims = _tfidf_similarity(question, quotes)
     scheme_concepts: set[str] = set()
+    all_scheme_stems: set[str] = set()
     for c in filtered:
-        _, _, cc = _tokens_and_concepts(f"{c.get('title', '')} {c.get('section', '')} {c.get('quote', '')}")
+        _, cs, cc = _tokens_and_concepts(f"{c.get('title', '')} {c.get('section', '')} {c.get('quote', '')}")
         scheme_concepts.update(cc)
+        all_scheme_stems.update(cs)
     scored = [
-        (round(_score_citation(question, c, intent=intent, tfidf_sim=tfidf_sims[idx], scheme_concepts=scheme_concepts), 4), idx, c)
+        (
+            round(
+                _score_citation(
+                    question,
+                    c,
+                    intent=intent,
+                    tfidf_sim=tfidf_sims[idx],
+                    scheme_concepts=scheme_concepts,
+                    all_scheme_stems=all_scheme_stems,
+                ),
+                4,
+            ),
+            idx,
+            c,
+        )
         for idx, c in enumerate(filtered)
     ]
     candidates = [item for item in scored if item[0] >= 1.5]
@@ -577,6 +650,14 @@ def answer(question, citations, scheme_key=None, rule_version=None):
             emb_used = True
         except Exception:
             pass
+    elif seq_dir and len(candidates) > 1 and os.getenv("USE_LOCAL_ENCODER_EMBEDDINGS", "true").strip().lower() in ("1", "true", "yes"):
+        enc_sims = _flan_encoder_similarity(question, [c[2]["quote"] for c in candidates], seq_dir)
+        if enc_sims:
+            candidates = [
+                (round(lex_score + max(0.0, sim) * 2.5, 4), idx, c)
+                for (lex_score, idx, c), sim in zip(candidates, enc_sims)
+            ]
+            emb_used = True
 
     if not candidates:
         res = {
@@ -621,6 +702,12 @@ def answer(question, citations, scheme_key=None, rule_version=None):
                 if pos != -1:
                     exact_span = quote[pos:pos + len(span)]
                     output.update(mode="local", highlight=exact_span)
+                else:
+                    # Also produce a grounded concise note only if every number in span exists in quote.
+                    quote_nums = set(re.findall(r"\d+(?:[.,]\d+)?", quote))
+                    span_nums = set(re.findall(r"\d+(?:[.,]\d+)?", span))
+                    if span_nums.issubset(quote_nums) and len(span) >= 4:
+                        output.update(mode="local", summary=span)
         except Exception:
             pass  # Missing runtime or weights: retain the exact reviewed quotation.
         finally:
