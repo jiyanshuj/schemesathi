@@ -88,6 +88,7 @@ void main() {
           }
           expect(find.text('Available Documents & Records'), findsOneWidget);
           expect(find.text('Selected Documents: 0'), findsOneWidget);
+          expect(find.text('1. Identity & Personal IDs'), findsOneWidget);
           expect(find.text('Aadhaar Card'), findsOneWidget);
           expect(find.text('local residence outside'), findsNothing);
           expect(find.text('household size'), findsNothing);
@@ -96,7 +97,7 @@ void main() {
 
           await tester.tap(find.text('Select All'));
           await tester.pumpAndSettle();
-          expect(find.text('Selected Documents: 1'), findsOneWidget);
+          expect(find.text('Selected Documents: 20'), findsOneWidget);
         },
         () => MockClient((request) async {
           if (request.url.path == '/documents/preview') {

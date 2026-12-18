@@ -89,12 +89,10 @@ void main() {
           await tester.tap(find.text('Proceed to Next Step'));
           await tester.pumpAndSettle();
 
-          // Explicitly toggle Local Residence checkbox on then off -> answered No (false).
-          final checkbox = find.byType(CheckboxListTile).first;
-          await tester.ensureVisible(checkbox);
-          await tester.tap(checkbox);
-          await tester.pumpAndSettle();
-          await tester.tap(checkbox);
+          // Explicitly answer "No, residing in my native state" (false).
+          final noRadio = find.text('No, residing in my native state');
+          await tester.ensureVisible(noRadio);
+          await tester.tap(noRadio);
           await tester.pumpAndSettle();
 
           // Advance Steps 2 -> 3 -> 4 -> 5
