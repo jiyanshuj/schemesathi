@@ -187,21 +187,205 @@ def load_model(folder):
             AutoModelForSeq2SeqLM.from_pretrained(folder, use_safetensors=True, **options).eval())
 
 
+@lru_cache(maxsize=1)
+def load_embedding_model(folder):
+    from sentence_transformers import SentenceTransformer
+    return SentenceTransformer(folder, local_files_only=True, trust_remote_code=False)
+
+
 _inference = Lock()
+_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+    "for", "from", "get", "have", "how", "i", "in", "is", "it", "me", "my",
+    "of", "on", "or", "the", "this", "to", "what", "when", "where", "which", "who",
+    # Common Hindi/Marathi/Indic stopwords
+    "का", "की", "के", "को", "में", "से", "है", "हैं", "होता", "होती", "क्या", "कब", "कितना", "कितनी",
+    "आहे", "आहेत", "काय", "कसे", "কি", "হয়", "છે", "શું", "என்ன", "எப்படி",
+}
+
+# Multilingual (English + Hindi + Marathi + Bengali + Gujarati + Tamil) civic concept lexicon
+# Used for local zero-external-API passage retrieval without network calls.
+_CIVIC_CONCEPTS: dict[str, set[str]] = {
+    "farmer": {
+        "farmer", "farmers", "agriculture", "agricultural", "kisan", "krishi", "krishak",
+        "cultivator", "crop", "land", "holding", "khatauni", "किसान", "किसानों", "कृषि",
+        "कृषक", "खेती", "भूमि", "शेतकरी", "शेती", "কৃষক", "কৃষি", "ખેડૂત", "ખેતી", "விவசாயி", "வேளாண்",
+    },
+    "income": {
+        "income", "salary", "earning", "earnings", "wage", "wages",
+        "lakh", "annual", "monthly", "ceiling", "threshold", "limit",
+        "आय", "आमदनी", "वार्षिक", "मासिक", "उत्पन्न", "आर्थिक", "मर्यादा", "আয়", "বার্ষিক", "આવક", "વાર્ષિક", "வருமானம்",
+    },
+    "age": {
+        "age", "aged", "years", "year", "yrs", "birthday", "dob", "birth", "minimum", "maximum",
+        "older", "younger", "entry", "आयु", "उम्र", "वर्ष", "साल", "वय", "বয়স", "ઉંમર", "வயது",
+    },
+    "document": {
+        "document", "documents", "certificate", "certificates", "card", "id", "proof", "record",
+        "records", "aadhaar", "pan", "ration", "domicile", "caste", "marksheet", "passbook",
+        "दस्तावेज", "दस्तावेज़", "प्रमाण", "प्रमाणपत्र", "कागज", "कागदपत्रे", "নথি", "সনদ", "દસ્તાવેજ", "પ્રમાણપત્ર", "ஆவணம்", "சான்றிতழ்", "சான்றிதழ்",
+    },
+    "student": {
+        "student", "students", "scholarship", "education", "study", "school", "college",
+        "university", "course", "enrolment", "enrolled", "institution", "merit", "tuition",
+        "छात्र", "छात्रों", "छात्रवृत्ति", "विद्यार्थी", "शिक्षा", "पढ़ाई", "शिष्यवृत्ती", "শিক্ষার্থী", "বৃত্তি", "વિદ્યાર્થી", "શિષ્યવૃત્તિ", "மாணவர்", "கல்வி",
+    },
+    "disability": {
+        "disability", "disabled", "pwd", "divyang", "udid", "handicapped", "percentage", "blind",
+        "दिव्यांग", "विकलांग", "अपंग", "प्रतिবন্ধী", "প্রতিবন্ধী", "દિવ્યાંગ", "மாற்றுத்திறனாளி",
+    },
+    "women": {
+        "woman", "women", "female", "girl", "girls", "widow", "maternity", "pregnant", "lady",
+        "महिला", "महिलाओं", "बालिका", "स्त्री", "विधवा", "নারী", "মহিলা", "મહિલા", "સ્ત્રી", "பெண்", "மகளிர்",
+    },
+    "benefit": {
+        "benefit", "benefits", "amount", "assistance", "aid", "grant", "stipend", "pension",
+        "subsidy", "loan", "fellowship", "receive", "लाभ", "सहायता", "अनुदान", "पेंशन", "छात्रवृत्ति",
+        "लाभ", "मदत", "पेन्शन", "সুবিধা", "সাহায্য", "પેશન", "સહાય", "લાભ", "உதவி", "நலன்",
+    },
+    "apply": {
+        "apply", "application", "enroll", "enrol", "enrolment", "register", "registration",
+        "portal", "online", "process", "steps", "deadline", "आवेदन", "पंजीकरण", "अर्ज",
+        "आवेदन", "আবেদন", "અરજી", "விண்ணப்பம்",
+    },
+    "eligibility": {
+        "eligible", "eligibility", "qualify", "criteria", "condition", "conditions", "resident",
+        "domicile", "unorganised", "unorganized", "worker", "पात्र", "पात्रता", "योग्य", "शर्त",
+        "पात्रता", "যোগ্য", "પાત્રતા", "தகுதி",
+    },
+}
+
+_TERM_TO_CONCEPT: dict[str, set[str]] = {}
+for _concept, _words in _CIVIC_CONCEPTS.items():
+    for _w in _words:
+        _TERM_TO_CONCEPT.setdefault(_w, set()).add(_concept)
+
+
+def _stem(token: str) -> str:
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 5 and token.endswith("ing"):
+        return token[:-3]
+    if len(token) > 4 and token.endswith("ed"):
+        return token[:-2]
+    if len(token) > 4 and token.endswith("es"):
+        return token[:-2]
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def _tokens_and_concepts(text: str) -> tuple[set[str], set[str], set[str]]:
+    # Preserve Indic combining vowel signs/matras instead of splitting on `\w+`.
+    chunks = re.findall(r"[^\s\.,;:!?\"'()\[\]{}/\\|<>₹]+", (text or "").casefold())
+    raw = [t for t in chunks if t and t not in _STOP_WORDS]
+    stems = {_stem(t) for t in raw}
+    concepts = set()
+    for t in raw:
+        concepts.update(_TERM_TO_CONCEPT.get(t, ()))
+        concepts.update(_TERM_TO_CONCEPT.get(_stem(t), ()))
+    return set(raw), stems, concepts
+
+
+def _char_ngrams(text: str, n: int = 3) -> set[str]:
+    clean = re.sub(r"\s+", " ", (text or "").casefold()).strip()
+    if len(clean) < n:
+        return {clean} if clean else set()
+    return {clean[i:i + n] for i in range(len(clean) - n + 1)}
+
+
+def _score_citation(question: str, citation: dict) -> float:
+    q_raw, q_stems, q_concepts = _tokens_and_concepts(question)
+    if not q_raw and not q_concepts:
+        return 0.0
+    quote = str(citation.get("quote") or "")
+    header = f"{citation.get('title', '')} {citation.get('section', '')}"
+    c_raw, c_stems, c_concepts = _tokens_and_concepts(quote)
+    h_raw, h_stems, h_concepts = _tokens_and_concepts(header)
+
+    direct_stem_hits = len(q_stems & c_stems)
+    header_stem_hits = len(q_stems & h_stems)
+    matched_concepts = q_concepts & (c_concepts | h_concepts)
+    concept_hits = len(matched_concepts)
+    if direct_stem_hits == 0 and concept_hits == 0:
+        return 0.0
+
+    # Reward both number of matched concepts AND concept-term density in quote/header.
+    concept_density = sum(
+        1 for w in (c_raw | h_raw) if any(mc in _TERM_TO_CONCEPT.get(w, ()) for mc in matched_concepts)
+    )
+    score = (
+        (direct_stem_hits * 2.0)
+        + (concept_hits * 1.5)
+        + (min(6, concept_density) * 0.6)
+        + (header_stem_hits * 0.5)
+    )
+    q_ng = _char_ngrams(question)
+    c_ng = _char_ngrams(quote)
+    if q_ng and c_ng:
+        score += len(q_ng & c_ng) / len(q_ng | c_ng)
+    return score
+
+
+def preload_local_models() -> dict[str, bool]:
+    """Safely preload configured offline local model directories if present."""
+    loaded = {"seq2seq": False, "embeddings": False}
+    seq_dir = os.getenv("LOCAL_MODEL_DIR", "").strip()
+    if seq_dir and os.path.isdir(seq_dir):
+        try:
+            load_model(seq_dir)
+            loaded["seq2seq"] = True
+        except Exception:
+            pass
+    emb_dir = os.getenv("LOCAL_EMBEDDING_DIR", "").strip()
+    if emb_dir and os.path.isdir(emb_dir):
+        try:
+            load_embedding_model(emb_dir)
+            loaded["embeddings"] = True
+        except Exception:
+            pass
+    return loaded
 
 
 def answer(question, citations):
-    """Allow only exact spans of reviewed text. Never send a profile to inference."""
-    terms = set(re.findall(r"\w+", question.casefold())) - {
-        "a", "is", "the", "of", "to", "how", "can", "what", "are", "for", "i", "do", "this", "in"}
-    def score(c):
-        return len(terms.intersection(re.findall(r"\w+", c["quote"].casefold())))
-    best = max(citations, key=score, default=None)
-    if not best or not score(best):
+    """Retrieve and extract strictly grounded spans from reviewed text. Never sends citizen profile externally."""
+    if not citations:
         return {"answer": None, "citation": None, "mode": "unavailable"}
+
+    scored = [(round(_score_citation(question, c), 4), idx, c) for idx, c in enumerate(citations)]
+    candidates = [item for item in scored if item[0] > 0]
+    if not candidates:
+        return {"answer": None, "citation": None, "mode": "unavailable"}
+
+    emb_dir = os.getenv("LOCAL_EMBEDDING_DIR", "").strip()
+    if emb_dir and len(candidates) > 1:
+        try:
+            emb_model = load_embedding_model(emb_dir)
+            q_vec = emb_model.encode(question, normalize_embeddings=True)
+            c_vecs = emb_model.encode([c[2]["quote"] for c in candidates], normalize_embeddings=True)
+            reranked = []
+            for (lex_score, idx, c), vec in zip(candidates, c_vecs):
+                cos = float(sum(float(a) * float(b) for a, b in zip(q_vec, vec)))
+                reranked.append((round(lex_score + max(0.0, cos) * 2.0, 4), idx, c))
+            candidates = reranked
+        except Exception:
+            pass
+
+    best_score, _, best = max(candidates, key=lambda x: x[0])
     quote = best["quote"]
-    output = {"answer": quote, "citation": best, "mode": "excerpt"}
-    folder = os.getenv("LOCAL_MODEL_DIR")
+    _, _, q_concepts = _tokens_and_concepts(question)
+    _, _, c_concepts = _tokens_and_concepts(f"{quote} {best.get('section', '')}")
+    matched_concepts = sorted(q_concepts & c_concepts)
+
+    output = {
+        "answer": quote,
+        "citation": best,
+        "mode": "excerpt",
+        "score": best_score,
+        **({"matched_concepts": matched_concepts} if matched_concepts else {}),
+    }
+
+    folder = os.getenv("LOCAL_MODEL_DIR", "").strip()
     if folder and _inference.acquire(blocking=False):
         try:
             tokenizer, model = load_model(folder)
@@ -209,9 +393,12 @@ def answer(question, citations):
                                truncation=True, max_length=512)
             ids = model.generate(**tokens, max_new_tokens=60, do_sample=False)
             span = tokenizer.decode(ids[0], skip_special_tokens=True).strip()
-            # Keep the full quote, including qualifications and exceptions, visible.
-            if span and span in quote:
-                output.update(mode="local", highlight=span)
+            # Keep full reviewed quotation visible; attach grounded highlight when span matches verbatim.
+            if span:
+                pos = quote.casefold().find(span.casefold())
+                if pos != -1:
+                    exact_span = quote[pos:pos + len(span)]
+                    output.update(mode="local", highlight=exact_span)
         except Exception:
             pass  # Missing runtime or weights: retain the exact reviewed quotation.
         finally:
