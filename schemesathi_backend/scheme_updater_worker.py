@@ -12,7 +12,7 @@ import sys
 import time
 import zlib
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -727,6 +727,9 @@ class SchemeUpdater:
                 "approval_status": extracted_rules.approval_status.value,
                 "consecutive_fetch_failures": 0,
                 "missed_scrape_cycles": 0,
+                "auto_verify_attempts": 0,
+                "auto_verify_next_retry_at": None,
+                "reprocess_next_retry_at": None,
                 "updated_at": now,
                 "last_seen_at": now,
             }
@@ -847,40 +850,69 @@ class SchemeUpdater:
     def reprocess_incomplete_schemes(
         self,
         limit: int = 100,
-        fetch_official: bool = False,
-        max_attempts: int = 3,
+        fetch_official: Optional[bool] = None,
         local_llm_qa: Any = None,
     ) -> Dict[str, int]:
-        """Automatically reprocess needs_admin_review / uncertain schemes without auto-approving."""
+        """Automatically reprocess incomplete schemes with exponential retry cooldown & official source discovery."""
+        use_official = env_bool("REPROCESS_FETCH_OFFICIAL", True) if fetch_official is None else fetch_official
+        now = datetime.now(timezone.utc)
         query = {
             "is_active": {"$ne": False},
             "published": {"$ne": True},
-            "$or": [
-                {"approval_status": "needs_admin_review"},
-                {"structured_rules.extraction_metadata.confidence_score": {"$lt": 0.7}},
-                {"structured_rules": {"$exists": False}},
+            "$and": [
+                {
+                    "$or": [
+                        {"approval_status": "needs_admin_review"},
+                        {"structured_rules.extraction_metadata.confidence_score": {"$lt": 0.7}},
+                        {"structured_rules": {"$exists": False}},
+                    ]
+                },
+                {
+                    "$or": [
+                        {"reprocess_next_retry_at": None},
+                        {"reprocess_next_retry_at": {"$exists": False}},
+                        {"reprocess_next_retry_at": {"$lte": now}},
+                    ]
+                },
             ],
         }
-        docs = list(self.collection.find(query, {"history": 0}).limit(limit))
+        docs = list(self.collection.find(query, {"history": 0}).sort([("updated_at", ASCENDING)]).limit(limit))
         processed = improved = skipped = 0
         for doc in docs:
             meta = (doc.get("structured_rules") or {}).get("extraction_metadata") or {}
-            attempts = int(meta.get("reprocess_attempts") or 0)
-            if attempts >= max_attempts:
-                skipped += 1
-                continue
+            prev_hash = doc.get("reprocess_source_hash")
+            cur_hash = doc.get("content_hash")
+            # Reset backoff attempts automatically if upstream scheme content changed!
+            attempts = 0 if (prev_hash and cur_hash and prev_hash != cur_hash) else int(meta.get("reprocess_attempts") or 0)
             extra_text = None
-            if fetch_official and doc.get("source_url"):
+            discovered_url = doc.get("source_url")
+            if use_official:
                 try:
                     import evidence as ev
-                    if ev.official(doc["source_url"]):
-                        pages = ev.text_of(doc["source_url"])
-                        extra_text = "\n".join(pages.values())[:2500]
+                    from official_sources import candidate_links
+                    from state_directories import DIRECTORIES
+                    urls = list(candidate_links({"data": doc.get("data") or {}, "source_url": doc.get("source_url")}))
+                    st = (doc.get("state") or "").strip().casefold()
+                    for dir_url, scope in DIRECTORIES.items():
+                        if st and scope.casefold() == st and dir_url not in urls:
+                            urls.append(dir_url)
+                    for u in urls[:3]:
+                        if ev.official(u):
+                            pages = ev.text_of(u)
+                            if pages:
+                                extra_text = "\n".join(pages.values())[:2500]
+                                discovered_url = u
+                                break
                 except Exception:
                     pass
             reason = "evidence_unavailable" if doc.get("evidence_unavailable") else "uncertain_or_incomplete_rules"
+            # Preserve clean attempt counter even when content_hash changed
+            if prev_hash and cur_hash and prev_hash != cur_hash:
+                doc_copy = {**doc, "structured_rules": {**(doc.get("structured_rules") or {}), "extraction_metadata": {**meta, "reprocess_attempts": 0}}}
+            else:
+                doc_copy = doc
             new_rules = StructuredRuleExtractor.reprocess_scheme_doc(
-                doc,
+                doc_copy,
                 extra_eligibility_text=extra_text,
                 local_llm_qa=local_llm_qa,
                 reason=reason,
@@ -890,16 +922,23 @@ class SchemeUpdater:
             new_conf = float((new_rules.extraction_metadata.confidence_score if new_rules.extraction_metadata else 0.0))
             if new_rules.approval_status != ApprovalStatus.NEEDS_ADMIN_REVIEW or new_conf > old_conf:
                 improved += 1
+            backoff_hours = min(168, 6 * (2 ** min(attempts, 5)))
             self.collection.update_one(
                 {"_id": doc["_id"]},
                 {
                     "$set": {
+                        "source_url": discovered_url or doc.get("source_url"),
                         "structured_rules": new_rules.model_dump(mode="json"),
                         "approval_status": new_rules.approval_status.value,
                         "application_start_date": new_rules.application_start_date,
                         "application_end_date": new_rules.application_end_date,
                         "official_expiry_date": new_rules.official_expiry_date,
-                        "updated_at": datetime.now(timezone.utc),
+                        "reprocess_source_hash": cur_hash,
+                        "reprocess_next_retry_at": (
+                            None if new_rules.approval_status != ApprovalStatus.NEEDS_ADMIN_REVIEW
+                            else now + timedelta(hours=backoff_hours)
+                        ),
+                        "updated_at": now,
                     }
                 },
             )
@@ -911,8 +950,8 @@ class SchemeUpdater:
         should_stop: Optional[Callable[[], bool]] = None,
         verify_directories: bool = False,
         recheck_evidence: bool = False,
-        auto_publish: bool = False,
-        auto_publish_limit: int = 100,
+        auto_publish: bool = True,
+        auto_publish_limit: int = 0,
         recalculate_users: bool = True,
         reprocess_limit: int = 100,
         source_fetcher: Optional[Callable[[str], Dict[Any, str]]] = None,
@@ -921,11 +960,23 @@ class SchemeUpdater:
         """
         Execute full cycle:
         Scrape -> Extract/Diff/Expire -> Reprocess -> Machine Auto-Publish ->
-        Verify Directories -> Evidence Recheck -> Recalculate Citizen Matches & Notifications -> Telemetry.
+        Verify Directories -> Evidence Recheck -> Process Task Queue ->
+        Recalculate Citizen Matches & Retry Webhook Notifications -> Telemetry.
         """
         cycle_started = datetime.now(timezone.utc)
+        stage_errors: List[str] = []
         summary = self.run_update(states=states, should_stop=should_stop)
-        reprocess_stats = self.reprocess_incomplete_schemes(limit=reprocess_limit)
+        if not summary.success:
+            stage_errors.append("scrape_failed")
+        elif summary.failed:
+            stage_errors.append(f"scrape_partial:{len(summary.failed)}")
+
+        reprocess_stats = {"processed": 0, "improved": 0, "skipped_max_attempts": 0}
+        try:
+            reprocess_stats = self.reprocess_incomplete_schemes(limit=reprocess_limit)
+        except Exception as exc:
+            stage_errors.append(f"reprocess:{type(exc).__name__}")
+            logger.warning("Automated reprocessing stage failed: %s", exc)
 
         auto_pub_stats = {"checked": 0, "auto_published": 0, "published_keys": [], "retained_pending": 0, "reasons": {}}
         if auto_publish:
@@ -936,7 +987,8 @@ class SchemeUpdater:
                     source_fetcher=source_fetcher,
                 ).run_batch(limit=auto_publish_limit)
             except Exception as exc:
-                logger.warning("Automated rule verification/publication skipped: %s", exc)
+                stage_errors.append(f"auto_publish:{type(exc).__name__}")
+                logger.warning("Automated rule verification/publication failed: %s", exc)
 
         verify_stats = None
         if verify_directories:
@@ -950,7 +1002,8 @@ class SchemeUpdater:
                     apply=True,
                 )
             except Exception as exc:
-                logger.warning("Automated directory verification skipped: %s", exc)
+                stage_errors.append(f"directory_verify:{type(exc).__name__}")
+                logger.warning("Automated directory verification failed: %s", exc)
 
         evidence_checked = 0
         if recheck_evidence:
@@ -963,22 +1016,30 @@ class SchemeUpdater:
                     ev.recheck(self.collection, record)
                     evidence_checked += 1
             except Exception as exc:
-                logger.warning("Automated evidence recheck skipped: %s", exc)
+                stage_errors.append(f"evidence_recheck:{type(exc).__name__}")
+                logger.warning("Automated evidence recheck failed: %s", exc)
 
         matcher_stats = {"users_recalculated": 0, "notifications_created": 0}
-        if recalculate_users:
-            try:
-                from eligibility_matcher import BackgroundEligibilityMatcher
-                db_handle = self.collection.database
-                matcher = BackgroundEligibilityMatcher(
-                    schemes_col=self.collection,
-                    profiles_col=db_handle[env_str("PROFILES_COLLECTION", "user_profiles")],
-                    snapshots_col=db_handle[env_str("SNAPSHOTS_COLLECTION", "eligibility_snapshots")],
-                    notifications_col=db_handle[env_str("NOTIFICATIONS_COLLECTION", "notifications")],
-                    dispatcher=dispatcher,
-                )
-                changed_states = set(auto_pub_stats.get("published_keys") or [])
-                # Determine states impacted by auto-published / changed schemes (or run full sweep on birthday/changes)
+        task_stats = {"processed": 0, "succeeded": 0, "failed": 0}
+        delivery_retry_stats = {"retried": 0, "delivered": 0, "failed": 0}
+        try:
+            from eligibility_matcher import BackgroundEligibilityMatcher, BackgroundTaskQueue, NotificationDispatcher
+            db_handle = self.collection.database
+            notif_col = db_handle[env_str("NOTIFICATIONS_COLLECTION", "notifications")]
+            disp = dispatcher or NotificationDispatcher(notifications_col=notif_col)
+            matcher = BackgroundEligibilityMatcher(
+                schemes_col=self.collection,
+                profiles_col=db_handle[env_str("PROFILES_COLLECTION", "user_profiles")],
+                snapshots_col=db_handle[env_str("SNAPSHOTS_COLLECTION", "eligibility_snapshots")],
+                notifications_col=notif_col,
+                dispatcher=disp,
+            )
+            queue = BackgroundTaskQueue(db_handle[env_str("TASKS_COLLECTION", "background_tasks")])
+            task_stats = queue.process_pending(matcher)
+            if task_stats["failed"]:
+                stage_errors.append(f"task_queue_failed:{task_stats['failed']}")
+
+            if recalculate_users:
                 impacted_states: Set[str] = set()
                 if auto_pub_stats.get("auto_published") or summary.changed or summary.new:
                     for row in self.collection.find(
@@ -990,15 +1051,25 @@ class SchemeUpdater:
                 matcher_stats = matcher.recalculate_affected_users(
                     changed_states=impacted_states if impacted_states else None
                 )
-            except Exception as exc:
-                logger.warning("Background citizen eligibility recalculation skipped: %s", exc)
+
+            delivery_retry_stats = disp.retry_pending(notif_col)
+            if delivery_retry_stats["failed"]:
+                stage_errors.append(f"notification_delivery_failed:{delivery_retry_stats['failed']}")
+        except Exception as exc:
+            stage_errors.append(f"matcher:{type(exc).__name__}")
+            logger.warning("Background citizen matching/notification stage failed: %s", exc)
 
         cycle_finished = datetime.now(timezone.utc)
+        overall_status = (
+            "failed" if (not summary.success or any(e.startswith(("auto_publish:", "matcher:")) for e in stage_errors))
+            else ("partial" if stage_errors else "ok")
+        )
         telemetry = {
             "started_at": cycle_started,
             "finished_at": cycle_finished,
             "duration_seconds": round((cycle_finished - cycle_started).total_seconds(), 2),
-            "status": "ok" if summary.success and not summary.failed else ("partial" if summary.success else "failed"),
+            "status": overall_status,
+            "stage_errors": stage_errors,
             "states_ok": summary.states_ok,
             "states_total": summary.states_total,
             "failed_states": dict(summary.failed),
@@ -1008,6 +1079,8 @@ class SchemeUpdater:
             "auto_published": auto_pub_stats.get("auto_published", 0),
             "users_recalculated": matcher_stats.get("users_recalculated", 0),
             "notifications_created": matcher_stats.get("notifications_created", 0),
+            "tasks_processed": task_stats.get("processed", 0),
+            "delivery_retried": delivery_retry_stats.get("retried", 0),
             "evidence_rechecked": evidence_checked,
         }
         try:
@@ -1022,6 +1095,8 @@ class SchemeUpdater:
             "directory_verify": verify_stats,
             "evidence_rechecked": evidence_checked,
             "matcher": matcher_stats,
+            "tasks": task_stats,
+            "delivery_retries": delivery_retry_stats,
             "telemetry": telemetry,
         }
 
@@ -1405,21 +1480,24 @@ def run_cycle(
                     verify_directories=env_bool("ENABLE_DIRECTORY_VERIFY", True),
                     recheck_evidence=env_bool("ENABLE_EVIDENCE_RECHECK", True),
                     auto_publish=env_bool("ENABLE_AUTO_PUBLISH", True),
-                    auto_publish_limit=env_int("AUTO_PUBLISH_LIMIT", 100, minimum=1),
+                    auto_publish_limit=env_int("AUTO_PUBLISH_LIMIT", 0, minimum=0),
                     recalculate_users=env_bool("ENABLE_BACKGROUND_MATCHING", True),
                     reprocess_limit=env_int("REPROCESS_LIMIT", 100, minimum=1),
                 )
                 summary = out["update_summary"]
                 logger.info(
-                    "Autonomous pipeline extras: reprocess=%s auto_publish=%s matcher=%s evidence_rechecked=%s",
+                    "Autonomous pipeline extras: status=%s reprocess=%s auto_publish=%s matcher=%s tasks=%s evidence_rechecked=%s",
+                    out["telemetry"].get("status"),
                     out["reprocess"],
                     out["auto_publish"].get("auto_published"),
                     out["matcher"],
+                    out["tasks"],
                     out["evidence_rechecked"],
                 )
+                return 0 if out["telemetry"].get("status") != "failed" else 1
             else:
                 summary = updater.run_update(should_stop=stop_cb)
-        return 0 if summary.success else 1
+                return 0 if summary.success else 1
     except Exception:
         logger.exception("Scheme update cycle crashed")
         return 1
@@ -1434,11 +1512,16 @@ def main() -> int:
     parser.add_argument(
         "--pipeline",
         action="store_true",
-        help="run full autonomous pipeline (scrape + extract/expire + reprocess + verify + evidence)",
+        help="run full autonomous pipeline (default enabled via ENABLE_AUTONOMOUS_PIPELINE)",
+    )
+    parser.add_argument(
+        "--no-pipeline",
+        action="store_true",
+        help="run scrape/sync step only without auto-publish or background matching",
     )
     args = parser.parse_args()
 
-    use_pipeline = args.pipeline or env_bool("ENABLE_AUTONOMOUS_PIPELINE", False)
+    use_pipeline = False if args.no_pipeline else (args.pipeline or env_bool("ENABLE_AUTONOMOUS_PIPELINE", True))
 
     stop_event = threading.Event()
     def request_stop(signum: int, _frame: Any) -> None:
@@ -1468,11 +1551,37 @@ def main() -> int:
     if run_on_startup and not stop_event.is_set():
         run_cycle(stop_event, autonomous_pipeline=use_pipeline)
 
+    poll_seconds = env_float("TASK_POLL_SECONDS", 30.0, minimum=5.0)
+    next_cycle_at = time.monotonic() + (interval_hours * 3600)
     while not stop_event.is_set():
-        # Event.wait supports prompt shutdown without busy-waiting.
-        if stop_event.wait(interval_hours * 3600):
+        wait_for = min(poll_seconds, max(1.0, next_cycle_at - time.monotonic()))
+        if stop_event.wait(wait_for):
             break
-        run_cycle(stop_event, autonomous_pipeline=use_pipeline)
+        if time.monotonic() >= next_cycle_at:
+            run_cycle(stop_event, autonomous_pipeline=use_pipeline)
+            next_cycle_at = time.monotonic() + (interval_hours * 3600)
+        elif use_pipeline:
+            # Rapidly drain queued profile recomputes & notification delivery retries between full cycles
+            try:
+                from eligibility_matcher import BackgroundEligibilityMatcher, BackgroundTaskQueue, NotificationDispatcher
+                client = MongoClient(UpdaterConfig.from_env().mongo_uri, serverSelectionTimeoutMS=5000)
+                try:
+                    db_h = client[UpdaterConfig.from_env().mongo_db]
+                    notif_c = db_h[env_str("NOTIFICATIONS_COLLECTION", "notifications")]
+                    disp = NotificationDispatcher(notifications_col=notif_c)
+                    matcher = BackgroundEligibilityMatcher(
+                        schemes_col=db_h[UpdaterConfig.from_env().schemes_collection],
+                        profiles_col=db_h[env_str("PROFILES_COLLECTION", "user_profiles")],
+                        snapshots_col=db_h[env_str("SNAPSHOTS_COLLECTION", "eligibility_snapshots")],
+                        notifications_col=notif_c,
+                        dispatcher=disp,
+                    )
+                    BackgroundTaskQueue(db_h[env_str("TASKS_COLLECTION", "background_tasks")]).process_pending(matcher)
+                    disp.retry_pending(notif_c)
+                finally:
+                    client.close()
+            except Exception as exc:
+                logger.warning("Background task poll failed: %s", exc)
 
     logger.info("Worker stopped")
     return 0

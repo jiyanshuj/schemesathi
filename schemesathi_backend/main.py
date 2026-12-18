@@ -15,7 +15,7 @@ from evidence import Passage, collect, guidance, answer, verified, official, cri
 from auth_security import require_owner, require_reviewer
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Depends, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from pymongo import UpdateOne
@@ -46,6 +46,7 @@ schemes_collection = db[os.getenv("SCHEMES_COLLECTION", "schemes")]
 snapshots_collection = db["eligibility_snapshots"]
 notifications_collection = db["notifications"]
 worker_runs_collection = db["worker_runs"]
+tasks_collection = db["background_tasks"]
 
 
 def _get_matcher():
@@ -57,6 +58,17 @@ def _get_matcher():
         snapshots_col=snapshots_collection,
         notifications_col=notifications_collection,
     )
+
+
+def _enqueue_and_schedule_recompute(clerk_user_id: str, background_tasks: Optional[BackgroundTasks] = None) -> None:
+    try:
+        from eligibility_matcher import BackgroundTaskQueue
+        queue = BackgroundTaskQueue(tasks_collection)
+        queue.enqueue_user_recompute(clerk_user_id)
+        if background_tasks is not None:
+            background_tasks.add_task(queue.process_pending, _get_matcher(), 25)
+    except Exception:
+        pass
 
 app = FastAPI(title="SchemeSathi API & Eligibility Engine")
 
@@ -330,7 +342,11 @@ def get_current_profile(user: ClerkUser = Depends(require_owner)):
 
 
 @app.put("/profiles/me")
-def update_current_profile(payload: CitizenProfileUpdatePayload, user: ClerkUser = Depends(require_owner)):
+def update_current_profile(
+    payload: CitizenProfileUpdatePayload,
+    background_tasks: BackgroundTasks,
+    user: ClerkUser = Depends(require_owner),
+):
     payload.clerk_user_id = user.clerk_user_id
     payload.email = user.email
     try:
@@ -344,26 +360,22 @@ def update_current_profile(payload: CitizenProfileUpdatePayload, user: ClerkUser
             except Exception:
                 pass
         elif payload.draft is None:
-            try:
-                _get_matcher().evaluate_profile_snapshot(updated)
-            except Exception:
-                pass
+            _enqueue_and_schedule_recompute(user.clerk_user_id, background_tasks)
         return updated
     except ValueError:
         raise HTTPException(422, "Check profile fields and reminder dates")
 
 
 @app.post("/submit")
-def submit_form(data: FormData, user: ClerkUser = Depends(require_owner)):
+def submit_form(
+    data: FormData,
+    background_tasks: BackgroundTasks,
+    user: ClerkUser = Depends(require_owner),
+):
     data.clerk_user_id = user.clerk_user_id
     data.email = user.email
     res = save_form(data)
-    try:
-        saved = UserProfileService.get_profile(clerk_user_id=user.clerk_user_id)
-        if saved:
-            _get_matcher().evaluate_profile_snapshot(saved)
-    except Exception:
-        pass
+    _enqueue_and_schedule_recompute(user.clerk_user_id, background_tasks)
     return res
 
 
@@ -988,7 +1000,7 @@ def reprocess_uncertain_schemes(limit: int = Query(100, ge=1, le=500)):
 
 
 @app.post("/admin/schemes/auto-publish", dependencies=[Depends(require_reviewer)])
-def auto_publish_verified_schemes(limit: int = Query(50, ge=1, le=500)):
+def auto_publish_verified_schemes(limit: int = Query(0, ge=0, le=5000)):
     """
     Machine-validate pending schemes against live official HTTPS government sources
     and automatically publish only 100% semantically verified eligibility rules.

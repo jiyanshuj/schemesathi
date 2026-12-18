@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 import eligibility_engine as ee
 import evidence
 from official_sources import candidate_links, public_url
+from state_directories import DIRECTORIES
 
 
 def _sentence_windows(page_text: str) -> List[str]:
@@ -93,6 +94,11 @@ class AutoRulePublisher:
         src = public_url(doc.get("source_url"))
         if src and src not in urls:
             urls.insert(0, src)
+        # Discover verified state/central government directory URLs when direct links are absent
+        st = (doc.get("state") or "").strip().casefold()
+        for dir_url, scope in DIRECTORIES.items():
+            if st and scope.casefold() == st and dir_url not in urls:
+                urls.append(dir_url)
         return urls
 
     def verify_and_publish_one(self, doc: Dict[str, Any]) -> Tuple[bool, List[str]]:
@@ -203,7 +209,8 @@ class AutoRulePublisher:
             return False, missing
 
         passages = [evidence.Passage.model_validate(g) for g in grouped_passages.values()]
-        ok_sem, sem_errors = evidence.verify_scheme_rules_semantically(rules, passages)
+        full_source_text = "\n".join(str(v) for v in page_map.values())
+        ok_sem, sem_errors = evidence.verify_scheme_rules_semantically(rules, passages, source_text=full_source_text)
         if not ok_sem:
             return False, sem_errors
 
@@ -271,36 +278,71 @@ class AutoRulePublisher:
             return False, ["Concurrent modification blocked atomic auto-publication"]
         return True, []
 
-    def run_batch(self, limit: int = 50) -> Dict[str, Any]:
-        """Validate pending schemes and auto-publish every machine-verified record."""
+    def run_batch(self, limit: int = 0, batch_size: int = 50) -> Dict[str, Any]:
+        """
+        Fairly process all due pending schemes in cursor pages without starvation:
+        failures receive exponential retry cooldown so ready candidates are never blocked.
+        limit=0 processes all currently due candidates across batches.
+        """
+        now = datetime.now(timezone.utc)
         query = {
             "published": {"$ne": True},
             "is_active": {"$ne": False},
             "approval_status": "pending_review",
             "evidence_conflict": {"$ne": True},
+            "$or": [
+                {"auto_verify_next_retry_at": None},
+                {"auto_verify_next_retry_at": {"$exists": False}},
+                {"auto_verify_next_retry_at": {"$lte": now}},
+            ],
         }
-        candidates = list(self.collection.find(query, {"history": 0}).limit(limit))
         published_keys: List[str] = []
         skipped_reasons: Dict[str, List[str]] = {}
-        for doc in candidates:
-            ok, errors = self.verify_and_publish_one(doc)
-            key = doc.get("scheme_key") or "unknown"
-            if ok:
-                published_keys.append(key)
-            else:
-                skipped_reasons[key] = errors[:3]
-                self.collection.update_one(
-                    {"_id": doc["_id"], "published": {"$ne": True}},
-                    {
-                        "$set": {
-                            "auto_verify_status": "unverified_retained",
-                            "auto_verify_errors": errors[:5],
-                            "updated_at": datetime.now(timezone.utc),
-                        }
-                    },
-                )
+        checked = 0
+        last_seen_id = None
+
+        while True:
+            page_query = dict(query)
+            if last_seen_id is not None:
+                page_query["_id"] = {"$gt": last_seen_id}
+            page_limit = batch_size if limit <= 0 else min(batch_size, max(0, limit - checked))
+            if limit > 0 and page_limit <= 0:
+                break
+            candidates = list(
+                self.collection.find(page_query, {"history": 0})
+                .sort([("auto_verify_attempts", 1), ("_id", 1)])
+                .limit(page_limit)
+            )
+            if not candidates:
+                break
+            for doc in candidates:
+                last_seen_id = doc["_id"]
+                checked += 1
+                ok, errors = self.verify_and_publish_one(doc)
+                key = doc.get("scheme_key") or "unknown"
+                if ok:
+                    published_keys.append(key)
+                else:
+                    attempts = int(doc.get("auto_verify_attempts") or 0) + 1
+                    backoff_mins = min(24 * 60, 30 * (2 ** min(attempts - 1, 5)))
+                    skipped_reasons[key] = errors[:3]
+                    self.collection.update_one(
+                        {"_id": doc["_id"], "published": {"$ne": True}},
+                        {
+                            "$set": {
+                                "auto_verify_status": "unverified_retained",
+                                "auto_verify_errors": errors[:5],
+                                "auto_verify_attempts": attempts,
+                                "last_auto_verify_at": now,
+                                "auto_verify_next_retry_at": now + timedelta(minutes=backoff_mins),
+                                "updated_at": now,
+                            }
+                        },
+                    )
+            if len(candidates) < page_limit:
+                break
         return {
-            "checked": len(candidates),
+            "checked": checked,
             "auto_published": len(published_keys),
             "published_keys": published_keys,
             "retained_pending": len(skipped_reasons),
