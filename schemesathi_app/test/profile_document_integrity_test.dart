@@ -750,29 +750,171 @@ void main() {
   );
 
   test('AppStrings translates key interactive controls across all 6 languages', () async {
-    for (final lang in AppPreferences.supportedLanguages) {
-      await AppPreferences.instance.setLanguage(lang);
-      for (final key in [
-        'search_hint',
-        'check_my_eligibility',
-        'explore_schemes',
-        'filter_schemes',
-        'apply_filters',
-        'view_edit_profile',
-        'profile_completion',
-        'logout',
-        'declare',
-        'edit_in_my_docs',
-      ]) {
-        expect(AppStrings.tr(key), isNotEmpty);
-        if (lang != 'English') {
-          expect(
-            AppStrings.tr(key),
-            isNot(equals(key)),
-            reason: 'Missing translation for $key in $lang',
-          );
+    await http.runWithClient(
+      () async {
+        for (final lang in AppPreferences.supportedLanguages) {
+          await AppPreferences.instance.setLanguage(lang);
+          for (final key in [
+            'search_hint',
+            'check_my_eligibility',
+            'explore_schemes',
+            'filter_schemes',
+            'apply_filters',
+            'view_edit_profile',
+            'profile_completion',
+            'logout',
+            'declare',
+            'edit_in_my_docs',
+            'my_profile',
+            'select_state',
+            'select_language',
+            'confirm_logout',
+            'cancel',
+            'saved_subtitle',
+            'eligibility_subtitle',
+            'submissions_subtitle',
+            'hero_tagline',
+          ]) {
+            expect(AppStrings.tr(key), isNotEmpty);
+            if (lang != 'English') {
+              expect(
+                AppStrings.tr(key),
+                isNot(equals(key)),
+                reason: 'Missing translation for $key in $lang',
+              );
+            }
+          }
         }
-      }
-    }
+        await AppPreferences.instance.setLanguage('English');
+      },
+      () => MockClient((_) async => _json({})),
+    );
   });
+
+  testWidgets(
+    '9. Failed Save Draft leaves previously saved local draft extras untouched (zero local/server version skew)',
+    (tester) async {
+      await FormService.saveDraftExtras({
+        'sensitive_consent': true,
+        'farmer_land_status': 'Own agricultural land',
+      });
+      await http.runWithClient(
+        () async {
+          await tester.pumpWidget(
+            const MaterialApp(home: CitizenProfileSetupPage()),
+          );
+          await tester.pumpAndSettle();
+
+          // Navigate to Step 3 and pick Salaried Employee -> Private Sector, then fail Save draft
+          await tester.tap(find.text('Proceed to Next Step'));
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('Proceed to Next Step'));
+          await tester.pumpAndSettle();
+          await tester.ensureVisible(find.text('Salaried Employee'));
+          await tester.tap(find.text('Salaried Employee'));
+          await tester.pumpAndSettle();
+
+          await tester.ensureVisible(find.text('Save draft'));
+          await tester.tap(find.text('Save draft'));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Draft could not be saved'), findsOneWidget);
+          final stored = await FormService.loadDraftExtras();
+          expect(stored?['farmer_land_status'], equals('Own agricultural land'));
+        },
+        () => MockClient((request) async {
+          if (request.url.path == '/profile') {
+            return _json({
+              'exists': true,
+              'full_name': 'Meena',
+              'occupation': 'Farmer',
+              'draft': {'full_name': 'Meena', 'occupation': 'Farmer'},
+            });
+          }
+          if (request.url.path == '/profiles/me' && request.method == 'PUT') {
+            return _json({'detail': 'server error'}, status: 500);
+          }
+          return _json({});
+        }),
+      );
+    },
+  );
+
+  testWidgets(
+    '10. Interrupted withdrawal between POST /submit and PUT /profiles/me clears payload nulls and keeps consent withdrawn on reload',
+    (tester) async {
+      final putPayloads = <Map<String, dynamic>>[];
+      Map<String, dynamic> serverProfile = {
+        'exists': true,
+        'submitted': true,
+        'full_name': 'Asha Verma',
+        'dob': '1998-05-10',
+        'state': 'Madhya Pradesh',
+        'district': 'Bhopal',
+        'occupation': 'Student',
+        'social_category': 'SC',
+        'pwd_status': 'Yes',
+        'disability_percentage': 55.0,
+        'documents': <String>['Aadhaar Card'],
+        'scheme_answers': <String, dynamic>{'profile:sensitive_consent': true},
+      };
+
+      await http.runWithClient(
+        () async {
+          await tester.pumpWidget(
+            const MaterialApp(home: CitizenProfileSetupPage()),
+          );
+          await tester.pumpAndSettle();
+
+          // Navigate Step 1 -> Step 4 and withdraw consent, then submit while PUT /profiles/me fails
+          for (var i = 0; i < 3; i++) {
+            await tester.tap(find.text('Proceed to Next Step'));
+            await tester.pumpAndSettle();
+          }
+          await tester.tap(find.byType(SwitchListTile));
+          await tester.pumpAndSettle();
+
+          await tester.tap(find.text('Proceed to Next Step'));
+          await tester.pumpAndSettle();
+          await tester.ensureVisible(find.text('Save and see matches'));
+          await tester.tap(find.text('Save and see matches'));
+          await tester.pumpAndSettle();
+
+          expect(putPayloads.length, 1);
+          expect(putPayloads.single['disability_percentage'], isNull);
+          expect(putPayloads.single['social_category'], isNull);
+
+          // Reload form BEFORE Retry finishes -> withdrawn consent must stay false & 55.0 must stay hidden!
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pumpWidget(
+            const MaterialApp(home: CitizenProfileSetupPage()),
+          );
+          await tester.pumpAndSettle();
+          for (var i = 0; i < 3; i++) {
+            await tester.tap(find.text('Proceed to Next Step'));
+            await tester.pumpAndSettle();
+          }
+          final consentSwitch = tester.widget<SwitchListTile>(
+            find.byType(SwitchListTile),
+          );
+          expect(consentSwitch.value, isFalse);
+        },
+        () => MockClient((request) async {
+          if (request.url.path == '/profile') return _json(serverProfile);
+          if (request.url.path == '/documents/preview') {
+            return _json({'documents': <String>[]});
+          }
+          if (request.url.path == '/submit' && request.method == 'POST') {
+            serverProfile = {...serverProfile, 'draft': <String, dynamic>{}};
+            return _json({'status': 'success'});
+          }
+          if (request.url.path == '/profiles/me' && request.method == 'PUT') {
+            putPayloads.add(jsonDecode(request.body) as Map<String, dynamic>);
+            return _json({'detail': 'interrupted'}, status: 500);
+          }
+          return _json({});
+        }),
+      );
+    },
+  );
 }

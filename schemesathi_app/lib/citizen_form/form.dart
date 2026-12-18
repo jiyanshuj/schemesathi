@@ -1078,8 +1078,9 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
           }
         }
       }
-      final localDraftExtras =
-          hasDraft ? await FormService.loadDraftExtras() : null;
+      final localDraftExtras = await FormService.loadDraftExtras();
+      final bool useLocalExtras = localDraftExtras != null &&
+          (hasDraft || localDraftExtras['pending_sync'] == true);
 
       if (mounted) {
         _serverHasPwdPct = saved['disability_percentage'] != null;
@@ -1088,8 +1089,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
             ? Map<String, dynamic>.from(rawAns)
             : {};
         String pickExtra(String localKey, String answerKey) {
-          if (hasDraft &&
-              localDraftExtras != null &&
+          if (useLocalExtras &&
               localDraftExtras.containsKey(localKey)) {
             return (localDraftExtras[localKey] ?? '').toString();
           }
@@ -1135,7 +1135,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
         final dynamic submittedConsentFlag =
             _existingSchemeAnswers['profile:sensitive_consent'];
         final dynamic localConsentFlag =
-            localDraftExtras?['sensitive_consent'];
+            useLocalExtras ? localDraftExtras['sensitive_consent'] : null;
 
         if (localConsentFlag is bool) {
           _consent = localConsentFlag;
@@ -1152,8 +1152,7 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
 
         if (!_consent) {
           _disabilityPctController.clear();
-        } else if (hasDraft &&
-            localDraftExtras != null &&
+        } else if (useLocalExtras &&
             localDraftExtras.containsKey('disability_percentage')) {
           _disabilityPctController.text =
               (localDraftExtras['disability_percentage'] ?? '').toString();
@@ -1523,7 +1522,16 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
     return {
       'scheme_answers': schemeUpdates,
       if (_consent && _pwdStatus == 'Yes' && pct != null && pct >= 0 && pct <= 100)
-        'disability_percentage': pct,
+        'disability_percentage': pct
+      else
+        'disability_percentage': null,
+      if (!_consent) ...{
+        'social_category': null,
+        'caste_certificate_status': null,
+        'pwd_status': null,
+        'minority_status': null,
+        'income_certificate_status': null,
+      },
     };
   }
 
@@ -1583,27 +1591,29 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       _draftSaving = true;
       _draftMessage = null;
     });
-    // Persist ONLY inside `draft` and account-scoped local draft extras so saving
-    // a draft never mutates the submitted profile or recommendation inputs.
+    // Persist ONLY inside `draft` and save account-scoped local draft extras
+    // ONLY AFTER server confirms storage so failed saves never diverge versions.
     final payload = <String, dynamic>{
       'draft': _formData().toJson(),
     };
-    await FormService.saveDraftExtras({
-      'sensitive_consent': _consent,
-      'farmer_land_status':
-          _selectedOccupation == 'Farmer' ? _farmerLandStatus : '',
-      'employment_sector':
-          _selectedOccupation == 'Salaried Employee' ? _employmentSector : '',
-      'business_status': (_selectedOccupation == 'Business Owner' ||
-              _selectedOccupation == 'Self-Employed')
-          ? _businessStatus
-          : '',
-      'income_bracket':
-          _income.text.trim().isNotEmpty ? '' : _selectedIncomeBracket,
-      'disability_percentage':
-          _consent ? _disabilityPctController.text.trim() : '',
-    });
     final res = await FormService.instance.updateProfile(payload);
+    if (res != null) {
+      await FormService.saveDraftExtras({
+        'sensitive_consent': _consent,
+        'farmer_land_status':
+            _selectedOccupation == 'Farmer' ? _farmerLandStatus : '',
+        'employment_sector':
+            _selectedOccupation == 'Salaried Employee' ? _employmentSector : '',
+        'business_status': (_selectedOccupation == 'Business Owner' ||
+                _selectedOccupation == 'Self-Employed')
+            ? _businessStatus
+            : '',
+        'income_bracket':
+            _income.text.trim().isNotEmpty ? '' : _selectedIncomeBracket,
+        'disability_percentage':
+            _consent ? _disabilityPctController.text.trim() : '',
+      });
+    }
     if (mounted) {
       setState(() {
         _draftSaving = false;
@@ -1640,6 +1650,13 @@ class _CitizenProfileSetupPageState extends State<CitizenProfileSetupPage> {
       if (extras.isNotEmpty) {
         final extraResult = await FormService.instance.updateProfile(extras);
         if (extraResult == null) {
+          if (!_consent) {
+            await FormService.saveDraftExtras({
+              'sensitive_consent': false,
+              'disability_percentage': '',
+              'pending_sync': true,
+            });
+          }
           if (mounted) {
             setState(() => _partialUpdateFailed = true);
             _showError(

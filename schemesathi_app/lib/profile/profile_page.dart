@@ -177,11 +177,11 @@ class _ProfileContentViewState extends State<ProfileContentView> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Padding(
-                padding: EdgeInsets.all(16.0),
+              Padding(
+                padding: const EdgeInsets.all(16.0),
                 child: Text(
-                  'Select State',
-                  style: TextStyle(
+                  AppStrings.tr('select_state'),
+                  style: const TextStyle(
                     fontFamily: 'Plus Jakarta Sans',
                     fontSize: 16,
                     fontWeight: FontWeight.w700,
@@ -260,11 +260,11 @@ class _ProfileContentViewState extends State<ProfileContentView> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Padding(
-                padding: EdgeInsets.all(16.0),
+              Padding(
+                padding: const EdgeInsets.all(16.0),
                 child: Text(
-                  'Select Language',
-                  style: TextStyle(
+                  AppStrings.tr('select_language'),
+                  style: const TextStyle(
                     fontFamily: 'Plus Jakarta Sans',
                     fontSize: 16,
                     fontWeight: FontWeight.w700,
@@ -334,9 +334,9 @@ class _ProfileContentViewState extends State<ProfileContentView> {
       context: context,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Text(
-          'Confirm Logout',
-          style: TextStyle(
+        title: Text(
+          AppStrings.tr('confirm_logout'),
+          style: const TextStyle(
             fontFamily: 'Plus Jakarta Sans',
             fontWeight: FontWeight.w700,
           ),
@@ -348,7 +348,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: Text(AppStrings.tr('cancel')),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(
@@ -357,7 +357,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             ),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Logout'),
+            child: Text(AppStrings.tr('logout')),
           ),
         ],
       ),
@@ -395,9 +395,9 @@ class _ProfileContentViewState extends State<ProfileContentView> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text(
-              'My Profile',
-              style: TextStyle(
+            Text(
+              AppStrings.tr('my_profile'),
+              style: const TextStyle(
                 fontFamily: 'Plus Jakarta Sans',
                 fontSize: 24,
                 fontWeight: FontWeight.w700,
@@ -767,7 +767,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.tertiary,
                 title: label('saved'),
-                subtitle: 'Your bookmarks and status',
+                subtitle: AppStrings.tr('saved_subtitle'),
                 onTap: () => openGuide(context, 'saved'),
               ),
               _buildDivider(),
@@ -776,7 +776,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.tertiary,
                 title: AppStrings.tr('my_schemes'),
-                subtitle: 'Review matches and missing answers',
+                subtitle: AppStrings.tr('eligibility_subtitle'),
                 trailingBadge: 'Check',
                 onTap: () {
                   if (widget.onOpenMySchemes != null) {
@@ -811,7 +811,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.primary,
                 title: label('submissions'),
-                subtitle: 'View past citizen profile snapshots',
+                subtitle: AppStrings.tr('submissions_subtitle'),
                 onTap: () => openGuide(context, 'submissions'),
               ),
             ],
