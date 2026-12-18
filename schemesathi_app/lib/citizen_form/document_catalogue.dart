@@ -2,6 +2,24 @@ import 'package:flutter/material.dart';
 
 import 'state_document_registry.dart';
 
+/// Conflict between a profile certificate status (e.g. Pending / No) and
+/// a checked possession declaration.
+class DocumentDeclarationConflict {
+  final String docName;
+  final String profileFieldKey;
+  final String humanStatus;
+  final String availableStatusValue;
+  final String reason;
+
+  const DocumentDeclarationConflict({
+    required this.docName,
+    required this.profileFieldKey,
+    required this.humanStatus,
+    required this.availableStatusValue,
+    required this.reason,
+  });
+}
+
 /// Metadata for a self-declared citizen document or record.
 class DocumentCatalogItem {
   final String name;
@@ -556,5 +574,127 @@ class DocumentCatalog {
       );
     }
     return groups;
+  }
+
+  /// Applies a single document declaration toggle ([declared] = true to add,
+  /// false to remove) to [existingDocs] without altering unrelated items,
+  /// draft-only selections, intentional removals, or unfamiliar/state docs.
+  static List<String> applyDocumentDelta(
+    Iterable<dynamic> existingDocs,
+    String targetDoc, {
+    required bool declared,
+    String? stateName,
+  }) {
+    final normalized = normalizeList(existingDocs, stateName: stateName);
+    final canonicalTarget = canonicalName(targetDoc, stateName: stateName);
+    if (canonicalTarget.isEmpty) return normalized;
+    final targetKey = _norm(canonicalTarget);
+    if (declared) {
+      final exists = normalized.any(
+        (d) => _norm(canonicalName(d, stateName: stateName)) == targetKey,
+      );
+      if (exists) return normalized;
+      return [...normalized, canonicalTarget];
+    }
+    return normalized
+        .where(
+          (d) => _norm(canonicalName(d, stateName: stateName)) != targetKey,
+        )
+        .toList();
+  }
+
+  /// Detects contradictions between profile certificate status answers and
+  /// declared possession documents consistently across Citizen Form, My Documents,
+  /// and Scheme Details.
+  static List<DocumentDeclarationConflict> findDeclarationConflicts({
+    required Iterable<String> declaredDocs,
+    String? incomeCertStatus,
+    String? casteCertStatus,
+    String? domicileStatus,
+    bool includeSensitiveStatuses = true,
+    String? stateName,
+  }) {
+    final normalized = normalizeList(declaredDocs, stateName: stateName);
+    final conflicts = <DocumentDeclarationConflict>[];
+
+    void addIfConflicting({
+      required String docName,
+      required String fieldKey,
+      required String? rawStatus,
+      required bool isPendingOrAbsent,
+      required String humanStatus,
+      required String availableStatusValue,
+    }) {
+      if (!isPendingOrAbsent) return;
+      if (!containsDocument(normalized, docName, stateName: stateName)) return;
+      conflicts.add(
+        DocumentDeclarationConflict(
+          docName: docName,
+          profileFieldKey: fieldKey,
+          humanStatus: humanStatus,
+          availableStatusValue: availableStatusValue,
+          reason:
+              'You marked $docName as "$humanStatus", while also declaring it as available.',
+        ),
+      );
+    }
+
+    if (includeSensitiveStatuses) {
+      final inc = (incomeCertStatus ?? '').trim();
+      addIfConflicting(
+        docName: 'Income Certificate',
+        fieldKey: 'income_certificate_status',
+        rawStatus: inc,
+        isPendingOrAbsent: inc == 'Application Pending' ||
+            inc == 'No' ||
+            inc == "Not Sure / Don't Know",
+        humanStatus: inc,
+        availableStatusValue: 'Yes (Available & Valid)',
+      );
+      final caste = (casteCertStatus ?? '').trim();
+      addIfConflicting(
+        docName: 'Caste Certificate',
+        fieldKey: 'caste_certificate_status',
+        rawStatus: caste,
+        isPendingOrAbsent: caste == 'Application Pending' ||
+            caste == 'No' ||
+            caste == "Not Sure / Don't Know",
+        humanStatus: caste,
+        availableStatusValue: 'Yes (Available)',
+      );
+    }
+
+    final dom = (domicileStatus ?? '').trim();
+    addIfConflicting(
+      docName: 'Domicile Certificate',
+      fieldKey: 'domicile_status',
+      rawStatus: dom,
+      isPendingOrAbsent: dom == 'in_progress' || dom == 'no',
+      humanStatus: dom == 'in_progress' ? 'Applied / In Progress' : 'Do not have',
+      availableStatusValue: 'yes',
+    );
+
+    return conflicts;
+  }
+
+  /// Checks whether declaring [targetDoc] creates a conflict with existing
+  /// certificate statuses (for pre-toggle prompts in My Documents & Scheme Details).
+  static DocumentDeclarationConflict? potentialConflictOnDeclare({
+    required String targetDoc,
+    String? incomeCertStatus,
+    String? casteCertStatus,
+    String? domicileStatus,
+    bool includeSensitiveStatuses = true,
+    String? stateName,
+  }) {
+    final conflicts = findDeclarationConflicts(
+      declaredDocs: [targetDoc],
+      incomeCertStatus: incomeCertStatus,
+      casteCertStatus: casteCertStatus,
+      domicileStatus: domicileStatus,
+      includeSensitiveStatuses: includeSensitiveStatuses,
+      stateName: stateName,
+    );
+    return conflicts.isEmpty ? null : conflicts.first;
   }
 }
