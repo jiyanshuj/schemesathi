@@ -1,3 +1,4 @@
+import '../citizen_form/app_strings.dart';
 import '../schemes/scheme_service.dart';
 import 'package:flutter/material.dart';
 
@@ -889,20 +890,20 @@ class _CategoriesDirectoryPageState extends State<CategoriesDirectoryPage> {
                       Navigator.of(context).pop('Eligible');
                     }
                   },
-                  child: const Row(
+                  child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        'Launch Eligibility Finder',
-                        style: TextStyle(
+                        AppStrings.tr('launch_eligibility_finder'),
+                        style: const TextStyle(
                           fontFamily: 'Plus Jakarta Sans',
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
                           color: _secondary,
                         ),
                       ),
-                      SizedBox(width: 4),
-                      Icon(
+                      const SizedBox(width: 4),
+                      const Icon(
                         Icons.arrow_forward_rounded,
                         size: 14,
                         color: _secondary,

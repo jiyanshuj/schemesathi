@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../auth/auth.dart';
 import '../citizen_form/app_preferences.dart';
+import '../citizen_form/app_strings.dart';
 import '../citizen_form/form_service.dart';
 import '../schemes/scheme_service.dart';
 import '../schemes/schemes_page.dart';
@@ -516,20 +517,20 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                     const SizedBox(height: 4),
                     GestureDetector(
                       onTap: _navigateToForm,
-                      child: const Row(
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            'View & edit profile',
-                            style: TextStyle(
+                            AppStrings.tr('view_edit_profile'),
+                            style: const TextStyle(
                               fontFamily: 'Plus Jakarta Sans',
                               fontSize: 13,
                               fontWeight: FontWeight.w600,
                               color: ProfileDesignTokens.primary,
                             ),
                           ),
-                          SizedBox(width: 4),
-                          Icon(
+                          const SizedBox(width: 4),
+                          const Icon(
                             Icons.arrow_forward_rounded,
                             size: 14,
                             color: ProfileDesignTokens.primary,
@@ -592,10 +593,10 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                             ),
                           ),
                           const SizedBox(width: 8),
-                          const Expanded(
+                          Expanded(
                             child: Text(
-                              'Profile Completion',
-                              style: TextStyle(
+                              AppStrings.tr('profile_completion'),
+                              style: const TextStyle(
                                 fontFamily: 'Plus Jakarta Sans',
                                 fontSize: 14,
                                 fontWeight: FontWeight.w600,
@@ -774,7 +775,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 icon: Icons.assignment_turned_in_outlined,
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.tertiary,
-                title: 'My Schemes',
+                title: AppStrings.tr('my_schemes'),
                 subtitle: 'Review matches and missing answers',
                 trailingBadge: 'Check',
                 onTap: () {
@@ -794,7 +795,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 icon: Icons.notifications_active_outlined,
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.secondary,
-                title: 'My Reminders',
+                title: AppStrings.tr('my_reminders'),
                 subtitle: _milestones.isNotEmpty
                     ? '${_milestones.length} pending actions & milestones'
                     : 'Upcoming documents & milestones',
@@ -838,7 +839,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 icon: Icons.location_on_outlined,
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.primary,
-                title: 'My State',
+                title: AppStrings.tr('my_state'),
                 trailingBadge: _selectedState,
                 onTap: _showStatePicker,
               ),
@@ -847,7 +848,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 icon: Icons.translate_rounded,
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.primary,
-                title: 'Language',
+                title: AppStrings.tr('language_label'),
                 trailingBadge: _selectedLanguage,
                 onTap: _showLanguagePicker,
               ),
@@ -876,7 +877,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 icon: Icons.help_outline_rounded,
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.onSurfaceVariant,
-                title: 'Help & Support',
+                title: AppStrings.tr('help_support'),
                 onTap: ()=>Navigator.of(context).push(MaterialPageRoute(builder:(_)=>const AuthHelpScreen())),
               ),
               _buildDivider(),
@@ -884,7 +885,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 icon: Icons.info_outline_rounded,
                 iconBg: ProfileDesignTokens.surfaceContainerHigh,
                 iconColor: ProfileDesignTokens.onSurfaceVariant,
-                title: 'About Us',
+                title: AppStrings.tr('about_us'),
                 onTap: () {
                   showAboutDialog(
                     context: context,
@@ -899,7 +900,7 @@ class _ProfileContentViewState extends State<ProfileContentView> {
                 icon: Icons.logout_rounded,
                 iconBg: ProfileDesignTokens.errorContainer,
                 iconColor: ProfileDesignTokens.error,
-                title: 'Logout',
+                title: AppStrings.tr('logout'),
                 titleColor: ProfileDesignTokens.error,
                 trailingColor: ProfileDesignTokens.error,
                 onTap: _handleLogout,
