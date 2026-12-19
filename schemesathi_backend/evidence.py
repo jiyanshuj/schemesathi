@@ -51,19 +51,68 @@ class _DirectOnly(HTTPRedirectHandler):
         return None
 
 
-def text_of(url):
-    """Use the system trust store, including intermediate CA discovery on Windows."""
+def text_of(url, *, respect_robots: bool = False):
+    """Fetch official HTTPS .gov.in/.nic.in HTML/PDF with safe cross-.gov.in redirect handling."""
+    import ipaddress
+    import socket
+    from urllib.error import HTTPError
+    from urllib.parse import urljoin
+    from urllib.robotparser import RobotFileParser
+
     if not official(url):
         raise ValueError("Use a direct HTTPS government source")
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     opener = build_opener(ProxyHandler({}), _DirectOnly(), HTTPSHandler(context=context))
-    request = Request(url, headers={"User-Agent": "SchemeSathi/1.0 (official scheme catalogue verification)"})
-    with opener.open(request, timeout=15) as response:
-        if response.status != 200:
-            raise ValueError("Source unavailable")
-        content = response.read(8_000_001)
-        if len(content) > 8_000_000:
-            raise ValueError("Source too large")
+    agent = "SchemeSathi/1.0 (official scheme catalogue verification)"
+
+    current = url
+    visited = set()
+    content = b""
+    for _hop in range(4):
+        if current in visited or not official(current):
+            raise ValueError("Use a direct HTTPS government source")
+        visited.add(current)
+        host = urlsplit(current).hostname or ""
+        try:
+            for addr in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+                if not ipaddress.ip_address(addr[4][0]).is_global:
+                    raise ValueError("Private address blocked")
+        except socket.gaierror as exc:
+            raise ValueError(f"Host DNS unavailable: {host}") from exc
+        if respect_robots:
+            rp = RobotFileParser()
+            try:
+                with opener.open(Request(f"https://{host}/robots.txt", headers={"User-Agent": agent}), timeout=6) as rr:
+                    rp.parse(rr.read(200_000).decode("utf-8-sig", errors="replace").splitlines())
+            except HTTPError as rexc:
+                if rexc.code in (404, 410):
+                    rp.parse([])
+                else:
+                    raise ValueError("robots.txt unavailable") from rexc
+            except Exception:
+                rp.parse([])
+            if not rp.can_fetch(agent, current):
+                raise ValueError("Blocked by robots.txt")
+        request = Request(current, headers={"User-Agent": agent})
+        try:
+            with opener.open(request, timeout=12) as response:
+                if response.status != 200:
+                    raise ValueError("Source unavailable")
+                content = response.read(8_000_001)
+                if len(content) > 8_000_000:
+                    raise ValueError("Source too large")
+                break
+        except HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308) and exc.headers.get("Location"):
+                nxt = urljoin(current, exc.headers["Location"]).split("#", 1)[0]
+                exc.close()
+                if not official(nxt) or (urlsplit(nxt).hostname or "").endswith("myscheme.gov.in"):
+                    raise ValueError("Unsafe redirect target blocked") from None
+                current = nxt
+                continue
+            raise
+    else:
+        raise ValueError("Too many redirects")
     if content.startswith(b"%PDF"):
         from pypdf import PdfReader
         pdf = PdfReader(io.BytesIO(content))
@@ -72,7 +121,7 @@ def text_of(url):
         return {n: page.extract_text() for n, page in enumerate(pdf.pages, 1)}
     soup = BeautifulSoup(content, "html.parser")
     text = soup.get_text(" ", strip=True)
-    if urlsplit(url).hostname in {"pib.gov.in", "www.pib.gov.in"}:
+    if urlsplit(current).hostname in {"pib.gov.in", "www.pib.gov.in"}:
         # PIB appends a dynamic counter and site timestamp after the release.
         text = re.split(r"(?:Visitor Counter|आगंतुक पटल)\s*:", text, maxsplit=1, flags=re.I)[0].rstrip()
     return {None: text}
@@ -113,15 +162,15 @@ def validate_coverage(rules, passages):
 def _extract_numeric_magnitudes(text: str) -> set[float]:
     vals: set[float] = set()
     clean = (text or "").replace(",", "")
-    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(lakh|lac|crore)?", clean, re.I):
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?)?", clean, re.I):
         try:
             num = float(m.group(1))
         except ValueError:
             continue
         unit = (m.group(2) or "").lower()
-        if unit in ("lakh", "lac"):
+        if unit in ("lakh", "lakhs", "lac", "lacs"):
             vals.add(round(num * 100000.0, 2))
-        elif unit == "crore":
+        elif unit in ("crore", "crores"):
             vals.add(round(num * 10000000.0, 2))
         else:
             vals.add(round(num, 2))
@@ -162,8 +211,30 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
             return False, "Women/girl criterion not stated in quotation"
 
     if ctype == "state" and criterion.allowed_values:
-        if not any(v.casefold() in qf for v in criterion.allowed_values):
+        if re.search(r"\b(?:rni\s+no|series\s+i+\s+no|g-2/rnp|gr/rnp|official\s+gazette|published\s+by\s+authority|governor\s+of|by\s+order\s+and\s+in\s+the\s+name)\b", qf):
+            return False, "Gazette/government boilerplate is not a state eligibility requirement"
+        if not any(re.search(r"\b" + re.escape(v.casefold()) + r"\b", qf) for v in criterion.allowed_values):
             return False, f"State {criterion.allowed_values} absent from quotation"
+        if not re.search(r"\b(?:residen\w*|domicile|citizens?|permanent|residing|natives?|born\s+in|belong\w*\s+to|local|state\s+of\s+[a-z]+\s+(?:only|resident)|applicants?\s+(?:of|from|residing))\b", qf):
+            return False, "State mention lacks residence/eligibility context"
+
+    if ctype == "age":
+        has_age_word = bool(re.search(r"\b(?:age|aged|years?|yrs?|birth|senior\s+citizen)\b", qf))
+        if not has_age_word:
+            return False, "Age rule quote must mention age or years"
+        has_explicit_age = bool(re.search(r"\b(?:age|aged|years?\s+of\s+age|yrs?\s+of\s+age|birth|senior\s+citizen)\b", qf))
+        if not has_explicit_age and re.search(r"\b(?:residen\w*|domicile|living|staying|experience|service|standing|operating|registered|continuously)\b", qf):
+            return False, "Duration of residence/service/experience is not an age requirement"
+
+    if ctype == "income":
+        if not re.search(r"\b(?:income|salary|wage|earning|rupee|rs\.?|inr|lakh|crore)\b|₹", qf):
+            return False, "Income requirement lacks currency/income wording in quotation"
+        if re.search(r"\b(?:per\s*month|monthly|p\.?\s*m\.?)\b|/\s*month\b", qf) and "annual" in (criterion.field_name or "").casefold():
+            return False, "Monthly income/salary threshold cannot ground an annual income limit"
+        if criterion.max_value is not None and float(criterion.max_value) < 1000:
+            return False, f"Implausible annual income threshold {criterion.max_value}"
+        if criterion.min_value is not None and 0 < float(criterion.min_value) < 1000:
+            return False, f"Implausible annual income minimum {criterion.min_value}"
 
     if ctype == "category" and criterion.allowed_values:
         tokens = []
@@ -178,7 +249,7 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
                 tokens.append("other backward")
             elif vf == "ews":
                 tokens.append("economically weaker")
-        if not any(t in qf for t in tokens):
+        if not any(re.search(r"\b" + re.escape(t) + r"\b", qf) for t in tokens):
             return False, f"Social category {criterion.allowed_values} absent from quotation"
 
     if ctype == "occupation" and criterion.allowed_values:
@@ -206,8 +277,12 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
         if not re.search(r"tax", qf):
             return False, "Income tax exclusion absent from quotation"
     if criterion.excluded_values and "govt_employee" in criterion.field_name:
-        if not re.search(r"government|govt|public\s+sector", qf):
+        if re.search(r"\bofficial\s+gazette\b", qf):
+            return False, "Gazette header is not a government employee exclusion"
+        if not (re.search(r"\b(?:government|govt\.?|public\s+sector)\b", qf) and re.search(r"\b(?:employee|employees|servant|servants|staff)\b", qf)):
             return False, "Government employee exclusion absent from quotation"
+        if not re.search(r"\b(?:not|exclud\w*|ineligib\w*|except|bar(?:red)?|prohibit\w*)\b", qf):
+            return False, "Government employee mention lacks exclusion wording"
 
     if ctype == "disability":
         if not re.search(r"\b(?:disab\w*|divyang|pwd|udid|handicap\w*|impair\w*)\b", qf):
@@ -447,6 +522,11 @@ def guidance(doc, rules, profile):
     result["citations"] = citations
     result["rule_version"] = rules.rule_version
     result["source_url"] = citations[0]["url"] if citations else None
+    result["verification_level"] = doc.get("verification_level") or (
+        "machine_validated"
+        if (doc.get("approval_source") == "machine-verifier-v1" or rules.approved_by == "machine-verifier-v1")
+        else "human_reviewed"
+    )
     result["checklist"] = []
     result["criteria"] = []
     if not citations or result["status"] == EvaluationStatus.NEEDS_ADMIN_REVIEW:

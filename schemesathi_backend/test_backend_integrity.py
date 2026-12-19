@@ -1845,3 +1845,94 @@ def test_strict_education_tiers_multiple_exclusions_reprocess_guard_and_dir_disc
         assert saved_pub["published"] is True and saved_pub["source_url"] == disc_url
     finally:
         db.drop_collection(col.name)
+
+
+def test_gazette_headers_residence_vs_age_monthly_income_and_pdf_scoping():
+    from auto_publisher import AutoRulePublisher
+    from database import db
+
+    # 1. Residence duration ('more than 15 years') MUST NOT extract as min_age=15
+    res_rules = ee.StructuredRuleExtractor.extract_from_scheme(
+        "res_test", "Goa Investment Scheme", "Goa",
+        "Applicant shall be a resident of Goa for more than 15 years.", "", use_local_llm=False,
+    )
+    assert not any(c.condition_type == ee.ConditionType.AGE for c in evidence.criteria(res_rules.root_group))
+
+    # 2. Monthly income ('₹8,000 per month') and tiny bare value ('₹4') MUST NOT extract as annual income
+    mon_rules = ee.StructuredRuleExtractor.extract_from_scheme(
+        "mon_test", "Emp Subsidy", "Goa",
+        "Employees earning income below ₹8,000 per month are eligible.", "", use_local_llm=False,
+    )
+    assert not any(c.condition_type == ee.ConditionType.INCOME for c in evidence.criteria(mon_rules.root_group))
+    tiny_rules = ee.StructuredRuleExtractor.extract_from_scheme(
+        "tiny_test", "E-Bike", "Goa",
+        "Annual income up to ₹4 only.", "", use_local_llm=False,
+    )
+    assert not any(c.condition_type == ee.ConditionType.INCOME for c in evidence.criteria(tiny_rules.root_group))
+
+    # 3. 'income up to 4.5 lakhs' (plural!) extracts correctly as 450000
+    lakh_rules = ee.StructuredRuleExtractor.extract_from_scheme(
+        "lakh_test", "Lakh Scheme", "Goa",
+        "Annual family income up to 4.5 lakhs.", "", use_local_llm=False,
+    )
+    inc_cs = [c for c in evidence.criteria(lakh_rules.root_group) if c.condition_type == ee.ConditionType.INCOME]
+    assert inc_cs and inc_cs[0].max_value == 450000.0
+
+    # 4. Markdown headings and generic filler lines are excluded from required_documents
+    doc_rules = ee.StructuredRuleExtractor.extract_from_scheme(
+        "doc_clean", "Doc Clean", "Goa",
+        "Resident of Goa aged 18 to 40 years.",
+        "##### ***Documents Required At Application Stage***\nAadhaar Card\nAny documents as required by the Nodal Agency to verify details",
+        use_local_llm=False,
+    )
+    assert [d.doc_name for d in doc_rules.required_documents] == ["Aadhaar Card"]
+
+    # 5. Evidence semantic guard rejects Gazette headers, index dates, 'interest' matching 'ST', and 'OFFICIAL GAZETTE — GOVT.'
+    st_crit = ee.Criterion(rule_id="s", condition_type=ee.ConditionType.STATE, field_name="state", description="Goa", allowed_values=["Goa"])
+    age_crit = ee.Criterion(rule_id="a", condition_type=ee.ConditionType.AGE, field_name="dob", description="Age 6 to 21", min_value=6, max_value=21)
+    cat_crit = ee.Criterion(rule_id="c", condition_type=ee.ConditionType.CATEGORY, field_name="social_category", description="ST", allowed_values=["ST"])
+    gov_crit = ee.Criterion(rule_id="g", condition_type=ee.ConditionType.CUSTOM, field_name="govt_employee", description="Not govt employee", excluded_values=["yes"])
+    inc_crit = ee.Criterion(rule_id="i", condition_type=ee.ConditionType.INCOME, field_name="annual_income", description="Annual income below 8000", max_value=8000)
+
+    assert not evidence.verify_rule_against_passage(st_crit, "By order and in the name of the Governor of Goa.")[0]
+    assert not evidence.verify_rule_against_passage(st_crit, "OFFICIAL GAZETTE — GOVT. OF GOA SERIES I No. 21")[0]
+    assert not evidence.verify_rule_against_passage(age_crit, "21 23RD AUGUST, 2018 1167 INDEX 6")[0]
+    assert not evidence.verify_rule_against_passage(age_crit, "Applicant shall be resident of Goa for more than 15 years.")[0]
+    assert not evidence.verify_rule_against_passage(cat_crit, "First interest subsidy scheme for enterprises.")[0]
+    assert not evidence.verify_rule_against_passage(gov_crit, "OFFICIAL GAZETTE — GOVT. OF GOA.")[0]
+    assert not evidence.verify_rule_against_passage(inc_crit, "Salary below Rs. 8,000/- per month.")[0]
+
+    # 6. Multi-page PDF scoping: rules on page 1 belonging to Scheme A MUST NOT verify Scheme B on page 4!
+    col = db["test_pdf_scope_" + uuid4().hex[:8]]
+    try:
+        sb_rules = ee.StructuredRuleExtractor.extract_from_scheme(
+            "scheme_b", "Goa Solar Pump Subsidy", "Goa",
+            "Permanent resident of Goa aged between 18 and 45 years.", "", use_local_llm=False,
+        )
+        sb_rules.extraction_metadata.confidence_score = 0.85
+        col.insert_one({
+            "scheme_key": "scheme_b",
+            "name": "Goa Solar Pump Subsidy",
+            "state": "Goa",
+            "is_active": True,
+            "published": False,
+            "approval_status": "pending_review",
+            "revision": 0,
+            "content_hash": "ps1",
+            "source_url": "https://goa.gov.in/compilation.pdf",
+            "data": {"title": "Goa Solar Pump Subsidy", "official_link": "https://goa.gov.in/compilation.pdf"},
+            "structured_rules": sb_rules.model_dump(mode="json"),
+        })
+        pages = {
+            1: "Other Unrelated Scheme. Permanent resident of Goa aged between 18 and 45 years.",
+            2: "Other Scheme details page 2.",
+            3: "Another Scheme page 3.",
+            4: "Goa Solar Pump Subsidy. Subsidy for solar pumps.",
+            5: "Goa Solar Pump Subsidy annexure.",
+        }
+        pub = AutoRulePublisher(col, source_fetcher=lambda _u: pages)
+        ok, errs = pub.verify_and_publish_one(col.find_one({"scheme_key": "scheme_b"}))
+        assert not ok, "Must NOT cross-contaminate age rule from page 1 of an unrelated scheme!"
+        assert any("not verified" in e for e in errs), errs
+    finally:
+        db.drop_collection(col.name)
