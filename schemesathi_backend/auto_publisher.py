@@ -280,12 +280,12 @@ class AutoRulePublisher:
 
     def run_batch(self, limit: int = 0, batch_size: int = 50) -> Dict[str, Any]:
         """
-        Fairly process all due pending schemes in cursor pages without starvation:
-        failures receive exponential retry cooldown so ready candidates are never blocked.
+        Fairly process all due pending schemes using compound (attempts, _id) keyset pagination
+        so no record can be skipped regardless of retry count or _id ordering.
         limit=0 processes all currently due candidates across batches.
         """
         now = datetime.now(timezone.utc)
-        query = {
+        base_query = {
             "published": {"$ne": True},
             "is_active": {"$ne": False},
             "approval_status": "pending_review",
@@ -299,12 +299,33 @@ class AutoRulePublisher:
         published_keys: List[str] = []
         skipped_reasons: Dict[str, List[str]] = {}
         checked = 0
+        has_cursor = False
+        last_attempts: Optional[int] = None
         last_seen_id = None
 
         while True:
-            page_query = dict(query)
-            if last_seen_id is not None:
-                page_query["_id"] = {"$gt": last_seen_id}
+            clauses: List[Dict[str, Any]] = [base_query]
+            if has_cursor:
+                if last_attempts is None:
+                    clauses.append(
+                        {
+                            "$or": [
+                                {"auto_verify_attempts": None, "_id": {"$gt": last_seen_id}},
+                                {"auto_verify_attempts": {"$exists": False}, "_id": {"$gt": last_seen_id}},
+                                {"auto_verify_attempts": {"$gte": 0}},
+                            ]
+                        }
+                    )
+                else:
+                    clauses.append(
+                        {
+                            "$or": [
+                                {"auto_verify_attempts": {"$gt": last_attempts}},
+                                {"auto_verify_attempts": last_attempts, "_id": {"$gt": last_seen_id}},
+                            ]
+                        }
+                    )
+            page_query = base_query if len(clauses) == 1 else {"$and": clauses}
             page_limit = batch_size if limit <= 0 else min(batch_size, max(0, limit - checked))
             if limit > 0 and page_limit <= 0:
                 break
@@ -316,6 +337,9 @@ class AutoRulePublisher:
             if not candidates:
                 break
             for doc in candidates:
+                has_cursor = True
+                raw_att = doc.get("auto_verify_attempts")
+                last_attempts = int(raw_att) if isinstance(raw_att, int) and not isinstance(raw_att, bool) else None
                 last_seen_id = doc["_id"]
                 checked += 1
                 ok, errors = self.verify_and_publish_one(doc)
