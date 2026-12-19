@@ -295,7 +295,7 @@ def detect_omitted_conditions(rules, source_text: str) -> list[str]:
         omitted.append("omitted_condition: Source text restricts gender missing from extracted rules")
     if "education" not in ctypes and re.search(r"\b(?:(?:passed|completed|minimum)\s+(?:10th|class\s*10|matric(?:ulation)?|12th|class\s*12|10\+2|diploma|iti|graduate|graduation|bachelor|post\s*graduate|postgraduate)|(?:graduate|postgraduate|12th\s*pass|10th\s*pass)\s+(?:degree\s+)?holders?)\b", sf):
         omitted.append("omitted_condition: Source text requires an educational qualification missing from extracted rules")
-    if re.search(r"\b(?:widows?|divorced|destitute|abandoned)\s+women\b", sf) and not any(k in combined_rule_text for k in ("marital", "widow", "divorced")):
+    if re.search(r"\b(?:widows?|divorced|destitute|abandoned\s+women)\b", sf) and not any(k in combined_rule_text for k in ("marital", "widow", "divorced")):
         omitted.append("omitted_condition: Source text specifies widow/marital condition missing from extracted rules")
     if re.search(r"\b(?:up\s+to|maximum|at\s+least|own(?:ing)?)\s+\d+(?:\.\d+)?\s*(?:hectares?|acres?)\b", sf) and not any(k in combined_rule_text for k in ("land", "hectare", "acre")):
         omitted.append("omitted_condition: Source text specifies a landholding threshold missing from extracted rules")
