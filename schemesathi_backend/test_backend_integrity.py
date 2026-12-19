@@ -1371,3 +1371,135 @@ def test_fair_autopublish_queue_505_users_task_queue_webhook_retries_and_worker_
         db.drop_collection(snap_col.name)
         db.drop_collection(notif_col.name)
         db.drop_collection(tasks_col.name)
+
+
+def test_autopublish_compound_pagination_no_skip_and_exact_education_omitted_checks():
+    from database import db
+    from auto_publisher import AutoRulePublisher
+
+    # 1. Strict education tier matching: Graduate must NOT match 'school' quote!
+    grad_crit = ee.Criterion(
+        rule_id="edu_grad",
+        condition_type=ee.ConditionType.EDUCATION,
+        field_name="education_course",
+        description="Must be a graduate",
+        allowed_values=["Graduate"],
+    )
+    assert evidence.verify_rule_against_passage(grad_crit, "Open to school students in state.")[0] is False
+    assert evidence.verify_rule_against_passage(grad_crit, "Applicants holding a Graduate / Bachelor degree are eligible.")[0] is True
+
+    # 2. Expanded omitted-condition detection rejects omitted education, widow status, landholding, marks
+    base_rules = ee.StructuredSchemeRules(
+        scheme_key="omit_ext",
+        root_group=ee.ConditionGroup(
+            conditions=[
+                ee.Criterion(rule_id="st", condition_type=ee.ConditionType.STATE, field_name="state", description="Goa", allowed_values=["Goa"]),
+            ]
+        ),
+    )
+    omitted_edu = evidence.detect_omitted_conditions(base_rules, "Residents of Goa who completed 12th pass with minimum 60% marks.")
+    assert any("educational qualification" in m for m in omitted_edu)
+    assert any("marks/attendance" in m for m in omitted_edu)
+    assert any("widow/marital" in m for m in evidence.detect_omitted_conditions(base_rules, "Goa support for widow women."))
+    assert any("landholding" in m for m in evidence.detect_omitted_conditions(base_rules, "Farmers owning up to 2 hectares."))
+
+    # 3. Compound (attempts, _id) keyset pagination visits EVERY due document with batch_size=1 even when attempts=1 has a SMALLER _id!
+    col = db["test_kp_" + uuid4().hex[:8]]
+    try:
+        good_url = "https://goa.gov.in/kp-scheme"
+        good_txt = "Permanent residents of Goa aged between 18 and 30 years are eligible. Documents: Aadhaar Card."
+        rules = ee.StructuredRuleExtractor.extract_from_scheme(
+            "kp_s", "KP Scheme", "Goa", "Residents aged 18 to 30 years.", "Aadhaar Card", source_url=good_url, use_local_llm=False
+        )
+        # Insert attempts=1 FIRST (smaller _id), then attempts=None (legacy), then attempts=0 LAST (larger _id)
+        for sk, att in [("kp_att1_small_id", 1), ("kp_att_none_mid_id", None), ("kp_att0_large_id", 0)]:
+            r_copy = rules.model_copy(update={"scheme_key": sk})
+            doc = {
+                "scheme_key": sk,
+                "name": f"KP {sk}",
+                "state": "Goa",
+                "is_active": True,
+                "published": False,
+                "approval_status": "pending_review",
+                "source_url": good_url,
+                "content_hash": f"h_{sk}",
+                "revision": 0,
+                "data": {"title": f"KP {sk}", "official_link": good_url},
+                "structured_rules": r_copy.model_dump(mode="json"),
+            }
+            if att is not None:
+                doc["auto_verify_attempts"] = att
+            col.insert_one(doc)
+
+        pub = AutoRulePublisher(col, source_fetcher=lambda u: {None: good_txt} if u == good_url else {})
+        # Force 1-doc-per-page keyset loop -> MUST visit all 3 docs without skipping smaller _id when attempts increments!
+        res = pub.run_batch(limit=0, batch_size=1)
+        assert res["checked"] == 3
+        assert res["auto_published"] == 3
+        assert set(res["published_keys"]) == {"kp_att_none_mid_id", "kp_att0_large_id", "kp_att1_small_id"}
+    finally:
+        db.drop_collection(col.name)
+
+
+def test_atomic_task_claim_concurrent_workers_and_stale_profile_overwrite_guard():
+    from database import db
+    from eligibility_matcher import BackgroundEligibilityMatcher, BackgroundTaskQueue
+
+    col = db["test_conc_s_" + uuid4().hex[:8]]
+    prof_col = db["test_conc_p_" + uuid4().hex[:8]]
+    snap_col = db["test_conc_sn_" + uuid4().hex[:8]]
+    notif_col = db["test_conc_n_" + uuid4().hex[:8]]
+    tasks_col = db["test_conc_t_" + uuid4().hex[:8]]
+
+    try:
+        t_old = datetime.now(timezone.utc) - timedelta(minutes=10)
+        t_new = datetime.now(timezone.utc)
+        prof_col.insert_one({
+            "clerk_user_id": "conc_user",
+            "state": "Goa",
+            "dob": "1995-01-01",
+            "documents": ["Aadhaar Card"],
+            "updated_at": t_new,
+        })
+
+        matcher = BackgroundEligibilityMatcher(
+            schemes_col=col, profiles_col=prof_col, snapshots_col=snap_col, notifications_col=notif_col
+        )
+        # 1. Newer snapshot MUST NOT be overwritten by older profile_updated_at evaluation!
+        matcher.evaluate_profile_snapshot({"clerk_user_id": "conc_user", "state": "Goa", "updated_at": t_new, "full_name": "New Name"})
+        matcher.evaluate_profile_snapshot({"clerk_user_id": "conc_user", "state": "Goa", "updated_at": t_old, "full_name": "Stale Name"})
+        stored_snap = snap_col.find_one({"clerk_user_id": "conc_user"})
+        assert stored_snap["citizen"]["full_name"] == "New Name"
+
+        # 2. Atomic claiming: two concurrent workers race for 1 job -> ONLY ONE gets it!
+        q_a = BackgroundTaskQueue(tasks_col, worker_id="worker-A")
+        q_b = BackgroundTaskQueue(tasks_col, worker_id="worker-B")
+        q_a.enqueue_user_recompute("conc_user")
+        claimed_a = q_a.claim_next()
+        claimed_b = q_b.claim_next()
+        assert claimed_a is not None and claimed_a["claimed_by"] == "worker-A"
+        assert claimed_b is None
+
+        # 3. Mid-flight profile update bumps task_revision -> finishing worker-A must NOT mark newer pending task done!
+        q_a.enqueue_user_recompute("conc_user")
+        # Simulate worker-A trying conditional completion with old revision=1
+        old_done = tasks_col.update_one(
+            {"_id": claimed_a["_id"], "status": "processing", "task_revision": claimed_a["task_revision"]},
+            {"$set": {"status": "done"}},
+        )
+        assert old_done.matched_count == 0
+        latest_job = tasks_col.find_one({"task_key": "recompute_user:conc_user"})
+        assert latest_job["status"] == "pending" and latest_job["task_revision"] == 2
+
+        # 4. Expired lease recovery: claim and backdate lease_until -> another worker reclaims!
+        claimed_2 = q_a.claim_next(lease_seconds=300)
+        assert claimed_2 is not None
+        tasks_col.update_one({"_id": claimed_2["_id"]}, {"$set": {"lease_until": datetime.now(timezone.utc) - timedelta(seconds=5)}})
+        reclaimed = q_b.claim_next()
+        assert reclaimed is not None and reclaimed["claimed_by"] == "worker-B"
+    finally:
+        db.drop_collection(col.name)
+        db.drop_collection(prof_col.name)
+        db.drop_collection(snap_col.name)
+        db.drop_collection(notif_col.name)
+        db.drop_collection(tasks_col.name)
