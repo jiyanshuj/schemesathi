@@ -153,7 +153,7 @@ class ScrapeError(Exception):
 @dataclass(frozen=True)
 class UpdaterConfig:
     mongo_uri: str = ""
-    mongo_db: str = "schemesathi"
+    mongo_db: str = "SchemeSathi"
     schemes_collection: str = "schemes"
     mongo_timeout_ms: int = 10000
     redis_enabled: bool = True
@@ -536,16 +536,18 @@ class SchemeUpdater:
             logger.warning("redis package not installed; cache refresh will be skipped (pip install redis)")
             return None
         try:
-            return redis.Redis.from_url(
+            client = redis.Redis.from_url(
                 self.cfg.redis_url,
                 decode_responses=False,  # values may be compressed bytes
-                socket_timeout=30,
-                socket_connect_timeout=10,
-                retry_on_timeout=True,
+                socket_timeout=5,
+                socket_connect_timeout=3,
+                retry_on_timeout=False,
                 health_check_interval=30,
             )
+            client.ping()
+            return client
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not create Redis client (%s); cache refresh will be skipped", exc)
+            logger.warning("Redis unreachable (%s); cache refresh will be skipped", exc)
             return None
 
     def _ensure_indexes(self) -> None:
@@ -1029,7 +1031,7 @@ class SchemeUpdater:
             disp = dispatcher or NotificationDispatcher(notifications_col=notif_col)
             matcher = BackgroundEligibilityMatcher(
                 schemes_col=self.collection,
-                profiles_col=db_handle[env_str("PROFILES_COLLECTION", "user_profiles")],
+                profiles_col=db_handle[env_str("PROFILES_COLLECTION", "citizen_profiles")],
                 snapshots_col=db_handle[env_str("SNAPSHOTS_COLLECTION", "eligibility_snapshots")],
                 notifications_col=notif_col,
                 dispatcher=disp,
@@ -1041,9 +1043,16 @@ class SchemeUpdater:
 
             if recalculate_users:
                 impacted_states: Set[str] = set()
-                if auto_pub_stats.get("auto_published") or summary.changed or summary.new:
+                if summary.changed or summary.new:
                     for row in self.collection.find(
                         {"published": True, "is_active": {"$ne": False}},
+                        {"state": 1},
+                    ):
+                        if row.get("state"):
+                            impacted_states.add(row["state"])
+                elif auto_pub_stats.get("published_keys"):
+                    for row in self.collection.find(
+                        {"scheme_key": {"$in": auto_pub_stats["published_keys"]}},
                         {"state": 1},
                     ):
                         if row.get("state"):
@@ -1571,7 +1580,7 @@ def main() -> int:
                     disp = NotificationDispatcher(notifications_col=notif_c)
                     matcher = BackgroundEligibilityMatcher(
                         schemes_col=db_h[UpdaterConfig.from_env().schemes_collection],
-                        profiles_col=db_h[env_str("PROFILES_COLLECTION", "user_profiles")],
+                        profiles_col=db_h[env_str("PROFILES_COLLECTION", "citizen_profiles")],
                         snapshots_col=db_h[env_str("SNAPSHOTS_COLLECTION", "eligibility_snapshots")],
                         notifications_col=notif_c,
                         dispatcher=disp,

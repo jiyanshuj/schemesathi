@@ -357,6 +357,12 @@ class BackgroundEligibilityMatcher:
         }
 
         prof_updated_at = saved_profile.get("updated_at")
+        if isinstance(prof_updated_at, str):
+            try:
+                prof_updated_at = datetime.fromisoformat(prof_updated_at.replace("Z", "+00:00"))
+            except ValueError:
+                prof_updated_at = None
+        snapshot["profile_updated_at"] = prof_updated_at
         snap_filter: Dict[str, Any] = {"clerk_user_id": uid}
         if prof_updated_at is not None:
             snap_filter["$or"] = [
@@ -515,7 +521,7 @@ class BackgroundTaskQueue:
                 }
                 if claimed_rev is not None:
                     done_filter["task_revision"] = claimed_rev
-                self.tasks_col.update_one(
+                done_res = self.tasks_col.update_one(
                     done_filter,
                     {
                         "$set": {
@@ -526,7 +532,8 @@ class BackgroundTaskQueue:
                         }
                     },
                 )
-                succeeded += 1
+                if done_res.matched_count:
+                    succeeded += 1
             except Exception as exc:
                 failed += 1
                 attempts = int(job.get("attempts") or 0) + 1

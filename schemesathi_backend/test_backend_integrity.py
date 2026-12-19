@@ -1503,3 +1503,69 @@ def test_atomic_task_claim_concurrent_workers_and_stale_profile_overwrite_guard(
         db.drop_collection(snap_col.name)
         db.drop_collection(notif_col.name)
         db.drop_collection(tasks_col.name)
+
+
+def test_minor_worker_pipeline_and_directory_fixes():
+    from auto_publisher import AutoRulePublisher
+    from database import db
+    from eligibility_matcher import BackgroundEligibilityMatcher
+    from evidence import detect_omitted_conditions
+    from scheme_updater_worker import SchemeUpdater, UpdaterConfig
+
+    # 1. Directory URLs (e.g. myscheme.gov.in) must be skipped by _pick_source_urls, keeping direct .gov.in links.
+    col = db["test_fixes_s_" + uuid4().hex[:8]]
+    prof_col = db["test_fixes_p_" + uuid4().hex[:8]]
+    snap_col = db["test_fixes_sn_" + uuid4().hex[:8]]
+    notif_col = db["test_fixes_n_" + uuid4().hex[:8]]
+    try:
+        pub = AutoRulePublisher(col)
+        picked = pub._pick_source_urls({
+            "source_url": "https://www.myscheme.gov.in/schemes/abc",
+            "data": {"official_link": "https://scholarships.gov.in/scheme-x"},
+            "citations": [{"source_url": "https://www.myscheme.gov.in/search"}],
+        })
+        assert picked == ["https://scholarships.gov.in/scheme-x"]
+
+        # 2. Standalone plural 'widows' / 'divorced' omitted condition must be flagged.
+        base_rules = ee.StructuredSchemeRules(
+            scheme_key="omit_widow",
+            root_group=ee.ConditionGroup(
+                conditions=[
+                    ee.Criterion(rule_id="st", condition_type=ee.ConditionType.STATE, field_name="state", description="Goa", allowed_values=["Goa"]),
+                ]
+            ),
+        )
+        omissions = detect_omitted_conditions(
+            base_rules,
+            "Pension benefit for widows and divorced women aged 18 to 60 years.",
+        )
+        assert any("marital" in o for o in omissions), omissions
+
+        # 3. ISO string updated_at in saved citizen profile must parse cleanly for $lte snapshot guard.
+        iso_new = datetime.now(timezone.utc).isoformat()
+        iso_old = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        matcher = BackgroundEligibilityMatcher(
+            schemes_col=col, profiles_col=prof_col, snapshots_col=snap_col, notifications_col=notif_col
+        )
+        matcher.evaluate_profile_snapshot({"clerk_user_id": "iso_u", "state": "Goa", "updated_at": iso_new, "full_name": "Fresh"})
+        matcher.evaluate_profile_snapshot({"clerk_user_id": "iso_u", "state": "Goa", "updated_at": iso_old, "full_name": "Stale"})
+        assert snap_col.find_one({"clerk_user_id": "iso_u"})["citizen"]["full_name"] == "Fresh"
+
+        # 4. Default worker config aligns with Atlas SchemeSathi / citizen_profiles and fail-fast dead Redis DNS.
+        cfg = UpdaterConfig()
+        assert cfg.mongo_db == "SchemeSathi"
+        bad_cfg = UpdaterConfig(
+            mongo_uri=os.environ["MONGO_URI"],
+            mongo_db=db.name,
+            schemes_collection=col.name,
+            redis_enabled=True,
+            redis_url="redis://nonexistent.invalid:6379/0",
+            states=("Goa",),
+        )
+        with SchemeUpdater(config=bad_cfg, scraper_func=lambda s: []) as up:
+            assert up._redis is None
+    finally:
+        db.drop_collection(col.name)
+        db.drop_collection(prof_col.name)
+        db.drop_collection(snap_col.name)
+        db.drop_collection(notif_col.name)
