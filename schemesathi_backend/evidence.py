@@ -218,8 +218,36 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
             return False, f"Community {criterion.allowed_values} absent from quotation"
 
     if ctype == "education" and criterion.allowed_values:
-        edu_syns = ("10th", "matric", "12th", "higher secondary", "senior secondary", "diploma", "iti", "graduate", "bachelor", "postgraduate", "master", "vedic", "school", "college", "course")
-        if not (any(v.casefold() in qf for v in criterion.allowed_values) or any(s in qf for s in edu_syns)):
+        # Strict tier-to-synonyms mapping: a Graduate requirement must NEVER match a 'school' quote.
+        tier_syns = (
+            (("10th", "class 10", "matric", "ssc"), ("10th", "matriculation", "matric", "ssc", "class 10", "secondary examination")),
+            (("12th", "class 12", "higher secondary", "senior secondary", "hsc", "intermediate"), ("12th", "10+2", "higher secondary", "senior secondary", "hsc", "intermediate", "class 12")),
+            (("diploma", "iti", "polytechnic"), ("diploma", "iti", "polytechnic")),
+            (("postgraduate", "post graduate", "master"), ("postgraduate", "post graduate", "post-graduate", "master", "m.a", "m.sc", "m.com", "m.tech")),
+            (("graduate", "bachelor", "undergraduate", "degree"), ("graduate", "graduation", "bachelor", "undergraduate", "b.a", "b.sc", "b.com", "b.tech", "degree")),
+            (("vedic", "veda"), ("vedic", "veda", "pathasala")),
+        )
+        matched_edu = False
+        for v in criterion.allowed_values:
+            vf = v.casefold().strip()
+            if vf in qf:
+                matched_edu = True
+                break
+            matched_tier = False
+            for keys, syns in tier_syns:
+                if any(k in vf for k in keys):
+                    matched_tier = True
+                    if any(re.search(r"\b" + re.escape(s) + r"\b", qf) for s in syns):
+                        matched_edu = True
+                    break
+            if matched_edu:
+                break
+            if not matched_tier:
+                words = [w for w in re.findall(r"[a-z0-9]{3,}", vf) if w not in {"pass", "course", "study", "full", "time"}]
+                if words and all(w in qf for w in words):
+                    matched_edu = True
+                    break
+        if not matched_edu:
             return False, f"Education requirement {criterion.allowed_values} absent from quotation"
 
     if ctype == "date":
@@ -240,25 +268,39 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
 
 
 def detect_omitted_conditions(rules, source_text: str) -> list[str]:
-    """Detect important official source constraints missing from extracted rules."""
+    """Detect mandatory conditions or exceptions in official text missing from extracted rules."""
     sf = " ".join((source_text or "").split()).casefold()
     if not sf:
         return []
     all_c = list(criteria(rules.root_group))
     ctypes = {c.condition_type.value for c in all_c}
     fields = {c.field_name for c in all_c}
+    combined_rule_text = " ".join(
+        f"{c.field_name} {c.description} {' '.join(str(v) for v in (c.allowed_values or []))} {' '.join(str(v) for v in (c.excluded_values or []))}".casefold()
+        for c in all_c
+    )
     omitted: list[str] = []
 
-    if "age" not in ctypes and re.search(r"\b(?:aged?\s*(?:between|above|below|under|up\s*to|\d{1,2}\s*(?:to|-)\s*\d{1,2})|minimum\s+age|maximum\s+age)\b", sf):
+    if "age" not in ctypes and re.search(r"\b(?:aged?\s*(?:between|above|below|under|up\s*to|\d{1,2}\s*(?:to|-)\s*\d{1,2})|minimum\s+age|maximum\s+age|years?\s+(?:of\s+age|or\s+(?:above|older)))\b", sf):
         omitted.append("omitted_condition: Source text states an age limit missing from extracted rules")
-    if "income" not in ctypes and re.search(r"\b(?:annual\s*(?:family\s*)?income|income\s*(?:limit|ceiling|not\s*exceed|below|up\s*to))\b", sf):
+    if "income" not in ctypes and re.search(r"\b(?:annual\s*(?:family\s*)?income|income\s*(?:limit|ceiling|not\s*exceed|below|up\s*to)|income\s+less\s+than)\b", sf):
         omitted.append("omitted_condition: Source text states an income limit missing from extracted rules")
-    if "disability" not in ctypes and re.search(r"\b(?:minimum\s+\d{2}\s*%\s*disab|divyang|benchmark\s+disabilit)\b", sf):
-        omitted.append("omitted_condition: Source text states a disability threshold missing from extracted rules")
-    if not any(c.excluded_values for c in all_c) and re.search(r"\b(?:income[-\s]*tax\s*pay(?:er|ee)|government\s+employees?\s+(?:are\s+)?(?:not\s+eligible|excluded)|institutional\s+land\s*holders?\s+(?:are\s+)?excluded)\b", sf):
+    if "disability" not in ctypes and re.search(r"\b(?:minimum\s+\d{2}\s*%\s*disab|divyang|benchmark\s+disabilit|\bpwd\s+(?:certificate|status)\b)\b", sf):
+        omitted.append("omitted_condition: Source text states a disability condition missing from extracted rules")
+    if not any(c.excluded_values for c in all_c) and re.search(r"\b(?:income[-\s]*tax\s*pay(?:er|ee)|government\s+employees?\s+(?:are\s+)?(?:not\s+eligible|excluded)|institutional\s+land\s*holders?\s+(?:are\s+)?excluded|not\s+(?:be\s+)?eligible\s+if)\b", sf):
         omitted.append("omitted_condition: Source text states an exclusion rule missing from extracted rules")
-    if "category" not in ctypes and "social_category" not in fields and re.search(r"\b(?:exclusively\s+for\s+(?:sc|st|obc|scheduled\s+caste|scheduled\s+tribe))\b", sf):
+    if "category" not in ctypes and "social_category" not in fields and re.search(r"\b(?:(?:exclusively|only|meant)\s+for\s+(?:sc|st|obc|ews|scheduled\s+caste|scheduled\s+tribe)|(?:sc|st|obc)\s+(?:category\s+)?(?:students?|applicants?|candidates?)\s+only)\b", sf):
         omitted.append("omitted_condition: Source text restricts social category missing from extracted rules")
+    if "gender" not in ctypes and re.search(r"\b(?:(?:exclusively|only)\s+for\s+(?:women|woman|female|girl|girls)|female\s+(?:applicants?|students?|candidates?)\s+only)\b", sf):
+        omitted.append("omitted_condition: Source text restricts gender missing from extracted rules")
+    if "education" not in ctypes and re.search(r"\b(?:(?:passed|completed|minimum)\s+(?:10th|class\s*10|matric(?:ulation)?|12th|class\s*12|10\+2|diploma|iti|graduate|graduation|bachelor|post\s*graduate|postgraduate)|(?:graduate|postgraduate|12th\s*pass|10th\s*pass)\s+(?:degree\s+)?holders?)\b", sf):
+        omitted.append("omitted_condition: Source text requires an educational qualification missing from extracted rules")
+    if re.search(r"\b(?:widows?|divorced|destitute|abandoned)\s+women\b", sf) and not any(k in combined_rule_text for k in ("marital", "widow", "divorced")):
+        omitted.append("omitted_condition: Source text specifies widow/marital condition missing from extracted rules")
+    if re.search(r"\b(?:up\s+to|maximum|at\s+least|own(?:ing)?)\s+\d+(?:\.\d+)?\s*(?:hectares?|acres?)\b", sf) and not any(k in combined_rule_text for k in ("land", "hectare", "acre")):
+        omitted.append("omitted_condition: Source text specifies a landholding threshold missing from extracted rules")
+    if re.search(r"\b(?:minimum|at\s+least)\s+\d{2,3}\s*%\s*(?:marks|aggregate|attendance|score)\b", sf) and not any(k in combined_rule_text for k in ("marks", "attendance", "score", "aggregate")):
+        omitted.append("omitted_condition: Source text specifies a minimum marks/attendance requirement missing from extracted rules")
     return omitted
 
 

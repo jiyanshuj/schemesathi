@@ -11,7 +11,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
-from pymongo import ASCENDING, UpdateOne
+from pymongo import ASCENDING, ReturnDocument, UpdateOne
+from pymongo.errors import DuplicateKeyError
 
 import eligibility_engine as ee
 import evidence
@@ -355,11 +356,19 @@ class BackgroundEligibilityMatcher:
             "computed_at": now,
         }
 
-        self.snapshots_col.update_one(
-            {"clerk_user_id": uid},
-            {"$set": snapshot},
-            upsert=True,
-        )
+        prof_updated_at = saved_profile.get("updated_at")
+        snap_filter: Dict[str, Any] = {"clerk_user_id": uid}
+        if prof_updated_at is not None:
+            snap_filter["$or"] = [
+                {"profile_updated_at": None},
+                {"profile_updated_at": {"$exists": False}},
+                {"profile_updated_at": {"$lte": prof_updated_at}},
+            ]
+        try:
+            self.snapshots_col.update_one(snap_filter, {"$set": snapshot}, upsert=True)
+        except DuplicateKeyError:
+            # A newer snapshot was written concurrently; ignore the stale write safely.
+            pass
 
         newly_created: List[Dict[str, Any]] = []
         if pending_alerts:
@@ -426,10 +435,11 @@ class BackgroundEligibilityMatcher:
 
 
 class BackgroundTaskQueue:
-    """Durable MongoDB task queue for decoupled profile match recomputation with retries."""
+    """Durable MongoDB task queue with atomic find_one_and_update leasing and revision checks."""
 
-    def __init__(self, tasks_col: Any) -> None:
+    def __init__(self, tasks_col: Any, worker_id: Optional[str] = None) -> None:
         self.tasks_col = tasks_col
+        self.worker_id = worker_id or f"worker-{os.getpid()}"
         try:
             self.tasks_col.create_index([("task_key", ASCENDING)], unique=True, name="uniq_bg_task_key")
             self.tasks_col.create_index([("status", ASCENDING), ("next_run_at", ASCENDING)], name="bg_task_due")
@@ -446,58 +456,97 @@ class BackgroundTaskQueue:
                     "clerk_user_id": clerk_user_id,
                     "status": "pending",
                     "next_run_at": now,
+                    "lease_until": None,
+                    "claimed_by": None,
                     "updated_at": now,
                 },
+                "$inc": {"task_revision": 1},
                 "$setOnInsert": {"attempts": 0, "created_at": now},
             },
             upsert=True,
         )
 
-    def process_pending(self, matcher: BackgroundEligibilityMatcher, batch_size: int = 100, max_attempts: int = 5) -> Dict[str, int]:
+    def claim_next(self, lease_seconds: int = 300) -> Optional[Dict[str, Any]]:
+        """Atomically claim one due pending or expired-lease task for exclusive processing."""
         now = datetime.now(timezone.utc)
+        return self.tasks_col.find_one_and_update(
+            {
+                "$or": [
+                    {"status": "pending", "next_run_at": None},
+                    {"status": "pending", "next_run_at": {"$lte": now}},
+                    {"status": "processing", "lease_until": {"$lte": now}},
+                ]
+            },
+            {
+                "$set": {
+                    "status": "processing",
+                    "claimed_by": self.worker_id,
+                    "claimed_at": now,
+                    "lease_until": now + timedelta(seconds=lease_seconds),
+                    "updated_at": now,
+                }
+            },
+            sort=[("next_run_at", ASCENDING), ("_id", ASCENDING)],
+            return_document=ReturnDocument.AFTER,
+        )
+
+    def process_pending(
+        self,
+        matcher: BackgroundEligibilityMatcher,
+        batch_size: int = 100,
+        max_attempts: int = 5,
+    ) -> Dict[str, int]:
         processed = succeeded = failed = 0
-        while True:
-            due = list(
-                self.tasks_col.find(
+        while processed < batch_size:
+            job = self.claim_next()
+            if not job:
+                break
+            processed += 1
+            claimed_rev = job.get("task_revision")
+            uid = job.get("clerk_user_id")
+            try:
+                prof = matcher.profiles_col.find_one({"clerk_user_id": uid}) if uid else None
+                if prof:
+                    matcher.evaluate_profile_snapshot(prof)
+                done_filter: Dict[str, Any] = {
+                    "_id": job["_id"],
+                    "status": "processing",
+                    "claimed_by": self.worker_id,
+                }
+                if claimed_rev is not None:
+                    done_filter["task_revision"] = claimed_rev
+                self.tasks_col.update_one(
+                    done_filter,
                     {
-                        "status": "pending",
-                        "$or": [{"next_run_at": None}, {"next_run_at": {"$lte": now}}],
-                    }
+                        "$set": {
+                            "status": "done",
+                            "completed_at": datetime.now(timezone.utc),
+                            "lease_until": None,
+                            "last_error": None,
+                        }
+                    },
                 )
-                .sort([("next_run_at", ASCENDING), ("_id", ASCENDING)])
-                .limit(batch_size)
-            )
-            if not due:
-                break
-            for job in due:
-                processed += 1
-                uid = job.get("clerk_user_id")
-                try:
-                    prof = matcher.profiles_col.find_one({"clerk_user_id": uid}) if uid else None
-                    if prof:
-                        matcher.evaluate_profile_snapshot(prof)
-                    self.tasks_col.update_one(
-                        {"_id": job["_id"]},
-                        {"$set": {"status": "done", "completed_at": datetime.now(timezone.utc), "last_error": None}},
-                    )
-                    succeeded += 1
-                except Exception as exc:
-                    failed += 1
-                    attempts = int(job.get("attempts") or 0) + 1
-                    exhausted = attempts >= max_attempts
-                    backoff = min(3600, 30 * (2 ** (attempts - 1)))
-                    self.tasks_col.update_one(
-                        {"_id": job["_id"]},
-                        {
-                            "$set": {
-                                "status": "failed" if exhausted else "pending",
-                                "attempts": attempts,
-                                "next_run_at": None if exhausted else (datetime.now(timezone.utc) + timedelta(seconds=backoff)),
-                                "last_error": f"{type(exc).__name__}: {exc}"[:200],
-                                "updated_at": datetime.now(timezone.utc),
-                            }
-                        },
-                    )
-            if len(due) < batch_size:
-                break
+                succeeded += 1
+            except Exception as exc:
+                failed += 1
+                attempts = int(job.get("attempts") or 0) + 1
+                exhausted = attempts >= max_attempts
+                backoff = min(3600, 30 * (2 ** (attempts - 1)))
+                fail_filter: Dict[str, Any] = {"_id": job["_id"], "status": "processing"}
+                if claimed_rev is not None:
+                    fail_filter["task_revision"] = claimed_rev
+                self.tasks_col.update_one(
+                    fail_filter,
+                    {
+                        "$set": {
+                            "status": "failed" if exhausted else "pending",
+                            "attempts": attempts,
+                            "lease_until": None,
+                            "claimed_by": None,
+                            "next_run_at": None if exhausted else (datetime.now(timezone.utc) + timedelta(seconds=backoff)),
+                            "last_error": f"{type(exc).__name__}: {exc}"[:200],
+                            "updated_at": datetime.now(timezone.utc),
+                        }
+                    },
+                )
         return {"processed": processed, "succeeded": succeeded, "failed": failed}
