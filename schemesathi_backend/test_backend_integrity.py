@@ -1569,3 +1569,279 @@ def test_minor_worker_pipeline_and_directory_fixes():
         db.drop_collection(prof_col.name)
         db.drop_collection(snap_col.name)
         db.drop_collection(notif_col.name)
+
+
+def test_task_lease_ownership_and_stale_notification_suppression():
+    from database import db
+    from eligibility_matcher import BackgroundEligibilityMatcher, BackgroundTaskQueue
+
+    col = db["test_own_s_" + uuid4().hex[:8]]
+    prof_col = db["test_own_p_" + uuid4().hex[:8]]
+    snap_col = db["test_own_sn_" + uuid4().hex[:8]]
+    notif_col = db["test_own_n_" + uuid4().hex[:8]]
+    tasks_col = db["test_own_t_" + uuid4().hex[:8]]
+    try:
+        # 1. Lease identity protects BOTH done and fail paths even if same worker_id reclaims after expiry.
+        q_a = BackgroundTaskQueue(tasks_col, worker_id="same-worker")
+        q_b = BackgroundTaskQueue(tasks_col, worker_id="same-worker")
+        q_a.enqueue_user_recompute("lease_u")
+        job_a = q_a.claim_next(lease_seconds=10)
+        assert job_a and job_a.get("lease_id")
+        # Expire A's lease and let B reclaim with a fresh lease_id
+        tasks_col.update_one({"_id": job_a["_id"]}, {"$set": {"lease_until": datetime.now(timezone.utc) - timedelta(seconds=5)}})
+        job_b = q_b.claim_next(lease_seconds=300)
+        assert job_b and job_b["lease_id"] != job_a["lease_id"]
+
+        # Stale worker A attempts done AND fail updates using its old lease_id -> both MUST match 0!
+        old_filter = q_a._ownership_filter(job_a["_id"], job_a["task_revision"], job_a["lease_id"])
+        assert tasks_col.update_one(old_filter, {"$set": {"status": "done"}}).matched_count == 0
+        assert tasks_col.update_one(old_filter, {"$set": {"status": "failed", "attempts": 99}}).matched_count == 0
+        cur = tasks_col.find_one({"_id": job_a["_id"]})
+        assert cur["status"] == "processing" and cur["lease_id"] == job_b["lease_id"] and int(cur.get("attempts") or 0) == 0
+
+        # 2. Seed one approved scheme eligible for Goa resident aged 25 so notifications WOULD fire if allowed.
+        good_url = "https://goa.gov.in/youth-grant"
+        quote = "Permanent residents of Goa aged between 18 and 35 years are eligible."
+        now = datetime.now(timezone.utc)
+        rules = ee.StructuredSchemeRules(
+            scheme_key="goa_youth_test",
+            rule_version=1,
+            approval_status=ee.ApprovalStatus.APPROVED,
+            source_url=good_url,
+            root_group=ee.ConditionGroup(
+                conditions=[
+                    ee.Criterion(rule_id="st", condition_type=ee.ConditionType.STATE, field_name="state", description="Goa", allowed_values=["Goa"]),
+                    ee.Criterion(rule_id="age", condition_type=ee.ConditionType.AGE, field_name="age", description="18 to 35", min_value=18, max_value=35),
+                ]
+            ),
+        )
+        col.insert_one({
+            "scheme_key": "goa_youth_test",
+            "name": "Goa Youth Grant",
+            "state": "Goa",
+            "is_active": True,
+            "published": True,
+            "approval_status": "approved",
+            "content_hash": "h1",
+            "revision": 1,
+            "data": {"title": "Goa Youth Grant", "official_link": good_url},
+            "structured_rules": rules.model_dump(mode="json"),
+            "citations": [{
+                "scheme_key": "goa_youth_test",
+                "state": "Goa",
+                "rule_version": 1,
+                "content_hash": "h1",
+                "url": good_url,
+                "title": "Goa Youth Grant",
+                "authority": "goa.gov.in",
+                "reference": "R1",
+                "section": "Eligibility",
+                "quote": quote,
+                "valid_until": "2030-01-01",
+                "rule_ids": ["st", "age"],
+                "documents": [],
+                "page_hash": "ph1",
+                "retrieved_at": now.isoformat(),
+            }],
+        })
+
+        t_old = now - timedelta(minutes=10)
+        t_new = now
+        prof_col.insert_one({
+            "clerk_user_id": "stale_notif_u",
+            "state": "Goa",
+            "dob": "2000-01-01",
+            "reminders_enabled": True,
+            "sensitive_consent": True,
+            "updated_at": t_new,
+        })
+        matcher = BackgroundEligibilityMatcher(
+            schemes_col=col, profiles_col=prof_col, snapshots_col=snap_col, notifications_col=notif_col
+        )
+        # First store newer snapshot WITHOUT reminders (so stale alert test checks clean rejection)
+        snap_col.insert_one({
+            "clerk_user_id": "stale_notif_u",
+            "eligible_keys": [],
+            "profile_updated_at": t_new,
+        })
+        # Stale evaluation with t_old MUST be rejected AND emit 0 notifications!
+        out_stale = matcher.evaluate_profile_snapshot({
+            "clerk_user_id": "stale_notif_u",
+            "state": "Goa",
+            "dob": "2000-01-01",
+            "reminders_enabled": True,
+            "sensitive_consent": True,
+            "updated_at": t_old,
+        })
+        assert out_stale["snapshot_accepted"] is False
+        assert out_stale["notifications_created"] == 0
+        assert notif_col.count_documents({"clerk_user_id": "stale_notif_u"}) == 0
+
+        # Consent withdrawn in live profile mid-flight -> snapshot saved, but 0 notifications emitted!
+        prof_col.update_one({"clerk_user_id": "stale_notif_u"}, {"$set": {"sensitive_consent": False}})
+        out_consent = matcher.evaluate_profile_snapshot({
+            "clerk_user_id": "stale_notif_u",
+            "state": "Goa",
+            "dob": "2000-01-01",
+            "reminders_enabled": True,
+            "sensitive_consent": True,
+            "updated_at": t_new,
+        })
+        assert out_consent["snapshot_accepted"] is True
+        assert out_consent["notifications_created"] == 0
+
+        # Current, consented, reminders enabled -> notification IS created cleanly and deduped!
+        prof_col.update_one({"clerk_user_id": "stale_notif_u"}, {"$set": {"sensitive_consent": True}})
+        snap_col.update_one({"clerk_user_id": "stale_notif_u"}, {"$set": {"eligible_keys": []}})
+        out_ok = matcher.evaluate_profile_snapshot({
+            "clerk_user_id": "stale_notif_u",
+            "state": "Goa",
+            "dob": "2000-01-01",
+            "reminders_enabled": True,
+            "sensitive_consent": True,
+            "updated_at": t_new,
+        })
+        assert out_ok["snapshot_accepted"] is True
+        assert out_ok["notifications_created"] == 1
+        assert notif_col.count_documents({"clerk_user_id": "stale_notif_u", "category": "newly_eligible"}) == 1
+    finally:
+        db.drop_collection(col.name)
+        db.drop_collection(prof_col.name)
+        db.drop_collection(snap_col.name)
+        db.drop_collection(notif_col.name)
+        db.drop_collection(tasks_col.name)
+
+
+def test_strict_education_tiers_multiple_exclusions_reprocess_guard_and_dir_discovery():
+    from auto_publisher import AutoRulePublisher
+    from database import db
+    import scheme_updater_worker as suw
+
+    engine = ee.EligibilityEngine()
+    # 1. Exact Graduate MUST reject Postgraduate and Undergraduate!
+    grad_exact = ee.StructuredSchemeRules(
+        scheme_key="edu_exact",
+        approval_status=ee.ApprovalStatus.APPROVED,
+        root_group=ee.ConditionGroup(
+            conditions=[
+                ee.Criterion(rule_id="e", condition_type=ee.ConditionType.EDUCATION, field_name="education_course", description="Graduate degree holder", allowed_values=["Graduate"]),
+            ]
+        ),
+    )
+    assert engine.evaluate(grad_exact, ee.CitizenProfile(education_course="Graduate")).status == ee.EvaluationStatus.ELIGIBLE
+    assert engine.evaluate(grad_exact, ee.CitizenProfile(education_course="Postgraduate")).status == ee.EvaluationStatus.INELIGIBLE
+    assert engine.evaluate(grad_exact, ee.CitizenProfile(education_course="Undergraduate")).status == ee.EvaluationStatus.INELIGIBLE
+    assert engine.evaluate(grad_exact, ee.CitizenProfile(education_course="Pursuing Graduate")).status == ee.EvaluationStatus.INELIGIBLE
+
+    # Minimum Graduate accepts completed Postgraduate, rejects Undergraduate!
+    grad_min = ee.StructuredSchemeRules(
+        scheme_key="edu_min",
+        approval_status=ee.ApprovalStatus.APPROVED,
+        root_group=ee.ConditionGroup(
+            conditions=[
+                ee.Criterion(rule_id="e", condition_type=ee.ConditionType.EDUCATION, field_name="education_course", description="Minimum Graduate qualification", allowed_values=["Graduate"]),
+            ]
+        ),
+    )
+    assert engine.evaluate(grad_min, ee.CitizenProfile(education_course="Postgraduate")).status == ee.EvaluationStatus.ELIGIBLE
+    assert engine.evaluate(grad_min, ee.CitizenProfile(education_course="Undergraduate")).status == ee.EvaluationStatus.INELIGIBLE
+
+    # evidence.verify_rule_against_passage MUST NOT treat 'postgraduate' or 'undergraduate' as 'Graduate'
+    crit_grad = grad_exact.root_group.conditions[0]
+    ok_pg, _ = evidence.verify_rule_against_passage(crit_grad, "Only postgraduate degree holders may apply.")
+    ok_ug, _ = evidence.verify_rule_against_passage(crit_grad, "Open to undergraduate students.")
+    ok_gr, _ = evidence.verify_rule_against_passage(crit_grad, "Applicants must be a graduate degree holder.")
+    assert not ok_pg and not ok_ug and ok_gr
+
+    # 2. Multiple exclusions & missing upper age bound caught individually
+    partial_rules = ee.StructuredSchemeRules(
+        scheme_key="multi_excl",
+        root_group=ee.ConditionGroup(
+            conditions=[
+                ee.Criterion(rule_id="age_only_min", condition_type=ee.ConditionType.AGE, field_name="age", description="Minimum 18", min_value=18),
+                ee.Criterion(rule_id="excl_tax", condition_type=ee.ConditionType.CUSTOM, field_name="income_tax_payer", description="Not income tax payer", excluded_values=["yes"]),
+            ]
+        ),
+    )
+    omitted = evidence.detect_omitted_conditions(
+        partial_rules,
+        "Applicants aged between 18 and 60 years in rural areas only. Income tax payers and government employees are excluded. BPL card required.",
+    )
+    assert any("miss a bound" in m for m in omitted), omitted
+    assert any("government_employee" in m for m in omitted), omitted
+    assert any("rural/urban" in m for m in omitted), omitted
+    assert any("BPL" in m for m in omitted), omitted
+
+    # LLM completeness hook catches uncaptured condition
+    omitted_llm = evidence.detect_omitted_conditions(
+        partial_rules,
+        "Residents aged 18 and above with bank account seeding.",
+        qa_fn=lambda _ctx, _q: "Must not hold another active scholarship.",
+    )
+    assert any("omitted_condition_llm" in m for m in omitted_llm), omitted_llm
+
+    # 3. Reprocessing optimistic concurrency guard: concurrent revision/approval change discards stale result
+    col = db["test_reproc_guard_" + uuid4().hex[:8]]
+    try:
+        doc = {
+            "scheme_key": "race_reproc",
+            "name": "Race Scheme",
+            "state": "Goa",
+            "is_active": True,
+            "published": False,
+            "approval_status": "needs_admin_review",
+            "revision": 1,
+            "content_hash": "hash_v1",
+            "data": {"title": "Race Scheme", "eligibility": "Goa residents aged 18 to 30"},
+        }
+        ins = col.insert_one(doc)
+        cfg = suw.UpdaterConfig(
+            mongo_uri=os.environ["MONGO_URI"], mongo_db=db.name, schemes_collection=col.name, redis_enabled=False, states=("Goa",)
+        )
+        orig_reprocess = ee.StructuredRuleExtractor.reprocess_scheme_doc
+        def _mutating_reprocess(*args, **kwargs):
+            # Simulate newer approval/revision arriving mid-reprocessing!
+            col.update_one({"_id": ins.inserted_id}, {"$set": {"revision": 2, "content_hash": "hash_v2", "approval_status": "approved", "published": True}})
+            return orig_reprocess(*args, **kwargs)
+        try:
+            ee.StructuredRuleExtractor.reprocess_scheme_doc = staticmethod(_mutating_reprocess)
+            with suw.SchemeUpdater(config=cfg, scraper_func=lambda s: []) as up:
+                stats = up.reprocess_incomplete_schemes(limit=5, fetch_official=False)
+        finally:
+            ee.StructuredRuleExtractor.reprocess_scheme_doc = orig_reprocess
+        assert stats["skipped_stale"] == 1
+        fresh = col.find_one({"_id": ins.inserted_id})
+        assert fresh["revision"] == 2 and fresh["approval_status"] == "approved" and fresh["published"] is True
+
+        # 4. AutoRulePublisher discovers official link from directory cache & verifies scheme title match
+        disc_url = "https://msme.goa.gov.in/schemes/yuva-shakti-grant"
+        wrong_url = "https://msme.goa.gov.in/schemes/unrelated-page"
+        disc_txt = "Goa Yuva Shakti Grant Scheme. Permanent residents of Goa aged between 18 and 35 years are eligible. Documents: Aadhaar Card."
+        disc_rules = ee.StructuredRuleExtractor.extract_from_scheme(
+            "goa_yuva_disc", "Goa Yuva Shakti Grant", "Goa", "Residents of Goa aged 18 to 35 years.", "Aadhaar Card", use_local_llm=False
+        )
+        disc_rules.extraction_metadata.confidence_score = 0.85
+        col.insert_one({
+            "scheme_key": "goa_yuva_disc",
+            "name": "Goa Yuva Shakti Grant",
+            "state": "Goa",
+            "is_active": True,
+            "published": False,
+            "approval_status": "pending_review",
+            "revision": 0,
+            "content_hash": "dh1",
+            "source_url": "https://www.myscheme.gov.in/schemes/goa-yuva-shakti-grant",
+            "data": {"title": "Goa Yuva Shakti Grant", "level": "State"},
+            "structured_rules": disc_rules.model_dump(mode="json"),
+        })
+        pub = AutoRulePublisher(
+            col,
+            directory_fetcher=lambda _u: {"entries": [("Unrelated", wrong_url, "a"), ("Goa Yuva Shakti Grant", disc_url, "a")]},
+            source_fetcher=lambda u: {None: disc_txt} if u == disc_url else {None: "Different programme text."},
+        )
+        ok, errs = pub.verify_and_publish_one(col.find_one({"scheme_key": "goa_yuva_disc"}))
+        assert ok, errs
+        saved_pub = col.find_one({"scheme_key": "goa_yuva_disc"})
+        assert saved_pub["published"] is True and saved_pub["source_url"] == disc_url
+    finally:
+        db.drop_collection(col.name)

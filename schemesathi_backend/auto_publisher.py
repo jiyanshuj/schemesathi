@@ -82,12 +82,101 @@ class AutoRulePublisher:
         *,
         min_confidence: float = 0.72,
         source_fetcher: Optional[Callable[[str], Dict[Any, str]]] = None,
+        directory_fetcher: Optional[Callable[[str], Dict[str, Any]]] = None,
+        qa_fn: Optional[Callable[[str, str], str]] = None,
         valid_days: int = 180,
     ) -> None:
         self.collection = collection
         self.min_confidence = min_confidence
         self.source_fetcher = source_fetcher or evidence.text_of
+        self.directory_fetcher = directory_fetcher
+        self.qa_fn = qa_fn
         self.valid_days = valid_days
+        self._dir_index: Dict[str, List[Tuple[str, str]]] = {}
+
+    @staticmethod
+    def _title_tokens(title: str) -> set[str]:
+        stop = {
+            "scheme", "schemes", "yojana", "yojna", "programme", "program", "project",
+            "state", "central", "sector", "sponsored", "national", "government",
+            "india", "indian", "for", "the", "and", "under", "with", "from", "ministry",
+            "department", "guidelines", "details", "portal",
+        }
+        return {
+            w for w in re.findall(r"[a-z0-9]+", (title or "").casefold())
+            if len(w) >= 3 and w not in stop
+        }
+
+    @classmethod
+    def _page_belongs_to_scheme(cls, title: str, page_text: str) -> bool:
+        tokens = cls._title_tokens(title)
+        if not tokens:
+            return len((title or "").strip()) >= 8 and (title or "").casefold() in (page_text or "").casefold()
+        pf = (page_text or "").casefold()
+        hits = sum(1 for t in tokens if re.search(r"\b" + re.escape(t) + r"\b", pf))
+        return hits >= min(len(tokens), 2) and (hits / len(tokens)) >= 0.5
+
+    def _load_directory_links(self, jurisdiction: str) -> List[Tuple[str, str]]:
+        key = (jurisdiction or "").strip().casefold()
+        if not key:
+            return []
+        if key in self._dir_index:
+            return self._dir_index[key]
+        items: List[Tuple[str, str]] = []
+        seen_urls: set[str] = set()
+        fetcher = self.directory_fetcher
+        if fetcher is None:
+            from official_sources import Host
+            def _fetch_dir(u: str) -> Dict[str, Any]:
+                return Host(urlsplit(u).hostname or "").read(u)
+            fetcher = _fetch_dir
+        for dir_url, scope in DIRECTORIES.items():
+            if scope.casefold() != key:
+                continue
+            try:
+                page = fetcher(dir_url)
+            except Exception:
+                continue
+            for name, target, tag in (page or {}).get("entries") or []:
+                if tag != "a" or not target or target in DIRECTORIES or target in seen_urls:
+                    continue
+                clean = public_url(target)
+                if not clean or len(name or "") < 10:
+                    continue
+                seen_urls.add(clean)
+                items.append((name.strip(), clean))
+        self._dir_index[key] = items
+        return items
+
+    def _discover_source_urls(self, doc: Dict[str, Any]) -> List[str]:
+        urls = self._pick_source_urls(doc)
+        if urls:
+            return urls
+        title = (doc.get("name") or (doc.get("data") or {}).get("title") or "").strip()
+        target_tokens = self._title_tokens(title)
+        if len(target_tokens) < 2:
+            return []
+        state = (doc.get("state") or "").strip()
+        level = ((doc.get("data") or {}).get("level") or "").strip().casefold()
+        scopes = [state] if state else []
+        if "central" in level or state.casefold() in ("central", "all india", "national"):
+            scopes.append("Central")
+            scopes.append("National directory")
+        scored: List[Tuple[float, str]] = []
+        for scope in dict.fromkeys(scopes):
+            for entry_title, entry_url in self._load_directory_links(scope):
+                cand_tokens = self._title_tokens(entry_title)
+                if not cand_tokens:
+                    continue
+                overlap = len(target_tokens & cand_tokens)
+                if overlap < 2:
+                    continue
+                containment = overlap / len(target_tokens)
+                jaccard = overlap / len(target_tokens | cand_tokens)
+                if containment >= 0.7 or jaccard >= 0.6:
+                    scored.append((jaccard + containment, entry_url))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [u for _, u in scored[:3]]
 
     def _pick_source_urls(self, doc: Dict[str, Any]) -> List[str]:
         urls = list(candidate_links({"data": doc.get("data") or {}, "source_url": doc.get("source_url")}))
@@ -120,16 +209,23 @@ class AutoRulePublisher:
         if conf < self.min_confidence:
             return False, [f"Confidence score {conf:.2f} below auto-publish threshold {self.min_confidence:.2f}"]
 
-        urls = self._pick_source_urls(doc)
+        direct_urls = self._pick_source_urls(doc)
+        urls = direct_urls or self._discover_source_urls(doc)
+        discovered_from_dir = not bool(direct_urls)
         if not urls:
             return False, ["No direct official HTTPS government URL (.gov.in/.nic.in excluding myScheme) found"]
 
+        title_check = (doc.get("name") or (doc.get("data") or {}).get("title") or "").strip()
         fetched_pages: Dict[str, Dict[Any, str]] = {}
         fetch_errors: List[str] = []
         for url in urls[:3]:
             try:
                 pages = self.source_fetcher(url)
                 if pages:
+                    joined = "\n".join(str(v) for v in pages.values())
+                    if discovered_from_dir and title_check and not self._page_belongs_to_scheme(title_check, joined):
+                        fetch_errors.append(f"{url}: scheme_title_mismatch")
+                        continue
                     fetched_pages[url] = pages
                     break
             except Exception as exc:
@@ -206,7 +302,9 @@ class AutoRulePublisher:
 
         passages = [evidence.Passage.model_validate(g) for g in grouped_passages.values()]
         full_source_text = "\n".join(str(v) for v in page_map.values())
-        ok_sem, sem_errors = evidence.verify_scheme_rules_semantically(rules, passages, source_text=full_source_text)
+        ok_sem, sem_errors = evidence.verify_scheme_rules_semantically(
+            rules, passages, source_text=full_source_text, qa_fn=self.qa_fn
+        )
         if not ok_sem:
             return False, sem_errors
 

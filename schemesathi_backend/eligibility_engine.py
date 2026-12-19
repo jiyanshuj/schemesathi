@@ -828,7 +828,7 @@ class EligibilityEngine:
                     return EvaluationStatus.ELIGIBLE, f"Institution requirement met: {inst}", None, None
                 return EvaluationStatus.INELIGIBLE, f"Institution '{inst}' does not meet requirement: {c.description}", None, None
             
-            # General course / study level (check both education_course & study_level without losing matches)
+            # General course / study level with strict tier, pursuing-vs-completed, and min-vs-exact checks
             candidate_vals = [ans] if ans else [v for v in (p.education_course, p.study_level) if v]
             if not candidate_vals:
                 q = c.question or "What course or education qualification are you currently enrolled in?"
@@ -837,15 +837,80 @@ class EligibilityEngine:
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
 
-            for candidate in candidate_vals:
-                if _norm(candidate) in allowed:
-                    return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
             if any(_norm(candidate) in ("other", "specify", "partial", "ambiguous") for candidate in candidate_vals):
                 q = c.question or f"Please clarify your education level or course for: {c.description}"
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
                     rule_id=c.rule_id, field_name="education_course", question=q, description=c.description
                 ), None
+
+            desc_cf = (c.description or "").casefold()
+            rule_is_min = bool(re.search(r"\b(?:minimum|at\s+least|or\s+above|or\s+higher|and\s+above)\b", desc_cf))
+            rule_requires_pursuing = bool(re.search(r"\b(?:pursuing|currently\s+studying|currently\s+enrolled|enrolled\s+in|undergraduate)\b", desc_cf))
+            rule_requires_completed = bool(re.search(r"\b(?:passed|completed|degree\s+holder|holder|pass\b|graduate\s+degree)\b", desc_cf)) and not rule_requires_pursuing
+
+            def _edu_tier_info(raw_txt: str) -> tuple[Optional[int], Optional[str], str]:
+                t_cf = _norm(raw_txt)
+                is_pursuing = bool(re.search(r"\b(?:pursuing|studying|enrolled|appearing|current(?:ly)?)\b", t_cf))
+                is_completed = bool(re.search(r"\b(?:passed|completed|pass|holder|awarded)\b", t_cf)) and not is_pursuing
+                # Word-boundary checks: 'graduate' must NEVER match 'undergraduate' or 'postgraduate'.
+                if re.search(r"\b(?:ph\s*d|phd|doctorate)\b", t_cf):
+                    return 6, "phd", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:post\s*graduate|postgraduate|pg\b|master(?:'?s)?|m\.?\s*(?:a|sc|com|tech|ba|ed)\b)\b", t_cf):
+                    return 5, "postgraduate", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:under\s*graduate|undergraduate|ug\b)\b", t_cf):
+                    return 3, "undergraduate", "pursuing" if (is_pursuing or not is_completed) else "completed"
+                if re.search(r"\b(?:b\.?\s*(?:a|sc|com|tech|e|ba|ed)\b|bachelor(?:'?s)?)\b", t_cf):
+                    if is_pursuing:
+                        return 3, "undergraduate", "pursuing"
+                    return 4, "graduate", "completed" if is_completed else "unspecified"
+                if re.search(r"\b(?:graduate|graduation)\b", t_cf):
+                    if is_pursuing:
+                        return 3, "undergraduate", "pursuing"
+                    return 4, "graduate", "completed" if is_completed else "unspecified"
+                if re.search(r"\b(?:diploma|iti|polytechnic)\b", t_cf):
+                    return 2, "diploma", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:12th|class\s*12|10\s*\+\s*2|higher\s+secondary|senior\s+secondary|hsc|intermediate)\b", t_cf):
+                    return 1, "12th", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:10th|class\s*10|matric(?:ulation)?|ssc|secondary)\b", t_cf):
+                    return 0, "10th", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                return None, None, "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+
+            allowed_raw = [x for x in (c.allowed_values or []) if x and str(x).strip()]
+            # Match candidate against each allowed requirement strictly
+            pursuing_mismatch = False
+            for candidate in candidate_vals:
+                c_rank, c_tier, c_state = _edu_tier_info(candidate)
+                for req_val in allowed_raw:
+                    r_rank, r_tier, r_state = _edu_tier_info(req_val)
+                    req_pursuing = rule_requires_pursuing or r_state == "pursuing" or r_tier == "undergraduate"
+                    req_completed = rule_requires_completed or r_state == "completed"
+                    if c_tier is not None and r_tier is not None:
+                        if req_pursuing and c_state == "completed":
+                            pursuing_mismatch = True
+                            continue
+                        if req_completed and c_state == "pursuing":
+                            pursuing_mismatch = True
+                            continue
+                        if c_tier == r_tier:
+                            return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
+                        # Higher qualification only satisfies when rule explicitly allows minimum/or above
+                        if rule_is_min and c_rank is not None and r_rank is not None and c_rank > r_rank:
+                            if req_completed and c_state == "pursuing":
+                                pursuing_mismatch = True
+                                continue
+                            # Do not let undergraduate (rank 3) satisfy graduate (rank 4); rank > r_rank prevents that.
+                            return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' meets minimum requirement '{req_val}'", None, None
+                    elif _norm(candidate) == _norm(req_val):
+                        return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
+
             val = candidate_vals[0]
+            if pursuing_mismatch:
+                return (
+                    EvaluationStatus.INELIGIBLE,
+                    f"Education status '{val}' does not match whether completed or currently pursuing qualification is required: {c.description}",
+                    None,
+                    None,
+                )
             return (
                 EvaluationStatus.INELIGIBLE,
                 f"Education qualification '{val}' does not match required: {', '.join(c.allowed_values or [c.description])}",

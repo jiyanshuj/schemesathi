@@ -376,6 +376,102 @@ class MySchemeScraper:
         print(f'Found {len(schemes)} schemes in fallback dataset')
         return schemes
 
+    def _fetch_from_official_directories(self, state: str, enrich: bool = True) -> List[Dict]:
+        """Collect schemes from permitted official .gov.in/.nic.in directories respecting robots.txt."""
+        import hashlib
+        from urllib.parse import urlsplit
+        from official_sources import Host, public_url
+        from state_directories import DIRECTORIES
+
+        wanted = state.strip().casefold()
+        if state == CENTRAL:
+            match_scopes = {'central', 'national directory'}
+        else:
+            match_scopes = {wanted}
+        dir_urls = [u for u, scope in DIRECTORIES.items() if scope.strip().casefold() in match_scopes]
+        if not dir_urls:
+            print(f'  No official directory configured for {state}')
+            return []
+
+        skip_prefix = (
+            'skip to', 'home', 'about', 'contact', 'view ', 'read more', 'click here',
+            'login', 'sign in', 'register', 'privacy', 'disclaimer', 'sitemap', 'faq',
+            'feedback', 'accessibility', 'screen reader', 'terms', 'copyright', 'help',
+            'download', 'central ministry', 'state government schemes', 'structure &',
+            'search', 'menu', 'next', 'previous', 'back to', 'archive', 'gallery',
+        )
+        seen_urls = set()
+        schemes: List[Dict] = []
+        for dir_url in dir_urls:
+            host_name = urlsplit(dir_url).hostname or ''
+            try:
+                page = Host(host_name).read(dir_url)
+            except Exception as exc:
+                print(f'  [official dir skip] {dir_url}: {type(exc).__name__}')
+                continue
+            for raw_name, raw_target, tag in (page or {}).get('entries') or []:
+                if tag != 'a' or not raw_target or raw_target in DIRECTORIES:
+                    continue
+                target = public_url(raw_target)
+                if not target or target in seen_urls:
+                    continue
+                name = ' '.join((raw_name or '').split())
+                low = name.casefold()
+                if not (12 <= len(name) <= 180) or low.startswith(skip_prefix):
+                    continue
+                # Prefer scheme/yojana/scholarship/fellowship/pension/subsidy/pdf links
+                if not re.search(
+                    r'(?i)\b(?:scheme|yojana|yojna|scholarship|fellowship|pension|subsidy|subvention|grant|awaas|awas|mission|bima|allowance|incentive|loan|programme)\b|\.pdf(?:\?|$)',
+                    f'{name} {target}',
+                ):
+                    continue
+                seen_urls.add(target)
+                slug = 'gov_' + hashlib.sha1(f'{state}|{target}'.encode('utf-8')).hexdigest()[:16]
+                schemes.append({
+                    'slug': slug,
+                    'title': name,
+                    'description': '',
+                    'ministry': host_name,
+                    'benefits': '',
+                    'eligibility': '',
+                    'documents_required': '',
+                    'application_process': '',
+                    'apply_link': target,
+                    'official_link': target,
+                    'url': target,
+                    'level': 'Central' if state == CENTRAL else 'State',
+                    'state': state,
+                    'directory_url': dir_url,
+                })
+
+        print(f'  Found {len(schemes)} scheme links from {len(dir_urls)} official .gov.in directory(ies)')
+        if enrich and schemes:
+            enrich_limit = _env_int('OFFICIAL_SCRAPE_ENRICH_LIMIT', 10)
+            enriched = 0
+            for sc in schemes[:max(0, enrich_limit)]:
+                target = sc['official_link']
+                try:
+                    detail = Host(urlsplit(target).hostname or '').read(target)
+                except Exception:
+                    continue
+                pages = (detail or {}).get('pages') or []
+                full_text = ' '.join(pages).strip()
+                if len(full_text) < 40:
+                    continue
+                sc['description'] = full_text[:1500]
+                m_elig = re.search(r'(?is)(?:eligibility|who can apply|eligible candidates?)[:\s\-]+(.{40,1200})', full_text)
+                if m_elig:
+                    sc['eligibility'] = m_elig.group(1).strip()
+                m_ben = re.search(r'(?is)(?:benefits?|financial assistance|quantum of assistance)[:\s\-]+(.{30,800})', full_text)
+                if m_ben:
+                    sc['benefits'] = m_ben.group(1).strip()
+                m_doc = re.search(r'(?is)(?:documents? required|required documents?)[:\s\-]+(.{20,600})', full_text)
+                if m_doc:
+                    sc['documents_required'] = m_doc.group(1).strip()
+                enriched += 1
+            print(f'  Enriched {enriched}/{min(len(schemes), enrich_limit)} schemes from official pages/PDFs')
+        return schemes
+
     # ------------------------------------------------- payload parsing helpers
     @staticmethod
     def _collect_eligibility(node, found: List[str], depth: int = 0) -> None:
@@ -750,6 +846,10 @@ class MySchemeScraper:
             print('\nLive API unavailable or returned zero; trying GitHub dataset fallback...')
             schemes = self._fetch_from_github_dataset(state)
             source = 'GitHub dataset'
+        if not schemes:
+            print('\nDataset fallback unavailable or returned zero; trying official .gov.in directories...')
+            schemes = self._fetch_from_official_directories(state, enrich=include_eligibility)
+            source = 'Official gov.in directory'
         elif self._listing_partial:
             have = {self._slug_of(s) for s in schemes}
             extra = [s for s in self._fetch_from_github_dataset(state) if self._slug_of(s) not in have]
@@ -758,13 +858,13 @@ class MySchemeScraper:
 
         print(f'  [timing] listing for {state}: {time.monotonic() - t_list:.1f}s')
         if not schemes:
-            print(f'  Both API and fallback returned zero schemes for {state}; preserving existing data.')
+            print(f'  API, dataset, and official directory fallbacks returned zero schemes for {state}; preserving existing data.')
             return []
 
         reused = self._reuse_known(schemes, known) if known else set()
         if known:
             print(f'  unchanged (details reused from DB): {len(reused)}; to fetch: {len(schemes) - len(reused)}')
-        if include_eligibility:
+        if include_eligibility and source != 'Official gov.in directory':
             t0 = time.monotonic()
             self.add_eligibility([sc for sc in schemes if self._slug_of(sc) not in reused])
             print(f'  [timing] details for {state}: {time.monotonic() - t0:.1f}s')

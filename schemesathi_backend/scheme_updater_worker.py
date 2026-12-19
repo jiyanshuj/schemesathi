@@ -879,7 +879,7 @@ class SchemeUpdater:
             ],
         }
         docs = list(self.collection.find(query, {"history": 0}).sort([("updated_at", ASCENDING)]).limit(limit))
-        processed = improved = skipped = 0
+        processed = improved = skipped = skipped_stale = 0
         for doc in docs:
             meta = (doc.get("structured_rules") or {}).get("extraction_metadata") or {}
             prev_hash = doc.get("reprocess_source_hash")
@@ -899,7 +899,7 @@ class SchemeUpdater:
                         if st and scope.casefold() == st and dir_url not in urls:
                             urls.append(dir_url)
                     for u in urls[:3]:
-                        if ev.official(u):
+                        if ev.official(u) and u not in DIRECTORIES:
                             pages = ev.text_of(u)
                             if pages:
                                 extra_text = "\n".join(pages.values())[:2500]
@@ -922,11 +922,16 @@ class SchemeUpdater:
             processed += 1
             old_conf = float(meta.get("confidence_score") or 0.0)
             new_conf = float((new_rules.extraction_metadata.confidence_score if new_rules.extraction_metadata else 0.0))
-            if new_rules.approval_status != ApprovalStatus.NEEDS_ADMIN_REVIEW or new_conf > old_conf:
-                improved += 1
             backoff_hours = min(168, 6 * (2 ** min(attempts, 5)))
-            self.collection.update_one(
-                {"_id": doc["_id"]},
+            save_filter: Dict[str, Any] = {
+                "_id": doc["_id"],
+                "revision": doc.get("revision"),
+                "content_hash": doc.get("content_hash"),
+                "approval_status": doc.get("approval_status"),
+                "published": {"$ne": True},
+            }
+            save_res = self.collection.update_one(
+                save_filter,
                 {
                     "$set": {
                         "source_url": discovered_url or doc.get("source_url"),
@@ -944,7 +949,17 @@ class SchemeUpdater:
                     }
                 },
             )
-        return {"processed": processed, "improved": improved, "skipped_max_attempts": skipped}
+            if not save_res.matched_count:
+                skipped_stale += 1
+                continue
+            if new_rules.approval_status != ApprovalStatus.NEEDS_ADMIN_REVIEW or new_conf > old_conf:
+                improved += 1
+        return {
+            "processed": processed,
+            "improved": improved,
+            "skipped_max_attempts": skipped,
+            "skipped_stale": skipped_stale,
+        }
 
     def run_autonomous_pipeline(
         self,
