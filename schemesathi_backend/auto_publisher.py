@@ -94,12 +94,8 @@ class AutoRulePublisher:
         src = public_url(doc.get("source_url"))
         if src and src not in urls:
             urls.insert(0, src)
-        # Discover verified state/central government directory URLs when direct links are absent
-        st = (doc.get("state") or "").strip().casefold()
-        for dir_url, scope in DIRECTORIES.items():
-            if st and scope.casefold() == st and dir_url not in urls:
-                urls.append(dir_url)
-        return urls
+        # Never feed multi-scheme portal directory lists into single-scheme omitted-condition checks
+        return [u for u in urls if u not in DIRECTORIES]
 
     def verify_and_publish_one(self, doc: Dict[str, Any]) -> Tuple[bool, List[str]]:
         """Attempt strict machine verification & publication for a single pending record."""
@@ -311,7 +307,6 @@ class AutoRulePublisher:
                         {
                             "$or": [
                                 {"auto_verify_attempts": None, "_id": {"$gt": last_seen_id}},
-                                {"auto_verify_attempts": {"$exists": False}, "_id": {"$gt": last_seen_id}},
                                 {"auto_verify_attempts": {"$gte": 0}},
                             ]
                         }
@@ -337,6 +332,7 @@ class AutoRulePublisher:
             if not candidates:
                 break
             for doc in candidates:
+                step_now = datetime.now(timezone.utc)
                 has_cursor = True
                 raw_att = doc.get("auto_verify_attempts")
                 last_attempts = int(raw_att) if isinstance(raw_att, int) and not isinstance(raw_att, bool) else None
@@ -357,9 +353,9 @@ class AutoRulePublisher:
                                 "auto_verify_status": "unverified_retained",
                                 "auto_verify_errors": errors[:5],
                                 "auto_verify_attempts": attempts,
-                                "last_auto_verify_at": now,
-                                "auto_verify_next_retry_at": now + timedelta(minutes=backoff_mins),
-                                "updated_at": now,
+                                "last_auto_verify_at": step_now,
+                                "auto_verify_next_retry_at": step_now + timedelta(minutes=backoff_mins),
+                                "updated_at": step_now,
                             }
                         },
                     )
