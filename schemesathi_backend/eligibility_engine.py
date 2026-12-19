@@ -828,7 +828,7 @@ class EligibilityEngine:
                     return EvaluationStatus.ELIGIBLE, f"Institution requirement met: {inst}", None, None
                 return EvaluationStatus.INELIGIBLE, f"Institution '{inst}' does not meet requirement: {c.description}", None, None
             
-            # General course / study level (check both education_course & study_level without losing matches)
+            # General course / study level with strict tier, pursuing-vs-completed, and min-vs-exact checks
             candidate_vals = [ans] if ans else [v for v in (p.education_course, p.study_level) if v]
             if not candidate_vals:
                 q = c.question or "What course or education qualification are you currently enrolled in?"
@@ -837,15 +837,80 @@ class EligibilityEngine:
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
 
-            for candidate in candidate_vals:
-                if _norm(candidate) in allowed:
-                    return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
             if any(_norm(candidate) in ("other", "specify", "partial", "ambiguous") for candidate in candidate_vals):
                 q = c.question or f"Please clarify your education level or course for: {c.description}"
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
                     rule_id=c.rule_id, field_name="education_course", question=q, description=c.description
                 ), None
+
+            desc_cf = (c.description or "").casefold()
+            rule_is_min = bool(re.search(r"\b(?:minimum|at\s+least|or\s+above|or\s+higher|and\s+above)\b", desc_cf))
+            rule_requires_pursuing = bool(re.search(r"\b(?:pursuing|currently\s+studying|currently\s+enrolled|enrolled\s+in|undergraduate)\b", desc_cf))
+            rule_requires_completed = bool(re.search(r"\b(?:passed|completed|degree\s+holder|holder|pass\b|graduate\s+degree)\b", desc_cf)) and not rule_requires_pursuing
+
+            def _edu_tier_info(raw_txt: str) -> tuple[Optional[int], Optional[str], str]:
+                t_cf = _norm(raw_txt)
+                is_pursuing = bool(re.search(r"\b(?:pursuing|studying|enrolled|appearing|current(?:ly)?)\b", t_cf))
+                is_completed = bool(re.search(r"\b(?:passed|completed|pass|holder|awarded)\b", t_cf)) and not is_pursuing
+                # Word-boundary checks: 'graduate' must NEVER match 'undergraduate' or 'postgraduate'.
+                if re.search(r"\b(?:ph\s*d|phd|doctorate)\b", t_cf):
+                    return 6, "phd", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:post\s*graduate|postgraduate|pg\b|master(?:'?s)?|m\.?\s*(?:a|sc|com|tech|ba|ed)\b)\b", t_cf):
+                    return 5, "postgraduate", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:under\s*graduate|undergraduate|ug\b)\b", t_cf):
+                    return 3, "undergraduate", "pursuing" if (is_pursuing or not is_completed) else "completed"
+                if re.search(r"\b(?:b\.?\s*(?:a|sc|com|tech|e|ba|ed)\b|bachelor(?:'?s)?)\b", t_cf):
+                    if is_pursuing:
+                        return 3, "undergraduate", "pursuing"
+                    return 4, "graduate", "completed" if is_completed else "unspecified"
+                if re.search(r"\b(?:graduate|graduation)\b", t_cf):
+                    if is_pursuing:
+                        return 3, "undergraduate", "pursuing"
+                    return 4, "graduate", "completed" if is_completed else "unspecified"
+                if re.search(r"\b(?:diploma|iti|polytechnic)\b", t_cf):
+                    return 2, "diploma", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:12th|class\s*12|10\s*\+\s*2|higher\s+secondary|senior\s+secondary|hsc|intermediate)\b", t_cf):
+                    return 1, "12th", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:10th|class\s*10|matric(?:ulation)?|ssc|secondary)\b", t_cf):
+                    return 0, "10th", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                return None, None, "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+
+            allowed_raw = [x for x in (c.allowed_values or []) if x and str(x).strip()]
+            # Match candidate against each allowed requirement strictly
+            pursuing_mismatch = False
+            for candidate in candidate_vals:
+                c_rank, c_tier, c_state = _edu_tier_info(candidate)
+                for req_val in allowed_raw:
+                    r_rank, r_tier, r_state = _edu_tier_info(req_val)
+                    req_pursuing = rule_requires_pursuing or r_state == "pursuing" or r_tier == "undergraduate"
+                    req_completed = rule_requires_completed or r_state == "completed"
+                    if c_tier is not None and r_tier is not None:
+                        if req_pursuing and c_state == "completed":
+                            pursuing_mismatch = True
+                            continue
+                        if req_completed and c_state == "pursuing":
+                            pursuing_mismatch = True
+                            continue
+                        if c_tier == r_tier:
+                            return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
+                        # Higher qualification only satisfies when rule explicitly allows minimum/or above
+                        if rule_is_min and c_rank is not None and r_rank is not None and c_rank > r_rank:
+                            if req_completed and c_state == "pursuing":
+                                pursuing_mismatch = True
+                                continue
+                            # Do not let undergraduate (rank 3) satisfy graduate (rank 4); rank > r_rank prevents that.
+                            return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' meets minimum requirement '{req_val}'", None, None
+                    elif _norm(candidate) == _norm(req_val):
+                        return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
+
             val = candidate_vals[0]
+            if pursuing_mismatch:
+                return (
+                    EvaluationStatus.INELIGIBLE,
+                    f"Education status '{val}' does not match whether completed or currently pursuing qualification is required: {c.description}",
+                    None,
+                    None,
+                )
             return (
                 EvaluationStatus.INELIGIBLE,
                 f"Education qualification '{val}' does not match required: {', '.join(c.allowed_values or [c.description])}",
@@ -1170,8 +1235,28 @@ class StructuredRuleExtractor:
             else:
                 warnings.append(f"Inconsistent age range found: {min_a} > {max_a}")
         else:
+            def _is_non_age_duration(match: Optional[re.Match]) -> bool:
+                if not match:
+                    return True
+                start = max(0, match.start() - 48)
+                end = min(len(elig_text), match.end() + 48)
+                pre = elig_text[start:match.start()].lower()
+                post = elig_text[match.end():end].lower()
+                # If 'age'/'aged' explicitly sits right before, keep it; otherwise reject residence/experience durations.
+                if re.search(r"\b(?:age|aged|birth)\b", pre[-18:]) or re.search(r"\bof\s+age\b", post[:16]):
+                    return False
+                if re.search(r"\b(?:residen\w*|domicile|living|staying|experience|service|standing|operating|registered|functioning|established|period\s+of|working|minimum\s+period)\b", pre):
+                    return True
+                if re.search(r"\b(?:of\s+(?:residen\w*|domicile|experience|service|standing)|in\s+(?:the\s+)?state|continuously|preceding|prior\s+to)\b", post):
+                    return True
+                return False
+
             above_age = re.search(r"(above|more\s*than|greater\s*than|minimum|at\s*least|age\s*is|age\s*should\s*be\s*more\s*than)\s*(\d{1,2})\s*(?:years|yrs)?", elig_text, re.I)
+            if _is_non_age_duration(above_age):
+                above_age = None
             upper_age = re.search(r"(up\s*to|maximum\s*age|below|less\s*than|under|not\s*exceed(?:ing)?)\s*(\d{1,2})\s*(?:years|yrs)", elig_text, re.I)
+            if _is_non_age_duration(upper_age):
+                upper_age = None
             if above_age or upper_age:
                 min_a = float(above_age.group(2)) if above_age else None
                 min_exc = bool(above_age and re.fullmatch(r"above|more\s*than|greater\s*than|age\s*should\s*be\s*more\s*than", above_age.group(1), re.I))
@@ -1233,28 +1318,36 @@ class StructuredRuleExtractor:
             )
             rule_counter += 1
 
-        # 4. Income limit heuristic (e.g. "income does not exceed 2.5 lakh" or "income below 2,00,000")
-        inc_match = re.search(r"income\s*(not\s*exceed(?:ing)?|less\s*than|below|up\s*to)\s*(?:rs\.?|inr|₹)?\s*([\d\.,]+)\s*(lakh|lac)?", elig_text, re.I)
+        # 4. Income limit heuristic (e.g. "income does not exceed 2.5 lakhs" or "income below 2,00,000")
+        inc_match = re.search(r"income\s*(?:of\s+the\s+family\s*)?(?:should\s+|shall\s+|must\s+)?(?:is\s+)?(not\s*exceed(?:ing)?|less\s*than|below|up\s*to)\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?)?", elig_text, re.I)
         if inc_match:
+            tail = elig_text[inc_match.end():inc_match.end() + 24].lower()
+            is_monthly = bool(re.search(r"^\s*(?:/-)?\s*(?:per\s*month|monthly|p\.?\s*m\.?|/\s*month)\b", tail))
             inc_op = inc_match.group(1)
             inc_exc = bool(re.fullmatch(r"less\s*than|below", inc_op, re.I))
             raw_amt = inc_match.group(2).replace(",", "")
-            is_lakh = bool(inc_match.group(3))
+            unit = (inc_match.group(3) or "").lower()
+            mult = 100000.0 if unit in ("lakh", "lakhs", "lac", "lacs") else (10000000.0 if unit in ("crore", "crores") else 1.0)
             try:
-                limit = float(raw_amt) * (100000.0 if is_lakh else 1.0)
-                conditions.append(
-                    Criterion(
-                        rule_id=f"{scheme_key}_income_{rule_counter}",
-                        condition_type=ConditionType.INCOME,
-                        field_name="annual_income",
-                        description=f"Annual family income {'below' if inc_exc else 'up to'} ₹{int(limit):,}",
-                        max_value=limit,
-                        max_exclusive=inc_exc,
-                        question=f"Is your annual family income {'below' if inc_exc else 'up to'} ₹{int(limit):,}?",
-                        is_clear=True,
+                limit = float(raw_amt) * mult
+                if is_monthly:
+                    warnings.append(f"Monthly income threshold detected (not annual): {inc_match.group(0)}")
+                elif limit < 1000:
+                    warnings.append(f"Implausible annual income value ignored: {inc_match.group(0)}")
+                else:
+                    conditions.append(
+                        Criterion(
+                            rule_id=f"{scheme_key}_income_{rule_counter}",
+                            condition_type=ConditionType.INCOME,
+                            field_name="annual_income",
+                            description=f"Annual family income {'below' if inc_exc else 'up to'} ₹{int(limit):,}",
+                            max_value=limit,
+                            max_exclusive=inc_exc,
+                            question=f"Is your annual family income {'below' if inc_exc else 'up to'} ₹{int(limit):,}?",
+                            is_clear=True,
+                        )
                     )
-                )
-                rule_counter += 1
+                    rule_counter += 1
             except ValueError:
                 warnings.append(f"Failed to parse income limit: {inc_match.group(0)}")
 
@@ -1803,21 +1896,29 @@ class StructuredRuleExtractor:
             has_unclear = True
             warnings.append(f"Partial extraction: {len(unmapped_clauses)} clause(s) require manual/source review.")
 
-        # Parse required documents (never split on individual digits like 'Class 10th' or 'Form 16')
+        # Parse required documents (never split on individual digits like 'Class 10th' or 'Form 16',
+        # and skip markdown headings or generic catch-all prose lines).
         required_docs: List[DocumentRequirement] = []
         if docs_text:
             raw_doc_items = re.split(r"(?:[\n\r•;]+|(?<![\w/+.-])\d+\.\s+|(?<![\w])-\s+|,\s*)", docs_text)
+            skip_doc_re = re.compile(
+                r"^(?:documents?\s+required(?:\s+at\s+(?:the\s+)?application\s+stage)?|required\s+documents?|supporting\s+documents?|list\s+of\s+documents?|other\s+(?:relevant\s+)?documents?|any\s+(?:other\s+)?documents?\s+(?:as\s+)?required.*)$",
+                re.I,
+            )
             for item in raw_doc_items:
-                clean_item = item.strip(" .,-()").strip()
-                if len(clean_item) > 2:
-                    mandatory = bool(re.search(r"mandatory|essential|must possess|at the time of application", clean_item, re.I))
-                    required_docs.append(
-                        DocumentRequirement(
-                            doc_name=clean_item,
-                            mandatory_at_application=mandatory,
-                            description=clean_item,
-                        )
+                clean_item = re.sub(r"^[#*\s]+|[#*\s]+$", "", item).strip(" .,-():*#").strip()
+                if len(clean_item) <= 2 or len(clean_item) > 120:
+                    continue
+                if skip_doc_re.match(clean_item):
+                    continue
+                mandatory = bool(re.search(r"mandatory|essential|must possess|at the time of application", clean_item, re.I))
+                required_docs.append(
+                    DocumentRequirement(
+                        doc_name=clean_item,
+                        mandatory_at_application=mandatory,
+                        description=clean_item,
                     )
+                )
 
         # Build StructuredSchemeRules (never auto-approves uncertain items)
         approval_status = ApprovalStatus.APPROVED if auto_approve and not has_unclear else (

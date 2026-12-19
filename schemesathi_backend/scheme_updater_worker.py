@@ -879,7 +879,7 @@ class SchemeUpdater:
             ],
         }
         docs = list(self.collection.find(query, {"history": 0}).sort([("updated_at", ASCENDING)]).limit(limit))
-        processed = improved = skipped = 0
+        processed = improved = skipped = skipped_stale = 0
         for doc in docs:
             meta = (doc.get("structured_rules") or {}).get("extraction_metadata") or {}
             prev_hash = doc.get("reprocess_source_hash")
@@ -899,7 +899,7 @@ class SchemeUpdater:
                         if st and scope.casefold() == st and dir_url not in urls:
                             urls.append(dir_url)
                     for u in urls[:3]:
-                        if ev.official(u):
+                        if ev.official(u) and u not in DIRECTORIES:
                             pages = ev.text_of(u)
                             if pages:
                                 extra_text = "\n".join(pages.values())[:2500]
@@ -922,11 +922,16 @@ class SchemeUpdater:
             processed += 1
             old_conf = float(meta.get("confidence_score") or 0.0)
             new_conf = float((new_rules.extraction_metadata.confidence_score if new_rules.extraction_metadata else 0.0))
-            if new_rules.approval_status != ApprovalStatus.NEEDS_ADMIN_REVIEW or new_conf > old_conf:
-                improved += 1
             backoff_hours = min(168, 6 * (2 ** min(attempts, 5)))
-            self.collection.update_one(
-                {"_id": doc["_id"]},
+            save_filter: Dict[str, Any] = {
+                "_id": doc["_id"],
+                "revision": doc.get("revision"),
+                "content_hash": doc.get("content_hash"),
+                "approval_status": doc.get("approval_status"),
+                "published": {"$ne": True},
+            }
+            save_res = self.collection.update_one(
+                save_filter,
                 {
                     "$set": {
                         "source_url": discovered_url or doc.get("source_url"),
@@ -944,7 +949,17 @@ class SchemeUpdater:
                     }
                 },
             )
-        return {"processed": processed, "improved": improved, "skipped_max_attempts": skipped}
+            if not save_res.matched_count:
+                skipped_stale += 1
+                continue
+            if new_rules.approval_status != ApprovalStatus.NEEDS_ADMIN_REVIEW or new_conf > old_conf:
+                improved += 1
+        return {
+            "processed": processed,
+            "improved": improved,
+            "skipped_max_attempts": skipped,
+            "skipped_stale": skipped_stale,
+        }
 
     def run_autonomous_pipeline(
         self,
@@ -958,24 +973,34 @@ class SchemeUpdater:
         reprocess_limit: int = 100,
         source_fetcher: Optional[Callable[[str], Dict[Any, str]]] = None,
         dispatcher: Any = None,
+        skip_scrape: bool = False,
     ) -> Dict[str, Any]:
         """
         Execute full cycle:
-        Scrape -> Extract/Diff/Expire -> Reprocess -> Machine Auto-Publish ->
+        Scrape -> Extract/Diff/Expire -> Reprocess -> Machine Auto-Publish (with local LLM) ->
         Verify Directories -> Evidence Recheck -> Process Task Queue ->
         Recalculate Citizen Matches & Retry Webhook Notifications -> Telemetry.
         """
         cycle_started = datetime.now(timezone.utc)
         stage_errors: List[str] = []
-        summary = self.run_update(states=states, should_stop=should_stop)
-        if not summary.success:
-            stage_errors.append("scrape_failed")
-        elif summary.failed:
-            stage_errors.append(f"scrape_partial:{len(summary.failed)}")
+        if skip_scrape:
+            summary = UpdateSummary(states_total=0, states_ok=0)
+        else:
+            summary = self.run_update(states=states, should_stop=should_stop)
+            if not summary.success:
+                stage_errors.append("scrape_failed")
+            elif summary.failed:
+                stage_errors.append(f"scrape_partial:{len(summary.failed)}")
 
-        reprocess_stats = {"processed": 0, "improved": 0, "skipped_max_attempts": 0}
+        from auto_publisher import AutoRulePublisher, default_local_qa
+        local_qa = default_local_qa() if env_bool("ENABLE_LOCAL_LLM_VERIFY", True) else None
+
+        reprocess_stats = {"processed": 0, "improved": 0, "skipped_max_attempts": 0, "skipped_stale": 0}
         try:
-            reprocess_stats = self.reprocess_incomplete_schemes(limit=reprocess_limit)
+            reprocess_stats = self.reprocess_incomplete_schemes(
+                limit=reprocess_limit,
+                local_llm_qa=local_qa,
+            )
         except Exception as exc:
             stage_errors.append(f"reprocess:{type(exc).__name__}")
             logger.warning("Automated reprocessing stage failed: %s", exc)
@@ -983,10 +1008,10 @@ class SchemeUpdater:
         auto_pub_stats = {"checked": 0, "auto_published": 0, "published_keys": [], "retained_pending": 0, "reasons": {}}
         if auto_publish:
             try:
-                from auto_publisher import AutoRulePublisher
                 auto_pub_stats = AutoRulePublisher(
                     self.collection,
                     source_fetcher=source_fetcher,
+                    qa_fn=local_qa,
                 ).run_batch(limit=auto_publish_limit)
             except Exception as exc:
                 stage_errors.append(f"auto_publish:{type(exc).__name__}")
@@ -1474,6 +1499,7 @@ def configure_logging() -> None:
 def run_cycle(
     stop_event: Optional[threading.Event] = None,
     autonomous_pipeline: bool = False,
+    skip_scrape: bool = False,
 ) -> int:
     lock_path = env_str("WORKER_LOCK_FILE", os.path.join(BASE_DIR, "logs", "scheme_updater.lock"))
     lock = SingleRunLock(lock_path)
@@ -1489,9 +1515,10 @@ def run_cycle(
                     verify_directories=env_bool("ENABLE_DIRECTORY_VERIFY", True),
                     recheck_evidence=env_bool("ENABLE_EVIDENCE_RECHECK", True),
                     auto_publish=env_bool("ENABLE_AUTO_PUBLISH", True),
-                    auto_publish_limit=env_int("AUTO_PUBLISH_LIMIT", 0, minimum=0),
+                    auto_publish_limit=env_int("AUTO_PUBLISH_LIMIT", 100, minimum=0),
                     recalculate_users=env_bool("ENABLE_BACKGROUND_MATCHING", True),
                     reprocess_limit=env_int("REPROCESS_LIMIT", 100, minimum=1),
+                    skip_scrape=skip_scrape,
                 )
                 summary = out["update_summary"]
                 logger.info(
@@ -1528,9 +1555,14 @@ def main() -> int:
         action="store_true",
         help="run scrape/sync step only without auto-publish or background matching",
     )
+    parser.add_argument(
+        "--process-pending",
+        action="store_true",
+        help="process existing pending schemes in MongoDB without running live scraping first",
+    )
     args = parser.parse_args()
 
-    use_pipeline = False if args.no_pipeline else (args.pipeline or env_bool("ENABLE_AUTONOMOUS_PIPELINE", True))
+    use_pipeline = False if args.no_pipeline else (args.pipeline or args.process_pending or env_bool("ENABLE_AUTONOMOUS_PIPELINE", True))
 
     stop_event = threading.Event()
     def request_stop(signum: int, _frame: Any) -> None:
@@ -1546,7 +1578,7 @@ def main() -> int:
                 pass
 
     if args.once:
-        return run_cycle(stop_event, autonomous_pipeline=use_pipeline)
+        return run_cycle(stop_event, autonomous_pipeline=use_pipeline, skip_scrape=args.process_pending)
 
     interval_hours = env_float("UPDATE_INTERVAL_HOURS", 6.0, minimum=0.1)
     run_on_startup = env_bool("RUN_ON_STARTUP", True)
