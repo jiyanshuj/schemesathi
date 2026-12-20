@@ -178,7 +178,7 @@ class UpdaterConfig:
         states = tuple(s.strip() for s in raw_states.split(",") if s.strip()) or None
         return cls(
             mongo_uri=env_str("MONGO_URI", os.getenv("MONGODB_URI", "")),
-            mongo_db=env_str("MONGO_DB", cls.mongo_db),
+            mongo_db=env_str("MONGO_DB", env_str("DB_NAME", cls.mongo_db)),
             schemes_collection=env_str("SCHEMES_COLLECTION", cls.schemes_collection),
             mongo_timeout_ms=env_int("MONGO_TIMEOUT_MS", cls.mongo_timeout_ms, minimum=1000),
             redis_enabled=env_bool("REDIS_ENABLED", True),

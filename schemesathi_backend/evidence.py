@@ -177,6 +177,71 @@ def _extract_numeric_magnitudes(text: str) -> set[float]:
     return vals
 
 
+_NUM = r"(\d+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?)?"
+_CUES = (
+    ("upper_incl", r"not\s+(?:more|greater|older|higher)\s+than|no\s+(?:more|greater|older)\s+than|(?:must|shall|should)?\s*not\s+exceed(?:ing)?|up\s*to|upto|at\s+most|maximum|max\.?|within|not\s+(?:above|over)"),
+    ("lower_incl", r"not\s+(?:less|lower|younger)\s+than|no\s+(?:less|lower)\s+than|at\s+least|minimum|min\.?|not\s+(?:below|under)"),
+    ("lower_excl", r"(?:more|greater|older|higher)\s+than|above|over|exceeding|beyond"),
+    ("upper_excl", r"(?:less|lower|younger)\s+than|below|under|before"),
+)
+_CUE_RE = re.compile("|".join(f"(?P<{k}>{v})" for k, v in _CUES))
+_SUFFIX_LOWER = re.compile(r"^\s*(?:years?|yrs?|%|per\s*cent|percent|rupees?|rs\.?|hectares?|acres?)?\s*(?:\+|(?:or|and)\s+(?:more|above|over|older|upwards?|plus))")
+_SUFFIX_UPPER = re.compile(r"^\s*(?:years?|yrs?|%|per\s*cent|percent|rupees?|rs\.?|hectares?|acres?)?\s*(?:or|and)\s+(?:less|below|under|younger|lower)")
+_RANGE_AFTER = re.compile(r"^\s*(?:years?|yrs?|%|lakhs?)?\s*(?:to|-|–|—|and)\s*(?:rs\.?|inr|₹)?\s*\d")
+_RANGE_BEFORE = re.compile(r"\d(?:\.\d+)?\s*(?:lakhs?|lacs?|crores?)?\s*(?:years?|yrs?|%)?\s*(?:to|-|–|—|and)\s*(?:rs\.?|inr|₹)?\s*$")
+
+
+def _scaled(num: str, unit: str | None) -> float:
+    value = float(num)
+    unit = (unit or "").lower()
+    if unit.startswith(("lakh", "lac")):
+        value *= 100000.0
+    elif unit.startswith("crore"):
+        value *= 10000000.0
+    return round(value, 2)
+
+
+def _bound_kinds(text: str, target: float) -> set[str]:
+    """Comparison roles the quotation gives to `target`: lower_/upper_ + incl/excl, or 'unqualified'."""
+    clean = re.sub(r"(?<=\d),(?=\d)", "", (text or "").casefold())
+    kinds: set[str] = set()
+    for m in re.finditer(_NUM, clean):
+        if abs(_scaled(m.group(1), m.group(2)) - target) > 0.01:
+            continue
+        before, after = clean[max(0, m.start() - 45):m.start()], clean[m.end():m.end() + 40]
+        found: set[str] = set()
+        if _RANGE_AFTER.match(after):
+            found.add("lower_incl")          # "18 to 40", "between 18 and 40"
+        elif _RANGE_BEFORE.search(before):
+            found.add("upper_incl")
+        else:
+            cues = [c for c in _CUE_RE.finditer(before)
+                    if not re.search(r"\d", before[c.end():]) and len(before) - c.end() <= 22]
+            if cues:
+                found.add(cues[-1].lastgroup)
+        if _SUFFIX_LOWER.match(after):
+            found.add("lower_incl")
+        elif _SUFFIX_UPPER.match(after):
+            found.add("upper_incl")
+        kinds |= found or {"unqualified"}
+    return kinds
+
+
+def _check_bound(quote: str, target: float, *, lower: bool, exclusive: bool, label: str) -> str | None:
+    """None when the quotation states this exact bound; otherwise the rejection reason."""
+    kinds = _bound_kinds(quote, target)
+    if not kinds:
+        return f"{label} {target:g} not grounded in quotation"
+    side, other = ("lower_", "upper_") if lower else ("upper_", "lower_")
+    need = side + ("excl" if exclusive else "incl")
+    if any(k.startswith(other) for k in kinds):
+        return f"{label} {target:g} is stated with the opposite comparison direction (or conflicting wording)"
+    if need not in kinds:
+        stated = sorted(k for k in kinds if k != "unqualified") or ["no comparison wording"]
+        return f"{label} {target:g} requires {need.replace('_', ' ')} wording; quotation has {', '.join(stated)}"
+    return None
+
+
 def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
     """Semantic check ensuring a machine-extracted Criterion is faithfully entailed by quote."""
     q = " ".join((quote or "").split())
@@ -187,22 +252,16 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
     nums = _extract_numeric_magnitudes(q)
 
     if criterion.min_value is not None:
-        target = round(float(criterion.min_value), 2)
-        if not any(abs(v - target) <= 0.01 for v in nums):
-            return False, f"min_value {criterion.min_value} not grounded in quotation"
-        if criterion.min_exclusive and not re.search(r"\b(?:above|more\s+than|greater\s+than|over|exceeding)\b", qf):
-            return False, "Strict lower bound lacks exclusive wording in quotation"
+        reason = _check_bound(q, round(float(criterion.min_value), 2), lower=True,
+                              exclusive=bool(criterion.min_exclusive), label="min_value")
+        if reason:
+            return False, reason
 
     if criterion.max_value is not None:
-        target = round(float(criterion.max_value), 2)
-        if not any(abs(v - target) <= 0.01 for v in nums):
-            return False, f"max_value {criterion.max_value} not grounded in quotation"
-        if criterion.max_exclusive and not re.search(r"\b(?:below|less\s+than|under)\b", qf):
-            return False, "Strict upper bound lacks exclusive wording in quotation"
-        if re.search(r"\b(?:minimum|at\s+least)\s+" + str(int(target)) if target.is_integer() else "", qf):
-            # Reject inverted upper/lower bounds unless range ("between X and Y") is stated
-            if not re.search(r"\b(?:between|to|-|up\s*to|maximum|below|less\s+than|not\s+exceed)\b", qf):
-                return False, "Upper bound conflicts with minimum wording in quotation"
+        reason = _check_bound(q, round(float(criterion.max_value), 2), lower=False,
+                              exclusive=bool(criterion.max_exclusive), label="max_value")
+        if reason:
+            return False, reason
 
     if ctype == "gender" and criterion.allowed_values == ["Female"]:
         if re.search(r"\b(?:men\s+and\s+women|both\s+male\s+and\s+female|all\s+genders?)\b", qf):
@@ -385,12 +444,13 @@ def detect_omitted_conditions(rules, source_text: str, qa_fn=None) -> list[str]:
 
     if "income" not in ctypes and re.search(r"\b(?:annual\s*(?:family\s*)?income|income\s*(?:limit|ceiling|not\s*exceed|below|up\s*to)|income\s+less\s+than)\b", sf):
         omitted.append("omitted_condition: Source text states an income limit missing from extracted rules")
-    if "disability" not in ctypes and re.search(r"\b(?:minimum\s+\d{2}\s*%\s*disab|divyang|benchmark\s+disabilit|\bpwd\s+(?:certificate|status)\b)\b", sf):
+    if "disability" not in ctypes and "disab" not in combined_rule_text and re.search(
+        r"\b(?:(?:minimum|at\s+least)\s+\d{2}\s*(?:%|per\s*cent|percent)\s*(?:of\s+)?disab|\d{2}\s*(?:%|per\s*cent|percent)\s*(?:or\s+(?:more|above)\s+)?(?:of\s+)?(?:disab|impair)|disabilit\w*\s+(?:of\s+)?(?:at\s+least\s+|minimum\s+)?\d{2}\s*(?:%|per\s*cent|percent)|divyang|benchmark\s+disabilit|pwd\s+(?:certificate|status))", sf):
         omitted.append("omitted_condition: Source text states a disability condition missing from extracted rules")
 
     # 2. Check EVERY distinct exclusion clause individually (not merely whether any exclusion exists)
     exclusion_checks = (
-        ("income_tax_payer", r"\bincome[-\s]*tax\s*pay(?:er|ee)\b", ("tax",)),
+        ("income_tax_payer", r"\bincome[-\s]*tax\s*(?:pay(?:er|ee)s?|assessees?)\b|\b(?:pay|paying|assessed\s+to)\s+income[-\s]*tax\b", ("tax",)),
         ("government_employee", r"\b(?:government|govt\.?)\s+employees?\s+(?:are\s+)?(?:not\s+eligible|excluded|ineligible)\b|\bexcluding\s+(?:government|govt\.?)\s+employees?\b", ("govt", "government", "public sector", "employee")),
         ("institutional_landholder", r"\binstitutional\s+land\s*holders?\b", ("institutional", "land")),
         ("existing_beneficiary", r"\b(?:already\s+(?:availing|receiving|enrolled|beneficiary)|receiving\s+(?:any\s+)?other\s+(?:pension|scholarship|benefit)|not\s+receiving\s+(?:any\s+)?pension)\b", ("already", "other", "existing", "pension", "scholarship", "one_account", "first_")),
@@ -419,6 +479,20 @@ def detect_omitted_conditions(rules, source_text: str, qa_fn=None) -> list[str]:
         omitted.append("omitted_condition: Source text specifies rural/urban area restriction missing from extracted rules")
     if re.search(r"\b(?:bpl\s+(?:card|family|household|list)|below\s+poverty\s+line|antyodaya)\b", sf) and not any(k in combined_rule_text for k in ("bpl", "poverty", "antyodaya", "aay")):
         omitted.append("omitted_condition: Source text specifies BPL/AAY household requirement missing from extracted rules")
+
+    # 2b. Any other negative/exclusionary clause must be reflected in at least one extracted rule.
+    stop = {"applicants", "applicant", "persons", "person", "scheme", "eligible", "shall", "must", "will", "those",
+            "that", "this", "with", "have", "been", "under", "other", "than", "from", "their", "which", "also"}
+    negative = re.compile(r"\b(?:not\s+eligible|ineligible|not\s+(?:be\s+)?(?:entitled|permitted|allowed|covered)|excluded?|"
+                          r"shall\s+not|must\s+not|cannot|other\s+than|except(?:ing)?)\b")
+    for clause in re.split(r"(?<=[.;!?])\s+", sf):
+        if not negative.search(clause):
+            continue
+        words = [w for w in re.findall(r"[a-z]{4,}", clause) if w not in stop and not negative.fullmatch(w)]
+        if words and sum(1 for w in words if w[:5] in combined_rule_text) / len(words) < 0.5:
+            label = "negative_clause: " + clause[:100]
+            if not any(label[:40] in o for o in omitted):
+                omitted.append("omitted_condition: Source text states an exclusion or exception not covered by extracted rules ('" + clause[:100] + "')")
 
     # 3. Optional local LLM completeness audit: ask for any uncaptured mandatory condition or exclusion.
     if qa_fn is not None and not omitted:

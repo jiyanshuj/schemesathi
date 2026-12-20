@@ -34,6 +34,13 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _required_env(name: str) -> str:
+    value = os.environ.get(name, '').strip()
+    if not value:
+        raise RuntimeError(f"Missing required setting {name}. Add it to .env (see the scraper's configuration).")
+    return value
+
+
 class RateLimiter:
     """Global, thread-safe pacing. A 429 from any thread slows down ALL threads."""
 
@@ -64,12 +71,12 @@ class RateLimiter:
 
 
 class MySchemeScraper:
-    BASE_URL = os.environ['BASE_URL']
-    API_URL = os.environ['API_URL']
-    DETAIL_API_URL = os.environ['DETAIL_API_URL']
-    DOCUMENTS_API_URL = os.environ['DOCUMENTS_API_URL']
-    DATASET_JSON = os.environ['DATASET_JSON']
-    DATASET_CSV = os.environ['DATASET_CSV']
+    BASE_URL = _required_env('BASE_URL')
+    API_URL = _required_env('API_URL')
+    DETAIL_API_URL = _required_env('DETAIL_API_URL')
+    DOCUMENTS_API_URL = _required_env('DOCUMENTS_API_URL')
+    DATASET_JSON = _required_env('DATASET_JSON')
+    DATASET_CSV = _required_env('DATASET_CSV')
     _HERE = os.path.dirname(os.path.abspath(__file__))
     CACHE_FILE = os.path.join(_HERE, '.myscheme_dataset_cache.json')
     DETAIL_CACHE_FILE = os.path.join(_HERE, '.myscheme_detail_cache.json')
@@ -137,7 +144,8 @@ class MySchemeScraper:
         if state in self.states:
             return state
         for available in self.states:
-            if key in available.lower() or available.lower() in key:
+            # Short fragments such as 'a' or 'ar' must never resolve to an arbitrary state.
+            if len(key) >= 4 and (key in available.lower() or available.lower() in key):
                 return available
         return None
 
