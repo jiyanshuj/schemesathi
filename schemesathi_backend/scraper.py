@@ -15,7 +15,14 @@ from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 
-CENTRAL = 'Central'  # pseudo-"state" used to scrape/store Central (all-India) schemes
+from indian_states import (
+    CENTRAL,
+    STATES_AND_UTS as _STATES_AND_UTS,
+    STATE_ALIASES as _STATE_ALIASES,
+    _norm_state,
+    resolve_state_name,
+)
+
 DETAIL_KEYS = ('eligibility', 'documents_required', 'application_process',
                'apply_link', 'apply_links', 'application_mode')
 
@@ -39,49 +46,6 @@ def _required_env(name: str) -> str:
     if not value:
         raise RuntimeError(f"Missing required setting {name}. Add it to .env (see the scraper's configuration).")
     return value
-
-
-_STATE_ALIASES = {
-    'mp': 'Madhya Pradesh', 'up': 'Uttar Pradesh', 'mh': 'Maharashtra', 'rj': 'Rajasthan', 'gj': 'Gujarat',
-    'dl': 'Delhi', 'hr': 'Haryana', 'pb': 'Punjab', 'ka': 'Karnataka', 'tn': 'Tamil Nadu', 'ap': 'Andhra Pradesh',
-    'ts': 'Telangana', 'uk': 'Uttarakhand', 'wb': 'West Bengal', 'br': 'Bihar', 'cg': 'Chhattisgarh',
-    'jh': 'Jharkhand', 'od': 'Odisha', 'ga': 'Goa', 'kl': 'Kerala', 'as': 'Assam', 'hp': 'Himachal Pradesh',
-    'jk': 'Jammu and Kashmir', 'ar': 'Arunachal Pradesh', 'mn': 'Manipur', 'ml': 'Meghalaya', 'mz': 'Mizoram',
-    'nl': 'Nagaland', 'sk': 'Sikkim', 'tr': 'Tripura', 'la': 'Ladakh', 'py': 'Puducherry', 'ch': 'Chandigarh',
-    'an': 'Andaman and Nicobar Islands', 'ld': 'Lakshadweep', 'dnhdd': 'Dadra and Nagar Haveli and Daman and Diu',
-    'orissa': 'Odisha', 'pondicherry': 'Puducherry', 'uttaranchal': 'Uttarakhand', 'nct of delhi': 'Delhi',
-}
-
-
-def _norm_state(value: str) -> str:
-    value = re.sub(r"[.]", "", (value or "").casefold().replace("&", " and "))
-    return " ".join(re.sub(r"[^a-z0-9 ]", " ", value).split())
-
-
-def resolve_state_name(state: str, available) -> Optional[str]:
-    """Resolve a user/worker supplied state to exactly one available state, or None.
-
-    Case, punctuation and '&'/'and' are ignored; common abbreviations (MP, UP...) are supported.
-    A fragment is accepted only when exactly one state matches, so 'Pradesh' stays unresolved.
-    """
-    key = _norm_state(state)
-    if not key:
-        return None
-    if key in ('central', 'all india', 'national', 'centre', 'union', 'india'):
-        return CENTRAL
-    names = {_norm_state(name): name for name in available}
-    if key in names:
-        return names[key]
-    alias = _STATE_ALIASES.get(key)
-    if alias and _norm_state(alias) in names:
-        return names[_norm_state(alias)]
-    if len(key) < 4:
-        return None
-    words = f" {key} "
-    candidates = {name for norm, name in names.items()
-                  if norm.startswith(key + " ") or f" {key} " in f" {norm} " or norm.startswith(key)
-                  or f" {norm} " in words}
-    return candidates.pop() if len(candidates) == 1 else None
 
 
 class RateLimiter:
@@ -162,12 +126,7 @@ class MySchemeScraper:
     # ------------------------------------------------------------------ states
     @staticmethod
     def _state_names() -> List[str]:
-        return ['Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh', 'Goa', 'Gujarat',
-                'Haryana', 'Himachal Pradesh', 'Jharkhand', 'Karnataka', 'Kerala', 'Madhya Pradesh',
-                'Maharashtra', 'Manipur', 'Meghalaya', 'Mizoram', 'Nagaland', 'Odisha', 'Punjab', 'Rajasthan',
-                'Sikkim', 'Tamil Nadu', 'Telangana', 'Tripura', 'Uttar Pradesh', 'Uttarakhand', 'West Bengal',
-                'Andaman and Nicobar Islands', 'Chandigarh', 'Dadra and Nagar Haveli and Daman and Diu',
-                'Delhi', 'Jammu and Kashmir', 'Ladakh', 'Lakshadweep', 'Puducherry']
+        return list(_STATES_AND_UTS)
 
     def get_available_states(self) -> List[str]:
         return list(self.states.keys())
