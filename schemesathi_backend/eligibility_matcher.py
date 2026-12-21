@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.request import Request, urlopen
 
@@ -217,9 +217,14 @@ class BackgroundEligibilityMatcher:
 
         query: Dict[str, Any] = self._public_filter(today_iso)
         if profile.state and profile.state.strip().lower() != "all states":
-            escaped = re.escape(profile.state.strip())
+            import indian_states as ist
+            canon = ist.canonical_state(profile.state)
+            state_terms = [re.escape(profile.state.strip())]
+            if canon and canon != ist.CENTRAL and canon.casefold() != profile.state.strip().casefold():
+                state_terms.append(re.escape(canon))
+            state_pat = "^(?:" + "|".join(state_terms) + ")$"
             query["$or"] = [
-                {"state": re.compile(f"^{escaped}$", re.IGNORECASE)},
+                {"state": re.compile(state_pat, re.IGNORECASE)},
                 {"state": re.compile(r"^(all\s*india|national|central)$", re.IGNORECASE)},
                 {"data.level": re.compile(r"central", re.IGNORECASE)},
             ]
@@ -370,33 +375,51 @@ class BackgroundEligibilityMatcher:
                 {"profile_updated_at": {"$exists": False}},
                 {"profile_updated_at": {"$lte": prof_updated_at}},
             ]
+        snap_res = None
+        accepted = False
         try:
-            self.snapshots_col.update_one(snap_filter, {"$set": snapshot}, upsert=True)
+            snap_res = self.snapshots_col.update_one(snap_filter, {"$set": snapshot}, upsert=True)
+            accepted = bool(snap_res.matched_count or snap_res.upserted_id is not None)
         except DuplicateKeyError:
             # A newer snapshot was written concurrently; ignore the stale write safely.
-            pass
+            accepted = False
 
         newly_created: List[Dict[str, Any]] = []
-        if pending_alerts:
-            for item in pending_alerts:
-                item.setdefault("delivery_status", "pending")
-                item.setdefault("delivery_attempts", 0)
-            ops = [
-                UpdateOne(
-                    {"clerk_user_id": item["clerk_user_id"], "dedup_key": item["dedup_key"]},
-                    {"$setOnInsert": item},
-                    upsert=True,
+        if accepted and pending_alerts:
+            latest_prof = self.profiles_col.find_one({"clerk_user_id": uid})
+            if latest_prof is not None:
+                latest_updated = latest_prof.get("updated_at")
+                if isinstance(latest_updated, str):
+                    try:
+                        latest_updated = datetime.fromisoformat(latest_updated.replace("Z", "+00:00"))
+                    except ValueError:
+                        latest_updated = None
+                prof_changed = (
+                    (prof_updated_at is not None and latest_updated is not None and latest_updated > prof_updated_at)
+                    or (prof_updated_at is None and latest_updated is not None)
                 )
-                for item in pending_alerts
-            ]
-            res = self.notifications_col.bulk_write(ops, ordered=False)
-            if res.upserted_count:
-                upserted_ids = set(res.upserted_ids.values())
-                newly_created = list(self.notifications_col.find({"_id": {"$in": list(upserted_ids)}}, {"_id": 0}))
-                self.dispatcher.dispatch(newly_created, notifications_col=self.notifications_col)
+                consent_changed = bool(latest_prof.get("sensitive_consent")) != bool(saved_profile.get("sensitive_consent"))
+                if not prof_changed and not consent_changed and bool(latest_prof.get("reminders_enabled")):
+                    for item in pending_alerts:
+                        item.setdefault("delivery_status", "pending")
+                        item.setdefault("delivery_attempts", 0)
+                    ops = [
+                        UpdateOne(
+                            {"clerk_user_id": item["clerk_user_id"], "dedup_key": item["dedup_key"]},
+                            {"$setOnInsert": item},
+                            upsert=True,
+                        )
+                        for item in pending_alerts
+                    ]
+                    res = self.notifications_col.bulk_write(ops, ordered=False)
+                    if res.upserted_count:
+                        upserted_ids = set(res.upserted_ids.values())
+                        newly_created = list(self.notifications_col.find({"_id": {"$in": list(upserted_ids)}}, {"_id": 0}))
+                        self.dispatcher.dispatch(newly_created, notifications_col=self.notifications_col)
 
         return {
             "snapshot": snapshot,
+            "snapshot_accepted": accepted,
             "notifications_created": len(newly_created),
         }
 
@@ -464,6 +487,7 @@ class BackgroundTaskQueue:
                     "next_run_at": now,
                     "lease_until": None,
                     "claimed_by": None,
+                    "lease_id": None,
                     "updated_at": now,
                 },
                 "$inc": {"task_revision": 1},
@@ -474,6 +498,7 @@ class BackgroundTaskQueue:
 
     def claim_next(self, lease_seconds: int = 300) -> Optional[Dict[str, Any]]:
         """Atomically claim one due pending or expired-lease task for exclusive processing."""
+        from uuid import uuid4
         now = datetime.now(timezone.utc)
         return self.tasks_col.find_one_and_update(
             {
@@ -487,6 +512,7 @@ class BackgroundTaskQueue:
                 "$set": {
                     "status": "processing",
                     "claimed_by": self.worker_id,
+                    "lease_id": uuid4().hex,
                     "claimed_at": now,
                     "lease_until": now + timedelta(seconds=lease_seconds),
                     "updated_at": now,
@@ -496,64 +522,80 @@ class BackgroundTaskQueue:
             return_document=ReturnDocument.AFTER,
         )
 
+    def _ownership_filter(
+        self,
+        job_id: Any,
+        claimed_rev: Any,
+        claimed_lease: Any,
+    ) -> Dict[str, Any]:
+        flt: Dict[str, Any] = {
+            "_id": job_id,
+            "status": "processing",
+            "claimed_by": self.worker_id,
+            "lease_id": claimed_lease,
+        }
+        if claimed_rev is not None:
+            flt["task_revision"] = claimed_rev
+        return flt
+
     def process_pending(
         self,
         matcher: BackgroundEligibilityMatcher,
         batch_size: int = 100,
         max_attempts: int = 5,
     ) -> Dict[str, int]:
-        processed = succeeded = failed = 0
+        processed = succeeded = failed = stale_dropped = 0
         while processed < batch_size:
             job = self.claim_next()
             if not job:
                 break
             processed += 1
             claimed_rev = job.get("task_revision")
+            claimed_lease = job.get("lease_id")
+            own_filter = self._ownership_filter(job["_id"], claimed_rev, claimed_lease)
             uid = job.get("clerk_user_id")
             try:
                 prof = matcher.profiles_col.find_one({"clerk_user_id": uid}) if uid else None
                 if prof:
                     matcher.evaluate_profile_snapshot(prof)
-                done_filter: Dict[str, Any] = {
-                    "_id": job["_id"],
-                    "status": "processing",
-                    "claimed_by": self.worker_id,
-                }
-                if claimed_rev is not None:
-                    done_filter["task_revision"] = claimed_rev
                 done_res = self.tasks_col.update_one(
-                    done_filter,
+                    own_filter,
                     {
                         "$set": {
                             "status": "done",
                             "completed_at": datetime.now(timezone.utc),
                             "lease_until": None,
+                            "claimed_by": None,
+                            "lease_id": None,
                             "last_error": None,
                         }
                     },
                 )
                 if done_res.matched_count:
                     succeeded += 1
+                else:
+                    stale_dropped += 1
             except Exception as exc:
-                failed += 1
                 attempts = int(job.get("attempts") or 0) + 1
                 exhausted = attempts >= max_attempts
                 backoff = min(3600, 30 * (2 ** (attempts - 1)))
-                fail_filter: Dict[str, Any] = {"_id": job["_id"], "status": "processing"}
-                if claimed_rev is not None:
-                    fail_filter["task_revision"] = claimed_rev
-                self.tasks_col.update_one(
-                    fail_filter,
+                fail_res = self.tasks_col.update_one(
+                    own_filter,
                     {
                         "$set": {
                             "status": "failed" if exhausted else "pending",
                             "attempts": attempts,
                             "lease_until": None,
                             "claimed_by": None,
+                            "lease_id": None,
                             "next_run_at": None if exhausted else (datetime.now(timezone.utc) + timedelta(seconds=backoff)),
                             "last_error": f"{type(exc).__name__}: {exc}"[:200],
                             "updated_at": datetime.now(timezone.utc),
                         }
                     },
                 )
-        return {"processed": processed, "succeeded": succeeded, "failed": failed}
+                if fail_res.matched_count:
+                    failed += 1
+                else:
+                    stale_dropped += 1
+        return {"processed": processed, "succeeded": succeeded, "failed": failed, "stale_dropped": stale_dropped}

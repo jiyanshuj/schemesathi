@@ -17,6 +17,9 @@ import truststore
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 
+import categories as cat
+import indian_states as ist
+import source_requirements as sr
 from eligibility_engine import ApprovalStatus, EligibilityEngine, EvaluationStatus
 
 
@@ -51,19 +54,68 @@ class _DirectOnly(HTTPRedirectHandler):
         return None
 
 
-def text_of(url):
-    """Use the system trust store, including intermediate CA discovery on Windows."""
+def text_of(url, *, respect_robots: bool = False):
+    """Fetch official HTTPS .gov.in/.nic.in HTML/PDF with safe cross-.gov.in redirect handling."""
+    import ipaddress
+    import socket
+    from urllib.error import HTTPError
+    from urllib.parse import urljoin
+    from urllib.robotparser import RobotFileParser
+
     if not official(url):
         raise ValueError("Use a direct HTTPS government source")
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     opener = build_opener(ProxyHandler({}), _DirectOnly(), HTTPSHandler(context=context))
-    request = Request(url, headers={"User-Agent": "SchemeSathi/1.0 (official scheme catalogue verification)"})
-    with opener.open(request, timeout=15) as response:
-        if response.status != 200:
-            raise ValueError("Source unavailable")
-        content = response.read(8_000_001)
-        if len(content) > 8_000_000:
-            raise ValueError("Source too large")
+    agent = "SchemeSathi/1.0 (official scheme catalogue verification)"
+
+    current = url
+    visited = set()
+    content = b""
+    for _hop in range(4):
+        if current in visited or not official(current):
+            raise ValueError("Use a direct HTTPS government source")
+        visited.add(current)
+        host = urlsplit(current).hostname or ""
+        try:
+            for addr in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+                if not ipaddress.ip_address(addr[4][0]).is_global:
+                    raise ValueError("Private address blocked")
+        except socket.gaierror as exc:
+            raise ValueError(f"Host DNS unavailable: {host}") from exc
+        if respect_robots:
+            rp = RobotFileParser()
+            try:
+                with opener.open(Request(f"https://{host}/robots.txt", headers={"User-Agent": agent}), timeout=6) as rr:
+                    rp.parse(rr.read(200_000).decode("utf-8-sig", errors="replace").splitlines())
+            except HTTPError as rexc:
+                if rexc.code in (404, 410):
+                    rp.parse([])
+                else:
+                    raise ValueError("robots.txt unavailable") from rexc
+            except Exception:
+                rp.parse([])
+            if not rp.can_fetch(agent, current):
+                raise ValueError("Blocked by robots.txt")
+        request = Request(current, headers={"User-Agent": agent})
+        try:
+            with opener.open(request, timeout=12) as response:
+                if response.status != 200:
+                    raise ValueError("Source unavailable")
+                content = response.read(8_000_001)
+                if len(content) > 8_000_000:
+                    raise ValueError("Source too large")
+                break
+        except HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308) and exc.headers.get("Location"):
+                nxt = urljoin(current, exc.headers["Location"]).split("#", 1)[0]
+                exc.close()
+                if not official(nxt) or (urlsplit(nxt).hostname or "").endswith("myscheme.gov.in"):
+                    raise ValueError("Unsafe redirect target blocked") from None
+                current = nxt
+                continue
+            raise
+    else:
+        raise ValueError("Too many redirects")
     if content.startswith(b"%PDF"):
         from pypdf import PdfReader
         pdf = PdfReader(io.BytesIO(content))
@@ -72,7 +124,7 @@ def text_of(url):
         return {n: page.extract_text() for n, page in enumerate(pdf.pages, 1)}
     soup = BeautifulSoup(content, "html.parser")
     text = soup.get_text(" ", strip=True)
-    if urlsplit(url).hostname in {"pib.gov.in", "www.pib.gov.in"}:
+    if urlsplit(current).hostname in {"pib.gov.in", "www.pib.gov.in"}:
         # PIB appends a dynamic counter and site timestamp after the release.
         text = re.split(r"(?:Visitor Counter|आगंतुक पटल)\s*:", text, maxsplit=1, flags=re.I)[0].rstrip()
     return {None: text}
@@ -113,19 +165,85 @@ def validate_coverage(rules, passages):
 def _extract_numeric_magnitudes(text: str) -> set[float]:
     vals: set[float] = set()
     clean = (text or "").replace(",", "")
-    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(lakh|lac|crore)?", clean, re.I):
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?)?", clean, re.I):
         try:
             num = float(m.group(1))
         except ValueError:
             continue
         unit = (m.group(2) or "").lower()
-        if unit in ("lakh", "lac"):
+        if unit in ("lakh", "lakhs", "lac", "lacs"):
             vals.add(round(num * 100000.0, 2))
-        elif unit == "crore":
+        elif unit in ("crore", "crores"):
             vals.add(round(num * 10000000.0, 2))
         else:
             vals.add(round(num, 2))
     return vals
+
+
+_NUM = r"(\d+(?:\.\d+)?)\s*(lakhs?|lacs?|crores?)?"
+_CUES = (
+    ("upper_incl", r"not\s+(?:more|greater|older|higher)\s+than|no\s+(?:more|greater|older)\s+than|(?:must|shall|should)?\s*not\s+exceed(?:ing)?|up\s*to|upto|at\s+most|maximum|max\.?|within|not\s+(?:above|over)"),
+    ("lower_incl", r"not\s+(?:less|lower|younger)\s+than|no\s+(?:less|lower)\s+than|at\s+least|minimum|min\.?|not\s+(?:below|under)"),
+    ("lower_excl", r"(?:more|greater|older|higher)\s+than|above|over|exceeding|beyond"),
+    ("upper_excl", r"(?:less|lower|younger)\s+than|below|under|before"),
+)
+_CUE_RE = re.compile("|".join(f"(?P<{k}>{v})" for k, v in _CUES))
+_SUFFIX_LOWER = re.compile(r"^\s*(?:years?|yrs?|%|per\s*cent|percent|rupees?|rs\.?|hectares?|acres?)?\s*(?:\+|(?:or|and)\s+(?:more|above|over|older|upwards?|plus)(?!\s*(?:rs\.?|inr|₹)?\s*\d))")
+_SUFFIX_UPPER = re.compile(r"^\s*(?:years?|yrs?|%|per\s*cent|percent|rupees?|rs\.?|hectares?|acres?)?\s*(?:or|and)\s+(?:less|below|under|younger|lower)(?!\s*(?:rs\.?|inr|₹)?\s*\d)")
+_RANGE_AFTER = re.compile(r"^\s*(?:years?|yrs?|%|lakhs?)?\s*(?:to|-|–|—)\s*(?:rs\.?|inr|₹)?\s*\d")
+_RANGE_BEFORE = re.compile(r"\d(?:\.\d+)?\s*(?:lakhs?|lacs?|crores?)?\s*(?:years?|yrs?|%)?\s*(?:to|-|–|—)\s*(?:rs\.?|inr|₹)?\s*$")
+
+
+def _scaled(num: str, unit: str | None) -> float:
+    value = float(num)
+    unit = (unit or "").lower()
+    if unit.startswith(("lakh", "lac")):
+        value *= 100000.0
+    elif unit.startswith("crore"):
+        value *= 10000000.0
+    return round(value, 2)
+
+
+def _bound_kinds(text: str, target: float) -> set[str]:
+    """Comparison roles the quotation gives to `target`: lower_/upper_ + incl/excl, or 'unqualified'."""
+    clean = re.sub(r"(?<=\d),(?=\d)", "", (text or "").casefold())
+    kinds: set[str] = set()
+    for m in re.finditer(_NUM, clean):
+        if abs(_scaled(m.group(1), m.group(2)) - target) > 0.01:
+            continue
+        before, after = clean[max(0, m.start() - 45):m.start()], clean[m.end():m.end() + 40]
+        found: set[str] = set()
+        if _RANGE_AFTER.match(after):
+            found.add("lower_incl")          # "18 to 40", "between 18 and 40"
+        elif _RANGE_BEFORE.search(before):
+            found.add("upper_incl")
+        else:
+            cues = [c for c in _CUE_RE.finditer(before)
+                    if not re.search(r"\d", before[c.end():]) and len(before) - c.end() <= 22
+                    and not (sr._OWNED_BY_PREVIOUS.search(before[:c.start()]) and re.search(r"\b(?:and|or|but)\b", before[c.end():]))]
+            if cues:
+                found.add(cues[-1].lastgroup)
+        if _SUFFIX_LOWER.match(after):
+            found.add("lower_incl")
+        elif _SUFFIX_UPPER.match(after):
+            found.add("upper_incl")
+        kinds |= found or {"unqualified"}
+    return kinds
+
+
+def _check_bound(quote: str, target: float, *, lower: bool, exclusive: bool, label: str) -> str | None:
+    """None when the quotation states this exact bound; otherwise the rejection reason."""
+    kinds = _bound_kinds(quote, target)
+    if not kinds:
+        return f"{label} {target:g} not grounded in quotation"
+    side, other = ("lower_", "upper_") if lower else ("upper_", "lower_")
+    need = side + ("excl" if exclusive else "incl")
+    if any(k.startswith(other) for k in kinds):
+        return f"{label} {target:g} is stated with the opposite comparison direction (or conflicting wording)"
+    if need not in kinds:
+        stated = sorted(k for k in kinds if k != "unqualified") or ["no comparison wording"]
+        return f"{label} {target:g} requires {need.replace('_', ' ')} wording; quotation has {', '.join(stated)}"
+    return None
 
 
 def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
@@ -137,23 +255,23 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
     ctype = criterion.condition_type.value
     nums = _extract_numeric_magnitudes(q)
 
-    if criterion.min_value is not None:
-        target = round(float(criterion.min_value), 2)
-        if not any(abs(v - target) <= 0.01 for v in nums):
-            return False, f"min_value {criterion.min_value} not grounded in quotation"
-        if criterion.min_exclusive and not re.search(r"\b(?:above|more\s+than|greater\s+than|over|exceeding)\b", qf):
-            return False, "Strict lower bound lacks exclusive wording in quotation"
-
-    if criterion.max_value is not None:
-        target = round(float(criterion.max_value), 2)
-        if not any(abs(v - target) <= 0.01 for v in nums):
-            return False, f"max_value {criterion.max_value} not grounded in quotation"
-        if criterion.max_exclusive and not re.search(r"\b(?:below|less\s+than|under)\b", qf):
-            return False, "Strict upper bound lacks exclusive wording in quotation"
-        if re.search(r"\b(?:minimum|at\s+least)\s+" + str(int(target)) if target.is_integer() else "", qf):
-            # Reject inverted upper/lower bounds unless range ("between X and Y") is stated
-            if not re.search(r"\b(?:between|to|-|up\s*to|maximum|below|less\s+than|not\s+exceed)\b", qf):
-                return False, "Upper bound conflicts with minimum wording in quotation"
+    field = sr.criterion_field(criterion)
+    if field and ctype in ("age", "income", "disability") and sr.criterion_field(criterion) != {"age": "age", "income": "income", "disability": "disability_pct"}[ctype]:
+        return False, f"Rule field '{criterion.field_name}' conflicts with its {ctype} condition type"
+    for value, lower, exclusive, label in ((criterion.min_value, True, criterion.min_exclusive, "min_value"),
+                                           (criterion.max_value, False, criterion.max_exclusive, "max_value")):
+        if value is None:
+            continue
+        if field:
+            reason = sr.check_bound(
+                q, field, round(float(value), 2), lower=lower, exclusive=bool(exclusive), label=label,
+                criterion_is_annual="month" not in (criterion.field_name or "").casefold(),
+                field_name=criterion.field_name,
+            )
+        else:
+            reason = _check_bound(q, round(float(value), 2), lower=lower, exclusive=bool(exclusive), label=label)
+        if reason:
+            return False, reason
 
     if ctype == "gender" and criterion.allowed_values == ["Female"]:
         if re.search(r"\b(?:men\s+and\s+women|both\s+male\s+and\s+female|all\s+genders?)\b", qf):
@@ -162,8 +280,42 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
             return False, "Women/girl criterion not stated in quotation"
 
     if ctype == "state" and criterion.allowed_values:
-        if not any(v.casefold() in qf for v in criterion.allowed_values):
-            return False, f"State {criterion.allowed_values} absent from quotation"
+        if re.search(r"\b(?:rni\s+no|series\s+i+\s+no|g-2/rnp|gr/rnp|official\s+gazette|published\s+by\s+authority|governor\s+of|by\s+order\s+and\s+in\s+the\s+name)\b", qf):
+            return False, "Gazette/government boilerplate is not a state eligibility requirement"
+        if not ist.is_all_india_text(q):
+            mentions = ist.find_state_mentions_in_text(q, require_residence_context=True)
+            if not mentions:
+                # Fallback: require explicit residence wording alongside a state mention
+                any_mentions = ist.find_state_mentions_in_text(q)
+                if not any_mentions or not re.search(r"\b(?:residen\w*|domicile|citizens?|permanent|residing|natives?|born\s+in|belong\w*\s+to|local|state\s+of\s+[a-z]+\s+(?:only|resident)|applicants?\s+(?:of|from|residing))\b", qf):
+                    return False, "State mention lacks residence/eligibility context"
+                mentions = any_mentions
+            if not mentions:
+                return False, f"State {criterion.allowed_values} absent from quotation"
+            cov_err = sr.verify_value_set_coverage(criterion, q)
+            if cov_err:
+                return False, cov_err
+
+    if ctype == "age":
+        has_age_word = bool(re.search(r"\b(?:age|aged|years?|yrs?|birth|senior\s+citizen)\b", qf))
+        if not has_age_word:
+            return False, "Age rule quote must mention age or years"
+        has_explicit_age = bool(re.search(r"\b(?:age|aged|years?\s+of\s+age|yrs?\s+of\s+age|birth|senior\s+citizen)\b", qf))
+        if not has_explicit_age and re.search(r"\b(?:residen\w*|domicile|living|staying|experience|service|standing|operating|registered|continuously)\b", qf):
+            return False, "Duration of residence/service/experience is not an age requirement"
+
+    if ctype == "income":
+        if not re.search(r"\b(?:income|salary|wage|earning|rupee|rs\.?|inr|lakh|crore)\b|₹", qf):
+            return False, "Income requirement lacks currency/income wording in quotation"
+        if re.search(r"\b(?:per\s*month|monthly|p\.?\s*m\.?)\b|/\s*month\b", qf) and "month" not in (criterion.field_name or "").casefold():
+            return False, "Monthly income/salary threshold cannot ground an annual income limit"
+        subj_err = sr.check_income_subject(q, criterion.field_name)
+        if subj_err:
+            return False, subj_err
+        if criterion.max_value is not None and float(criterion.max_value) < 1000:
+            return False, f"Implausible annual income threshold {criterion.max_value}"
+        if criterion.min_value is not None and 0 < float(criterion.min_value) < 1000:
+            return False, f"Implausible annual income minimum {criterion.min_value}"
 
     if ctype == "category" and criterion.allowed_values:
         tokens = []
@@ -178,36 +330,44 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
                 tokens.append("other backward")
             elif vf == "ews":
                 tokens.append("economically weaker")
-        if not any(t in qf for t in tokens):
+        if not any(re.search(r"\b" + re.escape(t) + r"\b", qf) for t in tokens):
             return False, f"Social category {criterion.allowed_values} absent from quotation"
+        cov_err = sr.verify_value_set_coverage(criterion, q)
+        if cov_err:
+            return False, cov_err
 
     if ctype == "occupation" and criterion.allowed_values:
-        occ_syns = {
-            "student": ("student", "students", "scholarship", "vidyarthi", "enrol", "school", "college", "course"),
-            "farmer": ("farmer", "farmers", "cultivator", "kisan", "krishak", "agriculture", "agricultural", "landholding"),
-            "worker": ("worker", "labour", "labor", "shramik", "karmakaar", "unorganised", "unorganized", "construction"),
-        }
+        src_occs = {c for c, _, _ in cat.find_occupations_in_text(q)}
+        # Require at least one canonical occupation match (agricultural_worker != farmer!)
+        rule_occs = [cat.canonical_occupation(str(v)) for v in criterion.allowed_values]
         matched = False
-        for v in criterion.allowed_values:
-            vf = v.casefold()
-            if vf in qf:
+        for v, cv in zip(criterion.allowed_values, rule_occs):
+            if cv and (cv in src_occs or (cv == "worker" and "registered_worker" in src_occs)):
                 matched = True
-                break
-            for group_words in occ_syns.values():
-                if any(w in vf for w in group_words) and any(re.search(r"\b" + re.escape(w), qf) for w in group_words):
-                    matched = True
-                    break
-            if matched:
-                break
+            elif not cv and str(v).casefold() in qf:
+                matched = True
         if not matched:
             return False, f"Occupation {criterion.allowed_values} absent from quotation"
+        cov_err = sr.verify_value_set_coverage(criterion, q)
+        if cov_err:
+            return False, cov_err
 
-    if criterion.excluded_values and "income_tax" in criterion.field_name:
+    fn_cf = (criterion.field_name or "").casefold()
+    if re.search(r"vehicle|wheeler|\bcar\b|tractor|income_tax|govt_employee|government_employee|institutional_landholder", fn_cf):
+        pol_err = sr.verify_exclusion_polarity(criterion, criterion.field_name)
+        if pol_err:
+            return False, pol_err
+
+    if criterion.excluded_values and "income_tax" in fn_cf:
         if not re.search(r"tax", qf):
             return False, "Income tax exclusion absent from quotation"
-    if criterion.excluded_values and "govt_employee" in criterion.field_name:
-        if not re.search(r"government|govt|public\s+sector", qf):
+    if criterion.excluded_values and ("govt_employee" in fn_cf or "government_employee" in fn_cf):
+        if re.search(r"\bofficial\s+gazette\b", qf):
+            return False, "Gazette header is not a government employee exclusion"
+        if not (re.search(r"\b(?:government|govt\.?|public\s+sector)\b", qf) and re.search(r"\b(?:employee|employees|servant|servants|staff)\b", qf)):
             return False, "Government employee exclusion absent from quotation"
+        if not re.search(r"\b(?:not|exclud\w*|ineligib\w*|except|bar(?:red)?|prohibit\w*)\b", qf):
+            return False, "Government employee mention lacks exclusion wording"
 
     if ctype == "disability":
         if not re.search(r"\b(?:disab\w*|divyang|pwd|udid|handicap\w*|impair\w*)\b", qf):
@@ -218,33 +378,47 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
             return False, f"Community {criterion.allowed_values} absent from quotation"
 
     if ctype == "education" and criterion.allowed_values:
-        # Strict tier-to-synonyms mapping: a Graduate requirement must NEVER match a 'school' quote.
-        tier_syns = (
-            (("10th", "class 10", "matric", "ssc"), ("10th", "matriculation", "matric", "ssc", "class 10", "secondary examination")),
-            (("12th", "class 12", "higher secondary", "senior secondary", "hsc", "intermediate"), ("12th", "10+2", "higher secondary", "senior secondary", "hsc", "intermediate", "class 12")),
-            (("diploma", "iti", "polytechnic"), ("diploma", "iti", "polytechnic")),
-            (("postgraduate", "post graduate", "master"), ("postgraduate", "post graduate", "post-graduate", "master", "m.a", "m.sc", "m.com", "m.tech")),
-            (("graduate", "bachelor", "undergraduate", "degree"), ("graduate", "graduation", "bachelor", "undergraduate", "b.a", "b.sc", "b.com", "b.tech", "degree")),
-            (("vedic", "veda"), ("vedic", "veda", "pathasala")),
+        # Strict word-boundary tier mapping:
+        # - 'graduate' must NEVER match 'postgraduate' or 'undergraduate'
+        # - pursuing vs completed must align when explicitly stated
+        tier_patterns = (
+            (("10th", "class 10", "matric", "ssc"), r"\b(?:10th|matriculation|matric|ssc|class\s+10|secondary\s+examination)\b"),
+            (("12th", "class 12", "higher secondary", "senior secondary", "hsc", "intermediate"), r"\b(?:12th|10\+2|higher\s+secondary|senior\s+secondary|hsc|intermediate|class\s+12)\b"),
+            (("diploma", "iti", "polytechnic"), r"\b(?:diploma|iti|polytechnic)\b"),
+            (("postgraduate", "post graduate", "post-graduate", "master", "pg"), r"\b(?:post\s*-?\s*graduate|postgraduate|master(?:'?s)?|m\.?\s*(?:a|sc|com|tech|ba|ed)\b|\bpg\b)"),
+            (("undergraduate", "under graduate", "under-graduate", "ug"), r"\b(?:under\s*-?\s*graduate|undergraduate|\bug\b|(?:pursuing|enrolled\s+in|studying)\s+(?:a\s+)?(?:degree|bachelor|b\.?\s*(?:a|sc|com|tech|e|ba|ed)\b))"),
+            (("graduate", "graduation", "bachelor", "degree"), r"(?<!post)(?<!post\s)(?<!post-)(?<!under)(?<!under\s)(?<!under-)\b(?:graduate|graduation|bachelor(?:'?s)?|degree\s+holder|b\.?\s*(?:a|sc|com|tech|e|ba|ed)\b)"),
+            (("phd", "ph.d", "doctorate"), r"\b(?:ph\.?\s*d\.?|doctorate)\b"),
+            (("vedic", "veda"), r"\b(?:vedic|veda|pathasala)\b"),
         )
+        desc_cf = (criterion.description or "").casefold()
         matched_edu = False
         for v in criterion.allowed_values:
             vf = v.casefold().strip()
-            if vf in qf:
-                matched_edu = True
-                break
             matched_tier = False
-            for keys, syns in tier_syns:
-                if any(k in vf for k in keys):
+            for keys, pat in tier_patterns:
+                # Match specific compound keys before generic 'graduate'
+                if any(re.search(r"\b" + re.escape(k) + r"\b", vf) for k in keys):
                     matched_tier = True
-                    if any(re.search(r"\b" + re.escape(s) + r"\b", qf) for s in syns):
+                    target_qf = (
+                        re.sub(r"\b(?:post|under)\s*-?\s*graduate(?:\s+degree(?:\s+holders?)?)?\b", " ", qf)
+                        if keys[0] == "graduate"
+                        else qf
+                    )
+                    if re.search(pat, target_qf):
+                        # Distinguish pursuing vs completed when explicitly required in rule description
+                        if re.search(r"\b(?:pursuing|currently\s+enrolled|currently\s+studying)\b", desc_cf):
+                            if not re.search(r"\b(?:pursuing|enrolled|studying|appearing|under\s*-?\s*graduate)\b", qf):
+                                continue
+                        elif re.search(r"\b(?:completed|passed|degree\s+holder)\b", desc_cf) and re.search(r"\b(?:pursuing|currently\s+studying)\b", qf) and not re.search(r"\b(?:completed|passed|holder|graduate)\b", target_qf):
+                            continue
                         matched_edu = True
                     break
             if matched_edu:
                 break
             if not matched_tier:
                 words = [w for w in re.findall(r"[a-z0-9]{3,}", vf) if w not in {"pass", "course", "study", "full", "time"}]
-                if words and all(w in qf for w in words):
+                if words and all(re.search(r"\b" + re.escape(w) + r"\b", qf) for w in words):
                     matched_edu = True
                     break
         if not matched_edu:
@@ -267,28 +441,46 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
     return True, "ok"
 
 
-def detect_omitted_conditions(rules, source_text: str) -> list[str]:
-    """Detect mandatory conditions or exceptions in official text missing from extracted rules."""
+def detect_omitted_conditions(rules, source_text: str, qa_fn=None) -> list[str]:
+    """Detect individual mandatory conditions, bounds, and exclusions in official text missing from extracted rules."""
     sf = " ".join((source_text or "").split()).casefold()
     if not sf:
         return []
     all_c = list(criteria(rules.root_group))
     ctypes = {c.condition_type.value for c in all_c}
     fields = {c.field_name for c in all_c}
-    combined_rule_text = " ".join(
-        f"{c.field_name} {c.description} {' '.join(str(v) for v in (c.allowed_values or []))} {' '.join(str(v) for v in (c.excluded_values or []))}".casefold()
-        for c in all_c
-    )
+    # Structural evidence only: descriptions and questions never prove a condition was implemented.
+    combined_rule_text = " ".join(sr.structural_text(c) for c in all_c)
+    excl_text = combined_rule_text
     omitted: list[str] = []
 
+    # 1. Age presence AND both min/max bounds when a range is specified
     if "age" not in ctypes and re.search(r"\b(?:aged?\s*(?:between|above|below|under|up\s*to|\d{1,2}\s*(?:to|-)\s*\d{1,2})|minimum\s+age|maximum\s+age|years?\s+(?:of\s+age|or\s+(?:above|older)))\b", sf):
         omitted.append("omitted_condition: Source text states an age limit missing from extracted rules")
+    elif re.search(r"\b(?:between\s+\d{1,2}\s+and\s+\d{1,2}\s*years|aged?\s+\d{1,2}\s*(?:to|-|–)\s*\d{1,2}\s*years?)\b", sf):
+        age_rules = [c for c in all_c if c.condition_type.value == "age"]
+        if not any(c.min_value is not None for c in age_rules) or not any(c.max_value is not None for c in age_rules):
+            omitted.append("omitted_condition: Source text states an age range but extracted rules miss a bound")
+
     if "income" not in ctypes and re.search(r"\b(?:annual\s*(?:family\s*)?income|income\s*(?:limit|ceiling|not\s*exceed|below|up\s*to)|income\s+less\s+than)\b", sf):
         omitted.append("omitted_condition: Source text states an income limit missing from extracted rules")
-    if "disability" not in ctypes and re.search(r"\b(?:minimum\s+\d{2}\s*%\s*disab|divyang|benchmark\s+disabilit|\bpwd\s+(?:certificate|status)\b)\b", sf):
+    if "disability" not in ctypes and "disab" not in combined_rule_text and re.search(
+        r"\b(?:(?:minimum|at\s+least)\s+\d{2}\s*(?:%|per\s*cent|percent)\s*(?:of\s+)?disab|\d{2}\s*(?:%|per\s*cent|percent)\s*(?:or\s+(?:more|above)\s+)?(?:of\s+)?(?:disab|impair)|disabilit\w*\s+(?:of\s+)?(?:at\s+least\s+|minimum\s+)?\d{2}\s*(?:%|per\s*cent|percent)|divyang|benchmark\s+disabilit|pwd\s+(?:certificate|status))", sf):
         omitted.append("omitted_condition: Source text states a disability condition missing from extracted rules")
-    if not any(c.excluded_values for c in all_c) and re.search(r"\b(?:income[-\s]*tax\s*pay(?:er|ee)|government\s+employees?\s+(?:are\s+)?(?:not\s+eligible|excluded)|institutional\s+land\s*holders?\s+(?:are\s+)?excluded|not\s+(?:be\s+)?eligible\s+if)\b", sf):
-        omitted.append("omitted_condition: Source text states an exclusion rule missing from extracted rules")
+
+    # 2. Check EVERY distinct exclusion clause individually (not merely whether any exclusion exists)
+    exclusion_checks = (
+        ("income_tax_payer", r"\bincome[-\s]*tax\s*(?:pay(?:er|ee)s?|assessees?)\b|\b(?:pay|paying|assessed\s+to)\s+income[-\s]*tax\b", ("tax",)),
+        ("government_employee", r"\b(?:government|govt\.?)\s+employees?\s+(?:are\s+)?(?:not\s+eligible|excluded|ineligible)\b|\bexcluding\s+(?:government|govt\.?)\s+employees?\b", ("govt", "government", "public sector", "employee")),
+        ("institutional_landholder", r"\binstitutional\s+land\s*holders?\b", ("institutional", "land")),
+        ("existing_beneficiary", r"\b(?:already\s+(?:availing|receiving|enrolled|beneficiary)|receiving\s+(?:any\s+)?other\s+(?:pension|scholarship|benefit)|not\s+receiving\s+(?:any\s+)?pension)\b", ("already", "other", "existing", "pension", "scholarship", "one_account", "first_")),
+        ("creamy_layer", r"\bnon[-\s]*creamy\s+layer\b|\bcreamy\s+layer\b", ("creamy", "ncl")),
+        ("constitutional_post", r"\bconstitutional\s+posts?\b", ("constitutional", "mla", "mp", "minister")),
+    )
+    for label, pat, rule_keys in exclusion_checks:
+        if re.search(pat, sf) and not any(k in excl_text or k in combined_rule_text for k in rule_keys):
+            omitted.append(f"omitted_condition: Source text states exclusion '{label}' missing from extracted rules")
+
     if "category" not in ctypes and "social_category" not in fields and re.search(r"\b(?:(?:exclusively|only|meant)\s+for\s+(?:sc|st|obc|ews|scheduled\s+caste|scheduled\s+tribe)|(?:sc|st|obc)\s+(?:category\s+)?(?:students?|applicants?|candidates?)\s+only)\b", sf):
         omitted.append("omitted_condition: Source text restricts social category missing from extracted rules")
     if "gender" not in ctypes and re.search(r"\b(?:(?:exclusively|only)\s+for\s+(?:women|woman|female|girl|girls)|female\s+(?:applicants?|students?|candidates?)\s+only)\b", sf):
@@ -301,10 +493,51 @@ def detect_omitted_conditions(rules, source_text: str) -> list[str]:
         omitted.append("omitted_condition: Source text specifies a landholding threshold missing from extracted rules")
     if re.search(r"\b(?:minimum|at\s+least)\s+\d{2,3}\s*%\s*(?:marks|aggregate|attendance|score)\b", sf) and not any(k in combined_rule_text for k in ("marks", "attendance", "score", "aggregate")):
         omitted.append("omitted_condition: Source text specifies a minimum marks/attendance requirement missing from extracted rules")
+    if re.search(r"\b(?:domicile\s+of|residing\s+(?:in|for\s+at\s+least)\s+\d+\s*years?|resident\s+for\s+(?:at\s+least\s+)?\d+\s*years?)\b", sf) and not any(k in combined_rule_text for k in ("domicile", "residen", "years")):
+        omitted.append("omitted_condition: Source text specifies a domicile/residence duration missing from extracted rules")
+    if re.search(r"\b(?:rural\s+areas?\s+only|only\s+for\s+rural|urban\s+areas?\s+only|only\s+for\s+urban)\b", sf) and not any(k in combined_rule_text for k in ("rural", "urban", "area")):
+        omitted.append("omitted_condition: Source text specifies rural/urban area restriction missing from extracted rules")
+    if re.search(r"\b(?:bpl\s+(?:card|family|household|list)|below\s+poverty\s+line|antyodaya)\b", sf) and not any(k in combined_rule_text for k in ("bpl", "poverty", "antyodaya", "aay")):
+        omitted.append("omitted_condition: Source text specifies BPL/AAY household requirement missing from extracted rules")
+
+    # 2b. Any other negative/exclusionary clause must be reflected in at least one extracted rule.
+    stop = {"applicants", "applicant", "persons", "person", "scheme", "eligible", "shall", "must", "will", "those",
+            "that", "this", "with", "have", "been", "under", "other", "than", "from", "their", "which", "also"}
+    negative = re.compile(r"\b(?:not\s+eligible|ineligible|not\s+(?:be\s+)?(?:entitled|permitted|allowed|covered)|excluded?|"
+                          r"shall\s+not|must\s+not|cannot|other\s+than|except(?:ing)?)\b")
+    for clause in re.split(r"(?<=[.;!?])\s+", sf):
+        if not negative.search(sr.strip_comparison_negation(clause)):
+            continue
+        words = [w for w in re.findall(r"[a-z]{4,}", clause) if w not in stop and not negative.fullmatch(w)]
+        if words and sum(1 for w in words if w[:5] in combined_rule_text) / len(words) < 0.5:
+            label = "negative_clause: " + clause[:100]
+            if not any(label[:40] in o for o in omitted):
+                omitted.append("omitted_condition: Source text states an exclusion or exception not covered by extracted rules ('" + clause[:100] + "')")
+
+    # 2c. Field-aware structural comparison (bounds, residence, occupations, exclusions, polarity, income subject, grouping, exceptions).
+    omitted.extend(sr.omitted_requirements(rules, source_text))
+    # Deduplicate while preserving order
+    omitted = list(dict.fromkeys(omitted))
+
+    # 3. Optional local LLM completeness audit: ask for any uncaptured mandatory condition or exclusion.
+    if qa_fn is not None and not omitted:
+        try:
+            rule_summary = "; ".join(f"{c.condition_type.value}:{c.field_name}({c.description})" for c in all_c[:12])
+            ans = str(qa_fn(
+                source_text[:1800],
+                f"List any mandatory eligibility requirement or exclusion in the text NOT covered by: {rule_summary}. Answer NONE if all are covered.",
+            ) or "").strip()
+            if ans and ans.casefold() not in ("none", "no", "n/a", "all covered", "nothing", "unanswerable"):
+                low = ans.casefold()
+                if any(k in low for k in ("not ", "exclud", "only ", "must ", "minimum", "maximum", "below", "above", "income", "age", "tax", "widow", "rural", "urban", "bpl", "domicile", "diploma", "graduate", "marks")):
+                    if not any(tok in combined_rule_text for tok in re.findall(r"[a-z]{4,}", low)[:2]):
+                        omitted.append(f"omitted_condition_llm: Potential uncaptured condition '{ans[:120]}'")
+        except Exception:
+            pass
     return omitted
 
 
-def verify_scheme_rules_semantically(rules, passages, source_text: str | None = None) -> tuple[bool, list[str]]:
+def verify_scheme_rules_semantically(rules, passages, source_text: str | None = None, qa_fn=None) -> tuple[bool, list[str]]:
     """Run structural, semantic entailment, and omitted-condition verification."""
     errors: list[str] = []
     try:
@@ -334,7 +567,11 @@ def verify_scheme_rules_semantically(rules, passages, source_text: str | None = 
             errors.append(f"{c.rule_id}: {last_reason}")
 
     combined_source = source_text if source_text is not None else " ".join(p.quote for p in passages)
-    errors.extend(detect_omitted_conditions(rules, combined_source))
+    withdrawn = sr.detect_withdrawal_or_superseding(combined_source)
+    if withdrawn:
+        errors.append(f"scheme_withdrawn: official source states scheme or criteria withdrawn/superseded ('{withdrawn}')")
+        return False, errors
+    errors.extend(detect_omitted_conditions(rules, combined_source, qa_fn=qa_fn))
 
     return len(errors) == 0, errors
 
@@ -388,6 +625,11 @@ def guidance(doc, rules, profile):
     result["citations"] = citations
     result["rule_version"] = rules.rule_version
     result["source_url"] = citations[0]["url"] if citations else None
+    result["verification_level"] = doc.get("verification_level") or (
+        "machine_validated"
+        if (doc.get("approval_source") == "machine-verifier-v1" or rules.approved_by == "machine-verifier-v1")
+        else "human_reviewed"
+    )
     result["checklist"] = []
     result["criteria"] = []
     if not citations or result["status"] == EvaluationStatus.NEEDS_ADMIN_REVIEW:

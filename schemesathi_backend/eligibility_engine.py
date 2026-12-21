@@ -15,8 +15,11 @@ import math
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from pydantic import BaseModel, Field, field_validator
+
+import categories as cat
+import indian_states as ist
 
 
 # --------------------------------------------------------------------------- #
@@ -236,51 +239,14 @@ class CitizenProfile(BaseModel):
         return None
 
     def get_parsed_income(self) -> Optional[float]:
-        """Extract numeric annual income from number or string like '₹2,50,000' or '2.5 Lakh'."""
-        if self.annual_income is None or isinstance(self.annual_income, bool):
-            return None
-        if isinstance(self.annual_income, (int, float)):
-            val = float(self.annual_income)
-            return val if math.isfinite(val) and val >= 0 else None
+        """Extract exact numeric annual household income; returns None for ranges, missing, or malformed input."""
+        parsed = cat.parse_income_value(self.annual_income)
+        return parsed.exact_value
 
-        raw = str(self.annual_income).strip().casefold()
-        if not re.fullmatch(r"(?:₹|rs\.?\s*)?\s*[\d,]+(?:\.\d+)?\s*(?:lakh|lac|l|crore|cr)?", raw):
-            return None
-
-        # Check Lakh / Cr notations (reject mixed comma-thousand values like '1,25,000 Lakh')
-        lakh_match = re.search(r"([\d,]+(?:\.\d+)?)\s*(?:lakh|lac|l)$", raw)
-        if lakh_match:
-            if "," in lakh_match.group(1):
-                return None
-            try:
-                val = float(lakh_match.group(1)) * 100000.0
-                return val if math.isfinite(val) and val >= 0 else None
-            except ValueError:
-                return None
-
-        cr_match = re.search(r"([\d,]+(?:\.\d+)?)\s*(?:crore|cr)$", raw)
-        if cr_match:
-            if "," in cr_match.group(1):
-                return None
-            try:
-                val = float(cr_match.group(1)) * 10000000.0
-                return val if math.isfinite(val) and val >= 0 else None
-            except ValueError:
-                return None
-
-        num_str = re.sub(r"^(?:₹|rs\.?\s*)\s*", "", raw).strip()
-        # Reject malformed comma groupings such as '1,2,3' or '12,34'
-        if "," in num_str and not (
-            re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", num_str)
-            or re.fullmatch(r"\d{1,2}(?:,\d{2})*,\d{3}(?:\.\d+)?", num_str)
-        ):
-            return None
-        clean = num_str.replace(",", "")
-        try:
-            val = float(clean)
-            return val if math.isfinite(val) and val >= 0 else None
-        except ValueError:
-            return None
+    def get_income_range(self) -> Tuple[Optional[float], Optional[float], str]:
+        """Return ``(low, high, kind)`` for exact or ranged household income without taking a midpoint."""
+        parsed = cat.parse_income_value(self.annual_income)
+        return parsed.low, parsed.high, parsed.kind
 
 
 # --------------------------------------------------------------------------- #
@@ -354,9 +320,14 @@ def _meets_numeric_bounds(number: float, c: Criterion) -> bool:
 def _norm_for_field(val: Any, cond_type: ConditionType) -> str:
     normed = _norm(val)
     if cond_type == ConditionType.STATE:
-        return normed.removesuffix(" (nct)")
-    if cond_type == ConditionType.GENDER and normed == "women":
-        return "female"
+        cs = ist.canonical_state(str(val)) if val is not None else None
+        return _norm(cs) if cs else normed.removesuffix(" (nct)")
+    if cond_type == ConditionType.GENDER:
+        cg = cat.canonical_gender(str(val)) if val is not None else None
+        return _norm(cg) if cg else ("female" if normed == "women" else normed)
+    if cond_type == ConditionType.OCCUPATION:
+        co = cat.canonical_occupation(str(val)) if val is not None else None
+        return co if co else normed
     return normed
 
 
@@ -618,11 +589,14 @@ class EligibilityEngine:
             if t == ConditionType.AGE:
                 value = p.calculate_age()
             if t == ConditionType.INCOME:
-                value = p.get_parsed_income()
+                if cat.is_personal_income_field(c.field_name):
+                    value = answer  # Never substitute household annual_income for personal income
+                else:
+                    value = answer if answer is not None else p.get_parsed_income()
             if t == ConditionType.DOCUMENTS:
                 # Document criteria require an explicit answer, never infer from possession.
                 value = answer
-            if value is None or _norm(value) in ("", "unknown", "not provided", "not sure", "prefer not to disclose"):
+            if value is None or (not isinstance(value, (bool, int, float)) and _norm(value) in ("", "unknown", "not provided", "not sure", "prefer not to disclose")):
                 return unknown()
             ok = True
             if t == ConditionType.DATE:
@@ -632,24 +606,62 @@ class EligibilityEngine:
                     return unknown()
                 ok = (not c.min_date or day >= c.min_date) and (not c.max_date or day <= c.max_date)
             if c.min_value is not None or c.max_value is not None:
-                try:
-                    number = float(value)
-                except (TypeError, ValueError):
-                    return unknown()
-                if not math.isfinite(number):
-                    return unknown()
-                ok &= _meets_numeric_bounds(number, c)
+                if t == ConditionType.INCOME:
+                    parsed = cat.parse_income_value(value)
+                    if parsed.kind in ("missing", "invalid"):
+                        return unknown()
+                    if parsed.kind == "range":
+                        lo_ok = _meets_numeric_bounds(parsed.low, c)
+                        hi_ok = _meets_numeric_bounds(parsed.high, c)
+                        if lo_ok and hi_ok:
+                            ok = True
+                        elif (c.max_value is not None and (parsed.low >= c.max_value if c.max_exclusive else parsed.low > c.max_value)) or (
+                            c.min_value is not None and (parsed.high <= c.min_value if c.min_exclusive else parsed.high < c.min_value)
+                        ):
+                            ok = False
+                        else:
+                            return E.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
+                                rule_id=c.rule_id, field_name=c.field_name,
+                                question=c.question or "Your income range crosses the scheme limit. Please enter exact income.",
+                                description=c.description,
+                            ), None
+                    else:
+                        ok &= _meets_numeric_bounds(parsed.low, c)
+                else:
+                    try:
+                        number = float(value)
+                    except (TypeError, ValueError):
+                        return unknown()
+                    if not math.isfinite(number):
+                        return unknown()
+                    ok &= _meets_numeric_bounds(number, c)
             if c.allowed_values:
-                ok &= _norm_for_field(value, t) in (_norm_for_field(v, t) for v in c.allowed_values)
+                val_bool = cat.normalize_bool_answer(value)
+                allowed_bools = [cat.normalize_bool_answer(v) for v in c.allowed_values]
+                if val_bool is not None and all(b is not None for b in allowed_bools):
+                    ok &= val_bool in allowed_bools
+                else:
+                    ok &= _norm_for_field(value, t) in [_norm_for_field(v, t) for v in c.allowed_values]
             if c.excluded_values:
-                ok &= _norm_for_field(value, t) not in (_norm_for_field(v, t) for v in c.excluded_values)
+                val_bool = cat.normalize_bool_answer(value)
+                excl_bools = [cat.normalize_bool_answer(v) for v in c.excluded_values]
+                if val_bool is not None and all(b is not None for b in excl_bools):
+                    ok &= val_bool not in excl_bools
+                else:
+                    ok &= _norm_for_field(value, t) not in [_norm_for_field(v, t) for v in c.excluded_values]
             if c.exact_value is not None:
-                ok &= _norm_for_field(value, t) == _norm_for_field(c.exact_value, t)
+                val_bool = cat.normalize_bool_answer(value)
+                exact_bool = cat.normalize_bool_answer(c.exact_value)
+                if val_bool is not None and exact_bool is not None:
+                    ok &= val_bool == exact_bool
+                else:
+                    ok &= _norm_for_field(value, t) == _norm_for_field(c.exact_value, t)
             if not (c.allowed_values or c.excluded_values or c.min_date or c.max_date) and all(
                     v is None for v in [c.min_value, c.max_value, c.exact_value]):
-                if _norm(value) not in ("true", "yes", "1", "false", "no", "0"):
+                val_bool = cat.normalize_bool_answer(value)
+                if val_bool is None:
                     return unknown()
-                ok = _norm(value) in ("true", "yes", "1")
+                ok = val_bool
             return (E.ELIGIBLE if ok else E.INELIGIBLE), c.description, None, None
 
         # Built-in demographic criteria
@@ -731,17 +743,20 @@ class EligibilityEngine:
             allowed = [_norm(s) for s in (c.allowed_values or [])]
             if not allowed or any(a in ("all india", "india", "central", "national", "all") for a in allowed):
                 return EvaluationStatus.ELIGIBLE, "Open to all Indian residents", None, None
-            
+
             if not p.state:
                 q = c.question or "Please select your state of residence."
                 item = MissingInfoItem(
                     rule_id=c.rule_id, field_name="state", question=q, description=c.description
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
-            
+
+            p_canon = ist.canonical_state(p.state)
+            allowed_canon = {ist.canonical_state(s) for s in (c.allowed_values or [])}
+            allowed_canon.discard(None)
             p_state = _norm(p.state).removesuffix(" (nct)")
-            allowed = [state.removesuffix(" (nct)") for state in allowed]
-            if p_state in allowed:
+            allowed_norm = [state.removesuffix(" (nct)") for state in allowed]
+            if (p_canon and p_canon in allowed_canon) or p_state in allowed_norm:
                 return EvaluationStatus.ELIGIBLE, f"Resident of {p.state} ({c.description})", None, None
             else:
                 return (
@@ -751,21 +766,72 @@ class EligibilityEngine:
                     None,
                 )
 
-        # 4. INCOME
+        # 4. INCOME (subject-aware: never substitute household annual_income for personal income; supports ranges)
         if t == ConditionType.INCOME:
-            income = p.get_parsed_income()
-            if income is None:
-                q = c.question or "What is your annual family income?"
+            is_personal = cat.is_personal_income_field(c.field_name)
+            is_student = cat.canonical_occupation(p.occupation) == "student"
+            if is_personal:
+                raw_inc = answer  # strictly scheme_answers[rule_id or field_name], NEVER p.annual_income
+                default_q = (
+                    c.question
+                    or "What is the applicant's personal annual income (excluding family income)?"
+                )
+                missing_field = c.field_name
+                subj_label = "Personal income"
+            else:
+                raw_inc = answer if answer is not None else p.annual_income
+                default_q = c.question or (
+                    "What is your annual household/family income?"
+                    if is_student
+                    else "What is your annual household income?"
+                )
+                missing_field = "annual_income" if c.field_name in ("annual_income", "income", "household_income", "family_income") else c.field_name
+                subj_label = "Annual household income"
+
+            parsed = cat.parse_income_value(raw_inc)
+            if parsed.kind in ("missing", "invalid"):
                 item = MissingInfoItem(
-                    rule_id=c.rule_id, field_name="annual_income", question=q, description=c.description
+                    rule_id=c.rule_id, field_name=missing_field, question=default_q, description=c.description
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
-            
+
+            if parsed.kind == "range":
+                lo_ok = _meets_numeric_bounds(parsed.low, c)
+                hi_ok = _meets_numeric_bounds(parsed.high, c)
+                if lo_ok and hi_ok:
+                    return (
+                        EvaluationStatus.ELIGIBLE,
+                        f"{subj_label} range (₹{int(parsed.low):,}–₹{int(parsed.high):,}) satisfies limit ({c.description})",
+                        None,
+                        None,
+                    )
+                if (c.max_value is not None and (parsed.low >= c.max_value if c.max_exclusive else parsed.low > c.max_value)) or (
+                    c.min_value is not None and (parsed.high <= c.min_value if c.min_exclusive else parsed.high < c.min_value)
+                ):
+                    return (
+                        EvaluationStatus.INELIGIBLE,
+                        f"{subj_label} range (₹{int(parsed.low):,}–₹{int(parsed.high):,}) violates limit ({c.description})",
+                        None,
+                        None,
+                    )
+                return (
+                    EvaluationStatus.NEEDS_MORE_INFORMATION,
+                    "",
+                    MissingInfoItem(
+                        rule_id=c.rule_id,
+                        field_name=missing_field,
+                        question=c.question or f"Your income range (₹{int(parsed.low):,}–₹{int(parsed.high):,}) crosses the scheme threshold. Please provide your exact income.",
+                        description=c.description,
+                    ),
+                    None,
+                )
+
+            income = parsed.low
             if c.max_value is not None and (income >= c.max_value if c.max_exclusive else income > c.max_value):
                 cmp_txt = "at or above strict ceiling" if c.max_exclusive else "exceeds maximum threshold"
                 return (
                     EvaluationStatus.INELIGIBLE,
-                    f"Annual income (₹{int(income):,}) {cmp_txt} of ₹{int(c.max_value):,} ({c.description})",
+                    f"{subj_label} (₹{int(income):,}) {cmp_txt} of ₹{int(c.max_value):,} ({c.description})",
                     None,
                     None,
                 )
@@ -773,13 +839,13 @@ class EligibilityEngine:
                 cmp_txt = "at or below strict floor" if c.min_exclusive else "is below required minimum"
                 return (
                     EvaluationStatus.INELIGIBLE,
-                    f"Annual income (₹{int(income):,}) {cmp_txt} of ₹{int(c.min_value):,}",
+                    f"{subj_label} (₹{int(income):,}) {cmp_txt} of ₹{int(c.min_value):,}",
                     None,
                     None,
                 )
             return (
                 EvaluationStatus.ELIGIBLE,
-                f"Annual income (₹{int(income):,}) meets limit (₹{int(c.max_value or 0):,})",
+                f"{subj_label} (₹{int(income):,}) meets limit (₹{int(c.max_value or 0):,})",
                 None,
                 None,
             )
@@ -789,20 +855,20 @@ class EligibilityEngine:
             allowed = [_norm(x) for x in (c.allowed_values or [])]
             if not allowed or "any" in allowed or "all" in allowed:
                 return EvaluationStatus.ELIGIBLE, "Open to all occupations", None, None
-            
-            if not p.occupation:
+
+            occ_val = answer if answer is not None else p.occupation
+            if not occ_val or cat.is_unknown_value(occ_val):
                 q = c.question or "What is your current occupation (e.g. Student, Farmer, Self-employed)?"
                 item = MissingInfoItem(
                     rule_id=c.rule_id, field_name="occupation", question=q, description=c.description
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
-            
-            p_occ = _norm(p.occupation)
-            if p_occ.split(" (")[0] in allowed:
-                return EvaluationStatus.ELIGIBLE, f"Occupation '{p.occupation}' matches requirement", None, None
+
+            if cat.occupation_matches(str(occ_val), c.allowed_values or []):
+                return EvaluationStatus.ELIGIBLE, f"Occupation '{occ_val}' matches requirement", None, None
             return (
                 EvaluationStatus.INELIGIBLE,
-                f"Occupation '{p.occupation}' does not match scheme requirement ({', '.join(c.allowed_values)})",
+                f"Occupation '{occ_val}' does not match scheme requirement ({', '.join(c.allowed_values)})",
                 None,
                 None,
             )
@@ -828,7 +894,7 @@ class EligibilityEngine:
                     return EvaluationStatus.ELIGIBLE, f"Institution requirement met: {inst}", None, None
                 return EvaluationStatus.INELIGIBLE, f"Institution '{inst}' does not meet requirement: {c.description}", None, None
             
-            # General course / study level (check both education_course & study_level without losing matches)
+            # General course / study level with strict tier, pursuing-vs-completed, and min-vs-exact checks
             candidate_vals = [ans] if ans else [v for v in (p.education_course, p.study_level) if v]
             if not candidate_vals:
                 q = c.question or "What course or education qualification are you currently enrolled in?"
@@ -837,15 +903,80 @@ class EligibilityEngine:
                 )
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
 
-            for candidate in candidate_vals:
-                if _norm(candidate) in allowed:
-                    return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
             if any(_norm(candidate) in ("other", "specify", "partial", "ambiguous") for candidate in candidate_vals):
                 q = c.question or f"Please clarify your education level or course for: {c.description}"
                 return EvaluationStatus.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
                     rule_id=c.rule_id, field_name="education_course", question=q, description=c.description
                 ), None
+
+            desc_cf = (c.description or "").casefold()
+            rule_is_min = bool(re.search(r"\b(?:minimum|at\s+least|or\s+above|or\s+higher|and\s+above)\b", desc_cf))
+            rule_requires_pursuing = bool(re.search(r"\b(?:pursuing|currently\s+studying|currently\s+enrolled|enrolled\s+in|undergraduate)\b", desc_cf))
+            rule_requires_completed = bool(re.search(r"\b(?:passed|completed|degree\s+holder|holder|pass\b|graduate\s+degree)\b", desc_cf)) and not rule_requires_pursuing
+
+            def _edu_tier_info(raw_txt: str) -> tuple[Optional[int], Optional[str], str]:
+                t_cf = _norm(raw_txt)
+                is_pursuing = bool(re.search(r"\b(?:pursuing|studying|enrolled|appearing|current(?:ly)?)\b", t_cf))
+                is_completed = bool(re.search(r"\b(?:passed|completed|pass|holder|awarded)\b", t_cf)) and not is_pursuing
+                # Word-boundary checks: 'graduate' must NEVER match 'undergraduate' or 'postgraduate'.
+                if re.search(r"\b(?:ph\s*d|phd|doctorate)\b", t_cf):
+                    return 6, "phd", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:post\s*graduate|postgraduate|pg\b|master(?:'?s)?|m\.?\s*(?:a|sc|com|tech|ba|ed)\b)\b", t_cf):
+                    return 5, "postgraduate", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:under\s*graduate|undergraduate|ug\b)\b", t_cf):
+                    return 3, "undergraduate", "pursuing" if (is_pursuing or not is_completed) else "completed"
+                if re.search(r"\b(?:b\.?\s*(?:a|sc|com|tech|e|ba|ed)\b|bachelor(?:'?s)?)\b", t_cf):
+                    if is_pursuing:
+                        return 3, "undergraduate", "pursuing"
+                    return 4, "graduate", "completed" if is_completed else "unspecified"
+                if re.search(r"\b(?:graduate|graduation)\b", t_cf):
+                    if is_pursuing:
+                        return 3, "undergraduate", "pursuing"
+                    return 4, "graduate", "completed" if is_completed else "unspecified"
+                if re.search(r"\b(?:diploma|iti|polytechnic)\b", t_cf):
+                    return 2, "diploma", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:12th|class\s*12|10\s*\+\s*2|higher\s+secondary|senior\s+secondary|hsc|intermediate)\b", t_cf):
+                    return 1, "12th", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                if re.search(r"\b(?:10th|class\s*10|matric(?:ulation)?|ssc|secondary)\b", t_cf):
+                    return 0, "10th", "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+                return None, None, "pursuing" if is_pursuing else ("completed" if is_completed else "unspecified")
+
+            allowed_raw = [x for x in (c.allowed_values or []) if x and str(x).strip()]
+            # Match candidate against each allowed requirement strictly
+            pursuing_mismatch = False
+            for candidate in candidate_vals:
+                c_rank, c_tier, c_state = _edu_tier_info(candidate)
+                for req_val in allowed_raw:
+                    r_rank, r_tier, r_state = _edu_tier_info(req_val)
+                    req_pursuing = rule_requires_pursuing or r_state == "pursuing" or r_tier == "undergraduate"
+                    req_completed = rule_requires_completed or r_state == "completed"
+                    if c_tier is not None and r_tier is not None:
+                        if req_pursuing and c_state == "completed":
+                            pursuing_mismatch = True
+                            continue
+                        if req_completed and c_state == "pursuing":
+                            pursuing_mismatch = True
+                            continue
+                        if c_tier == r_tier:
+                            return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
+                        # Higher qualification only satisfies when rule explicitly allows minimum/or above
+                        if rule_is_min and c_rank is not None and r_rank is not None and c_rank > r_rank:
+                            if req_completed and c_state == "pursuing":
+                                pursuing_mismatch = True
+                                continue
+                            # Do not let undergraduate (rank 3) satisfy graduate (rank 4); rank > r_rank prevents that.
+                            return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' meets minimum requirement '{req_val}'", None, None
+                    elif _norm(candidate) == _norm(req_val):
+                        return EvaluationStatus.ELIGIBLE, f"Education qualification '{candidate}' matches requirement", None, None
+
             val = candidate_vals[0]
+            if pursuing_mismatch:
+                return (
+                    EvaluationStatus.INELIGIBLE,
+                    f"Education status '{val}' does not match whether completed or currently pursuing qualification is required: {c.description}",
+                    None,
+                    None,
+                )
             return (
                 EvaluationStatus.INELIGIBLE,
                 f"Education qualification '{val}' does not match required: {', '.join(c.allowed_values or [c.description])}",
@@ -899,31 +1030,36 @@ class EligibilityEngine:
 
         # 9. DISABILITY (PwD)
         if t == ConditionType.DISABILITY:
-            is_pwd = _norm(p.pwd_status) in ("yes", "true", "1", "pwd")
-            if _norm(p.pwd_status) not in ("true","false","yes","no","1","0","pwd"):
-                q = c.question or "Do you have a Person with Disability (PwD) certificate?"
-                item = MissingInfoItem(
-                    rule_id=c.rule_id, field_name="pwd_status", question=q, description=c.description
-                )
-                return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
-            
-            if not is_pwd:
+            pwd_bool = cat.normalize_bool_answer(p.pwd_status)
+            if pwd_bool is None and _norm(p.pwd_status) == "pwd":
+                pwd_bool = True
+            has_pct_bound = c.min_value is not None or c.max_value is not None
+            pct = p.disability_percentage
+            if pwd_bool is False:
                 return EvaluationStatus.INELIGIBLE, "Scheme is restricted to Persons with Disabilities (PwD)", None, None
-            
-            if c.min_value is not None or c.max_value is not None:
-                pct = p.disability_percentage
-                if pct is None:
-                    q = c.question or "What is your certified disability percentage?"
-                    item = MissingInfoItem(
-                        rule_id=c.rule_id, field_name="disability_percentage", question=q, description=c.description
-                    )
-                    return EvaluationStatus.NEEDS_MORE_INFORMATION, "", item, None
+            if has_pct_bound and pct is not None:
                 if c.min_value is not None and (pct <= c.min_value if c.min_exclusive else pct < c.min_value):
                     rel = "strictly above" if c.min_exclusive else "minimum required"
                     return EvaluationStatus.INELIGIBLE, f"Disability percentage ({pct}%) does not meet {rel} {c.min_value}%", None, None
                 if c.max_value is not None and (pct >= c.max_value if c.max_exclusive else pct > c.max_value):
                     rel = "strictly below" if c.max_exclusive else "maximum allowed"
                     return EvaluationStatus.INELIGIBLE, f"Disability percentage ({pct}%) exceeds {rel} {c.max_value}%", None, None
+                return EvaluationStatus.ELIGIBLE, f"Disability percentage ({pct}%) meets requirement", None, None
+            if pwd_bool is None:
+                if has_pct_bound:
+                    q = c.question or "What is your certified disability percentage?"
+                    return EvaluationStatus.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
+                        rule_id=c.rule_id, field_name="disability_percentage", question=q, description=c.description
+                    ), None
+                q = c.question or "Do you have a Person with Disability (PwD) certificate?"
+                return EvaluationStatus.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
+                    rule_id=c.rule_id, field_name="pwd_status", question=q, description=c.description
+                ), None
+            if has_pct_bound and pct is None:
+                q = c.question or "What is your certified disability percentage?"
+                return EvaluationStatus.NEEDS_MORE_INFORMATION, "", MissingInfoItem(
+                    rule_id=c.rule_id, field_name="disability_percentage", question=q, description=c.description
+                ), None
             return EvaluationStatus.ELIGIBLE, "Disability requirement met", None, None
 
         # 10. CUSTOM / BESPOKE QUESTIONS
@@ -1134,20 +1270,25 @@ class StructuredRuleExtractor:
         llm_name: Optional[str] = None
         rule_counter = 1
 
-        # 1. State condition
-        if state and _norm(state) not in ("all india", "national", "central", "all"):
-            conditions.append(
-                Criterion(
-                    rule_id=f"{scheme_key}_state_{rule_counter}",
-                    condition_type=ConditionType.STATE,
-                    field_name="state",
-                    description=f"Must be a resident of {state}",
-                    allowed_values=[state],
-                    question=f"Are you a permanent resident of {state}?",
-                    is_clear=True,
+        # 1. State condition: extract strictly from explicit residence/domicile text
+        # (never infer domicile eligibility solely from the publishing state government).
+        if not ist.is_all_india_text(raw_elig_clean):
+            res_mentions = ist.find_state_mentions_in_text(raw_elig_clean, require_residence_context=True)
+            pos_states = list(dict.fromkeys(m.state for m in res_mentions if not m.negated))
+            if pos_states:
+                label = ", ".join(pos_states)
+                conditions.append(
+                    Criterion(
+                        rule_id=f"{scheme_key}_state_{rule_counter}",
+                        condition_type=ConditionType.STATE,
+                        field_name="state",
+                        description=f"Must be a resident of {label}",
+                        allowed_values=pos_states,
+                        question=f"Are you a permanent resident of {label}?",
+                        is_clear=True,
+                    )
                 )
-            )
-            rule_counter += 1
+                rule_counter += 1
 
         # 2. Heuristic extraction of Age range (e.g. "between 18 and 35 years", "above 18 years", "more than 60 years", "8-19")
         age_between = re.search(r"(?:between|age(?:d)?)\s*(\d{1,2})\s*(?:and|to|-)\s*(\d{1,2})\s*(?:years|yrs)?", elig_text, re.I)
@@ -1170,8 +1311,28 @@ class StructuredRuleExtractor:
             else:
                 warnings.append(f"Inconsistent age range found: {min_a} > {max_a}")
         else:
+            def _is_non_age_duration(match: Optional[re.Match]) -> bool:
+                if not match:
+                    return True
+                start = max(0, match.start() - 48)
+                end = min(len(elig_text), match.end() + 48)
+                pre = elig_text[start:match.start()].lower()
+                post = elig_text[match.end():end].lower()
+                # If 'age'/'aged' explicitly sits right before, keep it; otherwise reject residence/experience durations.
+                if re.search(r"\b(?:age|aged|birth)\b", pre[-18:]) or re.search(r"\bof\s+age\b", post[:16]):
+                    return False
+                if re.search(r"\b(?:residen\w*|domicile|living|staying|experience|service|standing|operating|registered|functioning|established|period\s+of|working|minimum\s+period)\b", pre):
+                    return True
+                if re.search(r"\b(?:of\s+(?:residen\w*|domicile|experience|service|standing)|in\s+(?:the\s+)?state|continuously|preceding|prior\s+to)\b", post):
+                    return True
+                return False
+
             above_age = re.search(r"(above|more\s*than|greater\s*than|minimum|at\s*least|age\s*is|age\s*should\s*be\s*more\s*than)\s*(\d{1,2})\s*(?:years|yrs)?", elig_text, re.I)
+            if _is_non_age_duration(above_age):
+                above_age = None
             upper_age = re.search(r"(up\s*to|maximum\s*age|below|less\s*than|under|not\s*exceed(?:ing)?)\s*(\d{1,2})\s*(?:years|yrs)", elig_text, re.I)
+            if _is_non_age_duration(upper_age):
+                upper_age = None
             if above_age or upper_age:
                 min_a = float(above_age.group(2)) if above_age else None
                 min_exc = bool(above_age and re.fullmatch(r"above|more\s*than|greater\s*than|age\s*should\s*be\s*more\s*than", above_age.group(1), re.I))
@@ -1218,8 +1379,8 @@ class StructuredRuleExtractor:
             )
             rule_counter += 1
 
-        # 3. Gender restriction heuristic
-        if re.search(r"\b(women|female|girl|widow|kanya|kalyani)\b", elig_text + " " + name, re.I) and not re.search(r"\bmen and women\b", elig_text, re.I):
+        # 3. Gender restriction heuristic (require explicit eligibility text, never title alone)
+        if re.search(r"\b(women|female|girl|girls|widow|kanya|kalyani)\b", elig_text, re.I) and not re.search(r"\bmen\s+and\s+women\b|\bboth\s+male\s+and\s+female\b|\ball\s+genders?\b", elig_text, re.I):
             conditions.append(
                 Criterion(
                     rule_id=f"{scheme_key}_gender_{rule_counter}",
@@ -1233,28 +1394,46 @@ class StructuredRuleExtractor:
             )
             rule_counter += 1
 
-        # 4. Income limit heuristic (e.g. "income does not exceed 2.5 lakh" or "income below 2,00,000")
-        inc_match = re.search(r"income\s*(not\s*exceed(?:ing)?|less\s*than|below|up\s*to)\s*(?:rs\.?|inr|₹)?\s*([\d\.,]+)\s*(lakh|lac)?", elig_text, re.I)
+        # 4. Income limit heuristic (subject-aware: distinguishes personal vs household/family income)
+        inc_match = re.search(
+            r"(?:(?P<subj>personal|individual|applicant'?s?\s+own|family|household)\s+(?:annual\s+)?)?"
+            r"income\s*(?:of\s+the\s+(?P<subj2>family|household|applicant)\s*)?(?:should\s+|shall\s+|must\s+)?(?:is\s+)?"
+            r"(?P<op>not\s*exceed(?:ing)?|less\s*than|below|up\s*to)\s*(?:rs\.?|inr|₹)?\s*(?P<amt>[\d,]+(?:\.\d+)?)\s*(?P<unit>lakhs?|lacs?|crores?)?",
+            elig_text,
+            re.I,
+        )
         if inc_match:
-            inc_op = inc_match.group(1)
+            tail = elig_text[inc_match.end():inc_match.end() + 24].lower()
+            is_monthly = bool(re.search(r"^\s*(?:/-)?\s*(?:per\s*month|monthly|p\.?\s*m\.?|/\s*month)\b", tail))
+            subj_raw = (inc_match.group("subj") or inc_match.group("subj2") or "").casefold()
+            is_personal_subj = any(k in subj_raw for k in ("personal", "individual", "own", "applicant"))
+            inc_op = inc_match.group("op")
             inc_exc = bool(re.fullmatch(r"less\s*than|below", inc_op, re.I))
-            raw_amt = inc_match.group(2).replace(",", "")
-            is_lakh = bool(inc_match.group(3))
+            raw_amt = inc_match.group("amt").replace(",", "")
+            unit = (inc_match.group("unit") or "").lower()
+            mult = 100000.0 if unit in ("lakh", "lakhs", "lac", "lacs") else (10000000.0 if unit in ("crore", "crores") else 1.0)
             try:
-                limit = float(raw_amt) * (100000.0 if is_lakh else 1.0)
-                conditions.append(
-                    Criterion(
-                        rule_id=f"{scheme_key}_income_{rule_counter}",
-                        condition_type=ConditionType.INCOME,
-                        field_name="annual_income",
-                        description=f"Annual family income {'below' if inc_exc else 'up to'} ₹{int(limit):,}",
-                        max_value=limit,
-                        max_exclusive=inc_exc,
-                        question=f"Is your annual family income {'below' if inc_exc else 'up to'} ₹{int(limit):,}?",
-                        is_clear=True,
+                limit = float(raw_amt) * mult
+                if is_monthly:
+                    warnings.append(f"Monthly income threshold detected (not annual): {inc_match.group(0)}")
+                elif limit < 1000:
+                    warnings.append(f"Implausible annual income value ignored: {inc_match.group(0)}")
+                else:
+                    inc_field = "personal_annual_income" if is_personal_subj else "annual_income"
+                    inc_label = "Annual personal income" if is_personal_subj else "Annual family income"
+                    conditions.append(
+                        Criterion(
+                            rule_id=f"{scheme_key}_income_{rule_counter}",
+                            condition_type=ConditionType.INCOME,
+                            field_name=inc_field,
+                            description=f"{inc_label} {'below' if inc_exc else 'up to'} ₹{int(limit):,}",
+                            max_value=limit,
+                            max_exclusive=inc_exc,
+                            question=f"Is your {inc_label.lower()} {'below' if inc_exc else 'up to'} ₹{int(limit):,}?",
+                            is_clear=True,
+                        )
                     )
-                )
-                rule_counter += 1
+                    rule_counter += 1
             except ValueError:
                 warnings.append(f"Failed to parse income limit: {inc_match.group(0)}")
 
@@ -1359,8 +1538,9 @@ class StructuredRuleExtractor:
             )
             rule_counter += 1
 
-        # 7. Occupation heuristic (Student, Farmer, Artisan, Worker, etc.)
-        if re.search(r"\b(student|scholarship|vidyarthi|shiksha|chhatravritti)\b", elig_text + " " + name, re.I):
+        # 7. Occupation heuristic (Student, Farmer, Unemployed, Artisan, Worker, etc.)
+        # Never infer mandatory occupation restrictions solely from scheme title.
+        if re.search(r"\b(student|students|vidyarthi|shiksha|chhatravritti)\b", elig_text, re.I):
             conditions.append(
                 Criterion(
                     rule_id=f"{scheme_key}_occ_{rule_counter}",
@@ -1373,7 +1553,33 @@ class StructuredRuleExtractor:
                 )
             )
             rule_counter += 1
-        elif re.search(r"\b(farmer|cultivator|kisan|krishak)\b", elig_text + " " + name, re.I):
+        elif re.search(r"\b(unemployed|job\s*seekers?)\b", elig_text, re.I):
+            conditions.append(
+                Criterion(
+                    rule_id=f"{scheme_key}_occ_{rule_counter}",
+                    condition_type=ConditionType.OCCUPATION,
+                    field_name="occupation",
+                    description="Must be unemployed / job seeker",
+                    allowed_values=["Unemployed"],
+                    question="Are you currently unemployed or a job seeker?",
+                    is_clear=True,
+                )
+            )
+            rule_counter += 1
+        elif re.search(r"\b(agricultural\s+(?:worker|workers|labourer|labourers|laborer|laborers)|farm\s+(?:worker|labourer))\b", elig_text, re.I) and not re.search(r"\b(farmer|farmers|cultivator|kisan|krishak)\b", elig_text, re.I):
+            conditions.append(
+                Criterion(
+                    rule_id=f"{scheme_key}_occ_{rule_counter}",
+                    condition_type=ConditionType.OCCUPATION,
+                    field_name="occupation",
+                    description="Must be an agricultural worker / labourer",
+                    allowed_values=["Agricultural Worker"],
+                    question="Are you an agricultural worker or farm labourer?",
+                    is_clear=True,
+                )
+            )
+            rule_counter += 1
+        elif re.search(r"\b(farmer|farmers|cultivator|cultivators|kisan|krishak)\b", elig_text, re.I):
             conditions.append(
                 Criterion(
                     rule_id=f"{scheme_key}_occ_{rule_counter}",
@@ -1386,14 +1592,14 @@ class StructuredRuleExtractor:
                 )
             )
             rule_counter += 1
-        elif re.search(r"\b(construction\s*worker|shramik|karmakaar|labor\s*department|labour\s*department|unorganized\s*worker)\b", elig_text + " " + name, re.I):
+        elif re.search(r"\b(construction\s*worker|shramik|karmakaar|labor\s*department|labour\s*department|unorgani[sz]ed\s*worker|registered\s*worker)\b", elig_text, re.I):
             conditions.append(
                 Criterion(
                     rule_id=f"{scheme_key}_occ_{rule_counter}",
                     condition_type=ConditionType.OCCUPATION,
                     field_name="occupation",
                     description="Must be a registered construction/labour/unorganized worker",
-                    allowed_values=["Daily Wage / Construction", "Labor", "Worker", "Unorganized Worker"],
+                    allowed_values=["Registered Worker", "Daily Wage / Construction", "Labor", "Worker"],
                     question="Are you or your parent a registered labour/construction worker?",
                     is_clear=True,
                 )
@@ -1408,11 +1614,34 @@ class StructuredRuleExtractor:
                 Criterion(
                     rule_id=f"{scheme_key}_pwd_{rule_counter}",
                     condition_type=ConditionType.DISABILITY,
-                    field_name="pwd_status",
+                    field_name="disability_percentage" if min_pct is not None else "pwd_status",
                     description=f"Must have a disability (PwD){f' (minimum {int(min_pct)}%)' if min_pct else ''}",
                     min_value=min_pct,
-                    allowed_values=["Yes", "yes"],
-                    question="Do you have a person with disability (PwD) certificate?",
+                    allowed_values=["Yes", "yes"] if min_pct is None else None,
+                    question="What is your certified disability percentage?" if min_pct is not None else "Do you have a person with disability (PwD) certificate?",
+                    is_clear=True,
+                )
+            )
+            rule_counter += 1
+
+        # 7b-ii. Preserve explicit "Age ... OR ... Disability ..." alternative as an OR group
+        if re.search(r"\b(?:age|aged|years?(?:\s+of\s+age)?)\b[^.;]{0,30}\bor\b[^.;]{0,40}\b(?:disab\w*|divyang|pwd)\b", elig_text, re.I):
+            age_c = next((c for c in conditions if c.condition_type == ConditionType.AGE), None)
+            pwd_c = next((c for c in conditions if c.condition_type == ConditionType.DISABILITY), None)
+            if age_c and pwd_c:
+                conditions = [c for c in conditions if c is not age_c and c is not pwd_c]
+                subgroups.append(ConditionGroup(operator=RuleOperator.OR, conditions=[age_c, pwd_c]))
+
+        # 7b-iii. Vehicle ownership exclusion
+        if re.search(r"\b(?:four[-\s]?wheel\w*|car|tractor|motor\s*vehicle)\b[^.;]{0,35}\b(?:not\s+eligible|ineligible|excluded?)\b|\b(?:not\s+eligible|ineligible|excluded?)\b[^.;]{0,35}\b(?:four[-\s]?wheel\w*|car|tractor|motor\s*vehicle)\b", elig_text, re.I):
+            conditions.append(
+                Criterion(
+                    rule_id=f"{scheme_key}_excl_vehicle_{rule_counter}",
+                    condition_type=ConditionType.CUSTOM,
+                    field_name="owns_four_wheeler",
+                    description="Four-wheeler owners are excluded",
+                    excluded_values=["Yes"],
+                    question="Do you or your household own a four-wheeler?",
                     is_clear=True,
                 )
             )
@@ -1803,21 +2032,29 @@ class StructuredRuleExtractor:
             has_unclear = True
             warnings.append(f"Partial extraction: {len(unmapped_clauses)} clause(s) require manual/source review.")
 
-        # Parse required documents (never split on individual digits like 'Class 10th' or 'Form 16')
+        # Parse required documents (never split on individual digits like 'Class 10th' or 'Form 16',
+        # and skip markdown headings or generic catch-all prose lines).
         required_docs: List[DocumentRequirement] = []
         if docs_text:
             raw_doc_items = re.split(r"(?:[\n\r•;]+|(?<![\w/+.-])\d+\.\s+|(?<![\w])-\s+|,\s*)", docs_text)
+            skip_doc_re = re.compile(
+                r"^(?:documents?\s+required(?:\s+at\s+(?:the\s+)?application\s+stage)?|required\s+documents?|supporting\s+documents?|list\s+of\s+documents?|other\s+(?:relevant\s+)?documents?|any\s+(?:other\s+)?documents?\s+(?:as\s+)?required.*)$",
+                re.I,
+            )
             for item in raw_doc_items:
-                clean_item = item.strip(" .,-()").strip()
-                if len(clean_item) > 2:
-                    mandatory = bool(re.search(r"mandatory|essential|must possess|at the time of application", clean_item, re.I))
-                    required_docs.append(
-                        DocumentRequirement(
-                            doc_name=clean_item,
-                            mandatory_at_application=mandatory,
-                            description=clean_item,
-                        )
+                clean_item = re.sub(r"^[#*\s]+|[#*\s]+$", "", item).strip(" .,-():*#").strip()
+                if len(clean_item) <= 2 or len(clean_item) > 120:
+                    continue
+                if skip_doc_re.match(clean_item):
+                    continue
+                mandatory = bool(re.search(r"mandatory|essential|must possess|at the time of application", clean_item, re.I))
+                required_docs.append(
+                    DocumentRequirement(
+                        doc_name=clean_item,
+                        mandatory_at_application=mandatory,
+                        description=clean_item,
                     )
+                )
 
         # Build StructuredSchemeRules (never auto-approves uncertain items)
         approval_status = ApprovalStatus.APPROVED if auto_approve and not has_unclear else (

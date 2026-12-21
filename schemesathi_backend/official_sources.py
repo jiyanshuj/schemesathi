@@ -123,9 +123,26 @@ class Host:
             if e.code in (301, 302, 303, 307, 308) and redirects and e.headers.get("Location"):
                 target = public_url(urljoin(url, e.headers["Location"]))
                 e.close()
-                if (target and urlsplit(target).hostname == self.hostname
-                        and (size == LIMIT and self.robots.can_fetch(AGENT, target)
-                             or size != LIMIT and urlsplit(target).path == "/robots.txt")):
+                if target and size == LIMIT:
+                    target_host = urlsplit(target).hostname
+                    if target_host == self.hostname and self.robots.can_fetch(AGENT, target):
+                        return self.get(target, size, redirects - 1)
+                    if target_host and target_host != self.hostname and official(target):
+                        # Follow legitimate cross-host .gov.in/.nic.in redirects using the target host's own robots/IP/TLS guards.
+                        other = Host(target_host)
+                        other.robots = RobotFileParser()
+                        try:
+                            raw_r, _ = other.get(f"https://{target_host}/robots.txt", 500000, redirects=1)
+                            other.robots.parse(raw_r.decode("utf-8-sig", errors="replace").splitlines())
+                            other.delay = max(other.delay, other.robots.crawl_delay(AGENT) or 0)
+                        except HTTPError as rexc:
+                            if rexc.code not in (404, 410):
+                                raise ValueError("unsafe_redirect") from None
+                            other.robots.parse([])
+                        if not other.robots.can_fetch(AGENT, target):
+                            raise ValueError("robots_disallow") from None
+                        return other.get(target, size, redirects - 1)
+                elif target and size != LIMIT and urlsplit(target).hostname == self.hostname and urlsplit(target).path == "/robots.txt":
                     return self.get(target, size, redirects - 1)
                 raise ValueError("unsafe_redirect") from None
             if e.code in (429, 503):
