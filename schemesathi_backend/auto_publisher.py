@@ -20,6 +20,10 @@ from official_sources import candidate_links, public_url
 from state_directories import DIRECTORIES
 
 
+# Bump whenever the semantic verifier becomes stricter; audit_published_rules.py reports older records.
+VERIFIER_VERSION = 2
+
+
 def _sentence_windows(page_text: str) -> List[str]:
     clean = " ".join((page_text or "").split())
     if not clean:
@@ -453,6 +457,7 @@ class AutoRulePublisher:
             "approval_status": ee.ApprovalStatus.APPROVED.value,
             "verification_level": "machine_validated",
             "approval_source": "machine-verifier-v1",
+            "verifier_version": VERIFIER_VERSION,
             "structured_rules": rules.model_dump(mode="json"),
             "revision": version,
             "published": True,
@@ -471,6 +476,7 @@ class AutoRulePublisher:
         event = {
             "action": "auto_approve",
             "reviewer": "machine-verifier-v1",
+            "verifier_version": VERIFIER_VERSION,
             "at": now,
             "revision": version,
             "source_url": target_url,

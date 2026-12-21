@@ -41,6 +41,49 @@ def _required_env(name: str) -> str:
     return value
 
 
+_STATE_ALIASES = {
+    'mp': 'Madhya Pradesh', 'up': 'Uttar Pradesh', 'mh': 'Maharashtra', 'rj': 'Rajasthan', 'gj': 'Gujarat',
+    'dl': 'Delhi', 'hr': 'Haryana', 'pb': 'Punjab', 'ka': 'Karnataka', 'tn': 'Tamil Nadu', 'ap': 'Andhra Pradesh',
+    'ts': 'Telangana', 'uk': 'Uttarakhand', 'wb': 'West Bengal', 'br': 'Bihar', 'cg': 'Chhattisgarh',
+    'jh': 'Jharkhand', 'od': 'Odisha', 'ga': 'Goa', 'kl': 'Kerala', 'as': 'Assam', 'hp': 'Himachal Pradesh',
+    'jk': 'Jammu and Kashmir', 'ar': 'Arunachal Pradesh', 'mn': 'Manipur', 'ml': 'Meghalaya', 'mz': 'Mizoram',
+    'nl': 'Nagaland', 'sk': 'Sikkim', 'tr': 'Tripura', 'la': 'Ladakh', 'py': 'Puducherry', 'ch': 'Chandigarh',
+    'an': 'Andaman and Nicobar Islands', 'ld': 'Lakshadweep', 'dnhdd': 'Dadra and Nagar Haveli and Daman and Diu',
+    'orissa': 'Odisha', 'pondicherry': 'Puducherry', 'uttaranchal': 'Uttarakhand', 'nct of delhi': 'Delhi',
+}
+
+
+def _norm_state(value: str) -> str:
+    value = re.sub(r"[.]", "", (value or "").casefold().replace("&", " and "))
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", value).split())
+
+
+def resolve_state_name(state: str, available) -> Optional[str]:
+    """Resolve a user/worker supplied state to exactly one available state, or None.
+
+    Case, punctuation and '&'/'and' are ignored; common abbreviations (MP, UP...) are supported.
+    A fragment is accepted only when exactly one state matches, so 'Pradesh' stays unresolved.
+    """
+    key = _norm_state(state)
+    if not key:
+        return None
+    if key in ('central', 'all india', 'national', 'centre', 'union', 'india'):
+        return CENTRAL
+    names = {_norm_state(name): name for name in available}
+    if key in names:
+        return names[key]
+    alias = _STATE_ALIASES.get(key)
+    if alias and _norm_state(alias) in names:
+        return names[_norm_state(alias)]
+    if len(key) < 4:
+        return None
+    words = f" {key} "
+    candidates = {name for norm, name in names.items()
+                  if norm.startswith(key + " ") or f" {key} " in f" {norm} " or norm.startswith(key)
+                  or f" {norm} " in words}
+    return candidates.pop() if len(candidates) == 1 else None
+
+
 class RateLimiter:
     """Global, thread-safe pacing. A 429 from any thread slows down ALL threads."""
 
@@ -130,24 +173,7 @@ class MySchemeScraper:
         return list(self.states.keys())
 
     def _resolve_state(self, state: str) -> Optional[str]:
-        state = state.strip()
-        key = state.lower()
-        if key in ('central', 'all india', 'national', 'centre', 'union'):
-            return CENTRAL
-        aliases = {'mp': 'Madhya Pradesh', 'm.p.': 'Madhya Pradesh', 'up': 'Uttar Pradesh', 'u.p.': 'Uttar Pradesh',
-                   'mh': 'Maharashtra', 'rj': 'Rajasthan', 'gj': 'Gujarat', 'dl': 'Delhi', 'hr': 'Haryana',
-                   'pb': 'Punjab', 'ka': 'Karnataka', 'tn': 'Tamil Nadu', 'ap': 'Andhra Pradesh',
-                   'ts': 'Telangana', 'uk': 'Uttarakhand', 'wb': 'West Bengal', 'br': 'Bihar',
-                   'cg': 'Chhattisgarh', 'jh': 'Jharkhand', 'od': 'Odisha', 'ga': 'Goa', 'kl': 'Kerala'}
-        if key in aliases:
-            return aliases[key]
-        if state in self.states:
-            return state
-        for available in self.states:
-            # Short fragments such as 'a' or 'ar' must never resolve to an arbitrary state.
-            if len(key) >= 4 and (key in available.lower() or available.lower() in key):
-                return available
-        return None
+        return resolve_state_name(state, self.states)
 
     # -------------------------------------------------------------- HTTP layer
     def _retry_after(self, response, attempt: int) -> float:

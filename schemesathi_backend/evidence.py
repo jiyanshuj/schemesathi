@@ -17,6 +17,7 @@ import truststore
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 
+import source_requirements as sr
 from eligibility_engine import ApprovalStatus, EligibilityEngine, EvaluationStatus
 
 
@@ -185,10 +186,10 @@ _CUES = (
     ("upper_excl", r"(?:less|lower|younger)\s+than|below|under|before"),
 )
 _CUE_RE = re.compile("|".join(f"(?P<{k}>{v})" for k, v in _CUES))
-_SUFFIX_LOWER = re.compile(r"^\s*(?:years?|yrs?|%|per\s*cent|percent|rupees?|rs\.?|hectares?|acres?)?\s*(?:\+|(?:or|and)\s+(?:more|above|over|older|upwards?|plus))")
-_SUFFIX_UPPER = re.compile(r"^\s*(?:years?|yrs?|%|per\s*cent|percent|rupees?|rs\.?|hectares?|acres?)?\s*(?:or|and)\s+(?:less|below|under|younger|lower)")
-_RANGE_AFTER = re.compile(r"^\s*(?:years?|yrs?|%|lakhs?)?\s*(?:to|-|–|—|and)\s*(?:rs\.?|inr|₹)?\s*\d")
-_RANGE_BEFORE = re.compile(r"\d(?:\.\d+)?\s*(?:lakhs?|lacs?|crores?)?\s*(?:years?|yrs?|%)?\s*(?:to|-|–|—|and)\s*(?:rs\.?|inr|₹)?\s*$")
+_SUFFIX_LOWER = re.compile(r"^\s*(?:years?|yrs?|%|per\s*cent|percent|rupees?|rs\.?|hectares?|acres?)?\s*(?:\+|(?:or|and)\s+(?:more|above|over|older|upwards?|plus)(?!\s*(?:rs\.?|inr|₹)?\s*\d))")
+_SUFFIX_UPPER = re.compile(r"^\s*(?:years?|yrs?|%|per\s*cent|percent|rupees?|rs\.?|hectares?|acres?)?\s*(?:or|and)\s+(?:less|below|under|younger|lower)(?!\s*(?:rs\.?|inr|₹)?\s*\d)")
+_RANGE_AFTER = re.compile(r"^\s*(?:years?|yrs?|%|lakhs?)?\s*(?:to|-|–|—)\s*(?:rs\.?|inr|₹)?\s*\d")
+_RANGE_BEFORE = re.compile(r"\d(?:\.\d+)?\s*(?:lakhs?|lacs?|crores?)?\s*(?:years?|yrs?|%)?\s*(?:to|-|–|—)\s*(?:rs\.?|inr|₹)?\s*$")
 
 
 def _scaled(num: str, unit: str | None) -> float:
@@ -216,7 +217,8 @@ def _bound_kinds(text: str, target: float) -> set[str]:
             found.add("upper_incl")
         else:
             cues = [c for c in _CUE_RE.finditer(before)
-                    if not re.search(r"\d", before[c.end():]) and len(before) - c.end() <= 22]
+                    if not re.search(r"\d", before[c.end():]) and len(before) - c.end() <= 22
+                    and not (sr._OWNED_BY_PREVIOUS.search(before[:c.start()]) and re.search(r"\b(?:and|or|but)\b", before[c.end():]))]
             if cues:
                 found.add(cues[-1].lastgroup)
         if _SUFFIX_LOWER.match(after):
@@ -251,15 +253,18 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
     ctype = criterion.condition_type.value
     nums = _extract_numeric_magnitudes(q)
 
-    if criterion.min_value is not None:
-        reason = _check_bound(q, round(float(criterion.min_value), 2), lower=True,
-                              exclusive=bool(criterion.min_exclusive), label="min_value")
-        if reason:
-            return False, reason
-
-    if criterion.max_value is not None:
-        reason = _check_bound(q, round(float(criterion.max_value), 2), lower=False,
-                              exclusive=bool(criterion.max_exclusive), label="max_value")
+    field = sr.criterion_field(criterion)
+    if field and ctype in ("age", "income", "disability") and sr.criterion_field(criterion) != {"age": "age", "income": "income", "disability": "disability_pct"}[ctype]:
+        return False, f"Rule field '{criterion.field_name}' conflicts with its {ctype} condition type"
+    for value, lower, exclusive, label in ((criterion.min_value, True, criterion.min_exclusive, "min_value"),
+                                           (criterion.max_value, False, criterion.max_exclusive, "max_value")):
+        if value is None:
+            continue
+        if field:
+            reason = sr.check_bound(q, field, round(float(value), 2), lower=lower, exclusive=bool(exclusive), label=label,
+                                    criterion_is_annual="month" not in (criterion.field_name or "").casefold())
+        else:
+            reason = _check_bound(q, round(float(value), 2), lower=lower, exclusive=bool(exclusive), label=label)
         if reason:
             return False, reason
 
@@ -423,15 +428,9 @@ def detect_omitted_conditions(rules, source_text: str, qa_fn=None) -> list[str]:
     all_c = list(criteria(rules.root_group))
     ctypes = {c.condition_type.value for c in all_c}
     fields = {c.field_name for c in all_c}
-    excl_text = " ".join(
-        f"{c.field_name} {c.description} {' '.join(str(v) for v in (c.excluded_values or []))}".casefold()
-        for c in all_c
-        if c.excluded_values or "not " in (c.description or "").casefold() or "exclud" in (c.description or "").casefold()
-    )
-    combined_rule_text = " ".join(
-        f"{c.field_name} {c.description} {' '.join(str(v) for v in (c.allowed_values or []))} {' '.join(str(v) for v in (c.excluded_values or []))}".casefold()
-        for c in all_c
-    )
+    # Structural evidence only: descriptions and questions never prove a condition was implemented.
+    combined_rule_text = " ".join(sr.structural_text(c) for c in all_c)
+    excl_text = combined_rule_text
     omitted: list[str] = []
 
     # 1. Age presence AND both min/max bounds when a range is specified
@@ -486,13 +485,16 @@ def detect_omitted_conditions(rules, source_text: str, qa_fn=None) -> list[str]:
     negative = re.compile(r"\b(?:not\s+eligible|ineligible|not\s+(?:be\s+)?(?:entitled|permitted|allowed|covered)|excluded?|"
                           r"shall\s+not|must\s+not|cannot|other\s+than|except(?:ing)?)\b")
     for clause in re.split(r"(?<=[.;!?])\s+", sf):
-        if not negative.search(clause):
+        if not negative.search(sr.strip_comparison_negation(clause)):
             continue
         words = [w for w in re.findall(r"[a-z]{4,}", clause) if w not in stop and not negative.fullmatch(w)]
         if words and sum(1 for w in words if w[:5] in combined_rule_text) / len(words) < 0.5:
             label = "negative_clause: " + clause[:100]
             if not any(label[:40] in o for o in omitted):
                 omitted.append("omitted_condition: Source text states an exclusion or exception not covered by extracted rules ('" + clause[:100] + "')")
+
+    # 2c. Field-aware structural comparison (bounds, residence, exclusions, grouping, exceptions).
+    omitted.extend(sr.omitted_requirements(rules, source_text))
 
     # 3. Optional local LLM completeness audit: ask for any uncaptured mandatory condition or exclusion.
     if qa_fn is not None and not omitted:
