@@ -217,9 +217,14 @@ class BackgroundEligibilityMatcher:
 
         query: Dict[str, Any] = self._public_filter(today_iso)
         if profile.state and profile.state.strip().lower() != "all states":
-            escaped = re.escape(profile.state.strip())
+            import indian_states as ist
+            canon = ist.canonical_state(profile.state)
+            state_terms = [re.escape(profile.state.strip())]
+            if canon and canon != ist.CENTRAL and canon.casefold() != profile.state.strip().casefold():
+                state_terms.append(re.escape(canon))
+            state_pat = "^(?:" + "|".join(state_terms) + ")$"
             query["$or"] = [
-                {"state": re.compile(f"^{escaped}$", re.IGNORECASE)},
+                {"state": re.compile(state_pat, re.IGNORECASE)},
                 {"state": re.compile(r"^(all\s*india|national|central)$", re.IGNORECASE)},
                 {"data.level": re.compile(r"central", re.IGNORECASE)},
             ]

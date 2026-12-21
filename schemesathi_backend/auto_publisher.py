@@ -16,12 +16,13 @@ from urllib.parse import urlsplit
 
 import eligibility_engine as ee
 import evidence
+import source_requirements as sr
 from official_sources import candidate_links, public_url
 from state_directories import DIRECTORIES
 
 
 # Bump whenever the semantic verifier becomes stricter; audit_published_rules.py reports older records.
-VERIFIER_VERSION = 2
+VERIFIER_VERSION = 3
 
 
 def _sentence_windows(page_text: str) -> List[str]:
@@ -408,6 +409,12 @@ class AutoRulePublisher:
         if missing:
             return False, missing
 
+        # Check for official withdrawal/cancellation/superseding notice before accepting any rules
+        full_source_text = "\n".join(str(v) for v in page_map.values())
+        withdrawn_notice = sr.detect_withdrawal_or_superseding(full_source_text)
+        if withdrawn_notice:
+            return False, [f"scheme_withdrawn: official source states scheme or criteria withdrawn/superseded ('{withdrawn_notice}')"]
+
         # Drop markdown heading / generic header artifacts from required_documents so coverage stays exact.
         heading_re = re.compile(r"(?i)^(?:documents?\s+required(?:\s+at\s+(?:the\s+)?application\s+stage)?|required\s+documents?|supporting\s+documents?|list\s+of\s+documents?)$")
         rules = rules.model_copy(
@@ -419,7 +426,6 @@ class AutoRulePublisher:
             }
         )
         passages = [evidence.Passage.model_validate(g) for g in grouped_passages.values()]
-        full_source_text = "\n".join(str(v) for v in page_map.values())
         ok_sem, sem_errors = evidence.verify_scheme_rules_semantically(
             rules, passages, source_text=full_source_text, qa_fn=self.qa_fn
         )
@@ -430,9 +436,9 @@ class AutoRulePublisher:
         version = int(doc.get("revision") or 0) + 1
         rules.rule_version = version
         rules.approval_status = ee.ApprovalStatus.APPROVED
-        rules.approved_by = "machine-verifier-v1"
+        rules.approved_by = f"machine-verifier-v{VERIFIER_VERSION}"
         rules.approved_at = now
-        rules.approval_notes = "Auto-verified against live official source quotations and semantic rule check"
+        rules.approval_notes = "Auto-verified against live official source quotations and bidirectional semantic check"
         rules.source_url = target_url
         rules.last_verified_at = now
 
@@ -456,7 +462,7 @@ class AutoRulePublisher:
         fields = {
             "approval_status": ee.ApprovalStatus.APPROVED.value,
             "verification_level": "machine_validated",
-            "approval_source": "machine-verifier-v1",
+            "approval_source": f"machine-verifier-v{VERIFIER_VERSION}",
             "verifier_version": VERIFIER_VERSION,
             "structured_rules": rules.model_dump(mode="json"),
             "revision": version,
@@ -475,7 +481,7 @@ class AutoRulePublisher:
         }
         event = {
             "action": "auto_approve",
-            "reviewer": "machine-verifier-v1",
+            "reviewer": f"machine-verifier-v{VERIFIER_VERSION}",
             "verifier_version": VERIFIER_VERSION,
             "at": now,
             "revision": version,
@@ -600,11 +606,14 @@ class AutoRulePublisher:
                         attempts = int(doc.get("auto_verify_attempts") or 0) + 1
                         backoff_mins = min(24 * 60, 30 * (2 ** min(attempts - 1, 5)))
                         skipped_reasons[key] = errors[:3]
+                        is_withdrawn = any(e.startswith("scheme_withdrawn:") for e in errors)
+                        is_conflict = any(e.startswith(("polarity_mismatch:", "subject_mismatch:", "unsupported_addition:", "logical_grouping:")) for e in errors)
+                        status_tag = "expired_or_withdrawn" if is_withdrawn else ("evidence_conflict" if is_conflict else "unverified_retained")
                         self.collection.update_one(
                             {"_id": doc["_id"], "published": {"$ne": True}},
                             {
                                 "$set": {
-                                    "auto_verify_status": "unverified_retained",
+                                    "auto_verify_status": status_tag,
                                     "auto_verify_errors": errors[:5],
                                     "auto_verify_attempts": attempts,
                                     "last_auto_verify_at": step_now,

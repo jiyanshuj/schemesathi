@@ -17,6 +17,8 @@ import truststore
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 
+import categories as cat
+import indian_states as ist
 import source_requirements as sr
 from eligibility_engine import ApprovalStatus, EligibilityEngine, EvaluationStatus
 
@@ -261,8 +263,11 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
         if value is None:
             continue
         if field:
-            reason = sr.check_bound(q, field, round(float(value), 2), lower=lower, exclusive=bool(exclusive), label=label,
-                                    criterion_is_annual="month" not in (criterion.field_name or "").casefold())
+            reason = sr.check_bound(
+                q, field, round(float(value), 2), lower=lower, exclusive=bool(exclusive), label=label,
+                criterion_is_annual="month" not in (criterion.field_name or "").casefold(),
+                field_name=criterion.field_name,
+            )
         else:
             reason = _check_bound(q, round(float(value), 2), lower=lower, exclusive=bool(exclusive), label=label)
         if reason:
@@ -277,10 +282,19 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
     if ctype == "state" and criterion.allowed_values:
         if re.search(r"\b(?:rni\s+no|series\s+i+\s+no|g-2/rnp|gr/rnp|official\s+gazette|published\s+by\s+authority|governor\s+of|by\s+order\s+and\s+in\s+the\s+name)\b", qf):
             return False, "Gazette/government boilerplate is not a state eligibility requirement"
-        if not any(re.search(r"\b" + re.escape(v.casefold()) + r"\b", qf) for v in criterion.allowed_values):
-            return False, f"State {criterion.allowed_values} absent from quotation"
-        if not re.search(r"\b(?:residen\w*|domicile|citizens?|permanent|residing|natives?|born\s+in|belong\w*\s+to|local|state\s+of\s+[a-z]+\s+(?:only|resident)|applicants?\s+(?:of|from|residing))\b", qf):
-            return False, "State mention lacks residence/eligibility context"
+        if not ist.is_all_india_text(q):
+            mentions = ist.find_state_mentions_in_text(q, require_residence_context=True)
+            if not mentions:
+                # Fallback: require explicit residence wording alongside a state mention
+                any_mentions = ist.find_state_mentions_in_text(q)
+                if not any_mentions or not re.search(r"\b(?:residen\w*|domicile|citizens?|permanent|residing|natives?|born\s+in|belong\w*\s+to|local|state\s+of\s+[a-z]+\s+(?:only|resident)|applicants?\s+(?:of|from|residing))\b", qf):
+                    return False, "State mention lacks residence/eligibility context"
+                mentions = any_mentions
+            if not mentions:
+                return False, f"State {criterion.allowed_values} absent from quotation"
+            cov_err = sr.verify_value_set_coverage(criterion, q)
+            if cov_err:
+                return False, cov_err
 
     if ctype == "age":
         has_age_word = bool(re.search(r"\b(?:age|aged|years?|yrs?|birth|senior\s+citizen)\b", qf))
@@ -293,8 +307,11 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
     if ctype == "income":
         if not re.search(r"\b(?:income|salary|wage|earning|rupee|rs\.?|inr|lakh|crore)\b|₹", qf):
             return False, "Income requirement lacks currency/income wording in quotation"
-        if re.search(r"\b(?:per\s*month|monthly|p\.?\s*m\.?)\b|/\s*month\b", qf) and "annual" in (criterion.field_name or "").casefold():
+        if re.search(r"\b(?:per\s*month|monthly|p\.?\s*m\.?)\b|/\s*month\b", qf) and "month" not in (criterion.field_name or "").casefold():
             return False, "Monthly income/salary threshold cannot ground an annual income limit"
+        subj_err = sr.check_income_subject(q, criterion.field_name)
+        if subj_err:
+            return False, subj_err
         if criterion.max_value is not None and float(criterion.max_value) < 1000:
             return False, f"Implausible annual income threshold {criterion.max_value}"
         if criterion.min_value is not None and 0 < float(criterion.min_value) < 1000:
@@ -315,32 +332,36 @@ def verify_rule_against_passage(criterion, quote: str) -> tuple[bool, str]:
                 tokens.append("economically weaker")
         if not any(re.search(r"\b" + re.escape(t) + r"\b", qf) for t in tokens):
             return False, f"Social category {criterion.allowed_values} absent from quotation"
+        cov_err = sr.verify_value_set_coverage(criterion, q)
+        if cov_err:
+            return False, cov_err
 
     if ctype == "occupation" and criterion.allowed_values:
-        occ_syns = {
-            "student": ("student", "students", "scholarship", "vidyarthi", "enrol", "school", "college", "course"),
-            "farmer": ("farmer", "farmers", "cultivator", "kisan", "krishak", "agriculture", "agricultural", "landholding"),
-            "worker": ("worker", "labour", "labor", "shramik", "karmakaar", "unorganised", "unorganized", "construction"),
-        }
+        src_occs = {c for c, _, _ in cat.find_occupations_in_text(q)}
+        # Require at least one canonical occupation match (agricultural_worker != farmer!)
+        rule_occs = [cat.canonical_occupation(str(v)) for v in criterion.allowed_values]
         matched = False
-        for v in criterion.allowed_values:
-            vf = v.casefold()
-            if vf in qf:
+        for v, cv in zip(criterion.allowed_values, rule_occs):
+            if cv and (cv in src_occs or (cv == "worker" and "registered_worker" in src_occs)):
                 matched = True
-                break
-            for group_words in occ_syns.values():
-                if any(w in vf for w in group_words) and any(re.search(r"\b" + re.escape(w), qf) for w in group_words):
-                    matched = True
-                    break
-            if matched:
-                break
+            elif not cv and str(v).casefold() in qf:
+                matched = True
         if not matched:
             return False, f"Occupation {criterion.allowed_values} absent from quotation"
+        cov_err = sr.verify_value_set_coverage(criterion, q)
+        if cov_err:
+            return False, cov_err
 
-    if criterion.excluded_values and "income_tax" in criterion.field_name:
+    fn_cf = (criterion.field_name or "").casefold()
+    if re.search(r"vehicle|wheeler|\bcar\b|tractor|income_tax|govt_employee|government_employee|institutional_landholder", fn_cf):
+        pol_err = sr.verify_exclusion_polarity(criterion, criterion.field_name)
+        if pol_err:
+            return False, pol_err
+
+    if criterion.excluded_values and "income_tax" in fn_cf:
         if not re.search(r"tax", qf):
             return False, "Income tax exclusion absent from quotation"
-    if criterion.excluded_values and "govt_employee" in criterion.field_name:
+    if criterion.excluded_values and ("govt_employee" in fn_cf or "government_employee" in fn_cf):
         if re.search(r"\bofficial\s+gazette\b", qf):
             return False, "Gazette header is not a government employee exclusion"
         if not (re.search(r"\b(?:government|govt\.?|public\s+sector)\b", qf) and re.search(r"\b(?:employee|employees|servant|servants|staff)\b", qf)):
@@ -493,8 +514,10 @@ def detect_omitted_conditions(rules, source_text: str, qa_fn=None) -> list[str]:
             if not any(label[:40] in o for o in omitted):
                 omitted.append("omitted_condition: Source text states an exclusion or exception not covered by extracted rules ('" + clause[:100] + "')")
 
-    # 2c. Field-aware structural comparison (bounds, residence, exclusions, grouping, exceptions).
+    # 2c. Field-aware structural comparison (bounds, residence, occupations, exclusions, polarity, income subject, grouping, exceptions).
     omitted.extend(sr.omitted_requirements(rules, source_text))
+    # Deduplicate while preserving order
+    omitted = list(dict.fromkeys(omitted))
 
     # 3. Optional local LLM completeness audit: ask for any uncaptured mandatory condition or exclusion.
     if qa_fn is not None and not omitted:
@@ -544,6 +567,10 @@ def verify_scheme_rules_semantically(rules, passages, source_text: str | None = 
             errors.append(f"{c.rule_id}: {last_reason}")
 
     combined_source = source_text if source_text is not None else " ".join(p.quote for p in passages)
+    withdrawn = sr.detect_withdrawal_or_superseding(combined_source)
+    if withdrawn:
+        errors.append(f"scheme_withdrawn: official source states scheme or criteria withdrawn/superseded ('{withdrawn}')")
+        return False, errors
     errors.extend(detect_omitted_conditions(rules, combined_source, qa_fn=qa_fn))
 
     return len(errors) == 0, errors
