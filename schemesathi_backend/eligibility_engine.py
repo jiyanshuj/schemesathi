@@ -15,7 +15,7 @@ import math
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 from enum import Enum
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from pydantic import BaseModel, Field, field_validator
 
 import categories as cat

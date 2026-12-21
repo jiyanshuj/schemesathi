@@ -423,11 +423,3 @@ def is_personal_income_field(field_name: Optional[str]) -> bool:
     """True when a criterion targets applicant personal/individual income rather than household/family income."""
     fn = (field_name or "").casefold()
     return bool(re.search(r"\b(?:personal|individual|own|applicant_income|self_income)\b|personal_|individual_|applicant_own", fn))
-
-
-def is_household_income_field(field_name: Optional[str]) -> bool:
-    """True when a criterion targets household/family income (including legacy `annual_income`)."""
-    fn = (field_name or "").casefold()
-    if is_personal_income_field(fn):
-        return False
-    return bool(re.search(r"\b(?:family|household)\b|annual_income|monthly_income|family_|household_", fn))

@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import itertools
 import re
-from dataclasses import dataclass, field as dc_field
-from typing import Any, Iterable, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Optional, Tuple
 
 import categories as cat
 import indian_states as ist
@@ -67,7 +67,6 @@ ELIGIBILITY_FIELDS = (
     "age", "income", "disability_pct", "household_size", "land_area",
     "experience_years", "residence_years", "marks_pct",
 )
-_EXEMPT = {"amount", "percent_benefit", "percent_other", "unknown", "date"}
 
 _UNIT_BY_FIELD = {
     "age": "years",
@@ -309,22 +308,6 @@ def criterion_field(c) -> Optional[str]:
     return by_type or by_name
 
 
-def criterion_income_subject(c) -> str:
-    """Subject implied by a criterion's field_name: 'applicant' (personal) vs 'household' (default)."""
-    fn = (c.field_name or "").casefold()
-    if cat.is_personal_income_field(fn):
-        return "applicant"
-    return "household"
-
-
-def criterion_income_period(c) -> str:
-    """Period implied by a criterion's field_name: 'monthly' vs 'annual' (default)."""
-    fn = (c.field_name or "").casefold()
-    if "month" in fn:
-        return "monthly"
-    return "annual"
-
-
 def structural_text(c) -> str:
     """Everything a criterion *structurally* says. Deliberately excludes description and question."""
     parts = [c.condition_type.value, c.field_name or ""]
@@ -356,15 +339,6 @@ def _shared_or_group(path_a, path_b) -> bool:
     for g in path_b:
         if id(g) in ids_a:
             return True
-    return False
-
-
-def _bound_matches(c, f: Fact) -> bool:
-    lo, hi = c.min_value, c.max_value
-    if f.side == "lower" or (f.side is None and f.field == "disability_pct"):
-        return lo is not None and abs(float(lo) - f.value) < 0.01 and bool(c.min_exclusive) == f.exclusive
-    if f.side == "upper":
-        return hi is not None and abs(float(hi) - f.value) < 0.01 and bool(c.max_exclusive) == f.exclusive
     return False
 
 
@@ -544,10 +518,6 @@ def _segments_with_spans(text: str) -> list[tuple[str, str, int, int]]:
         pos = end
         out.append((p, _clean(p), start, end))
     return out
-
-
-def _segments(text: str) -> list[str]:
-    return [c for _, c, _, _ in _segments_with_spans(text)]
 
 
 def _is_or_clause_between(seg_clean: str, pos_a: int, pos_b: int) -> bool:
