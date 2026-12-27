@@ -188,11 +188,31 @@ def public_data(doc, supported=True):
 
 
 def directory_record(doc):
-    proof = doc["listing"]
+    proof = doc.get("listing")
+    data = doc.get("data") or {}
+    if not isinstance(proof, dict) or not proof.get("url"):
+        raw_source = data.get("official_link") or data.get("apply_link") or doc.get("source_url") or data.get("url")
+        source = public_url(raw_source) if raw_source else None
+        return {
+            "scheme_key": doc.get("scheme_key"),
+            "name": doc.get("name") or data.get("title") or "",
+            "state": doc.get("state") or "All India",
+            "verification_scope": "catalogue_imported",
+            "verified_at": None,
+            "source_url": source,
+            "authority": data.get("ministry"),
+            "source_page": None,
+            "source_quote": None,
+            "data": {
+                "title": doc.get("name") or data.get("title") or "",
+                "level": data.get("level"),
+                "categories": data.get("categories") or [],
+                "description": (data.get("description") or "")[:500],
+            },
+        }
     source = public_url(proof["url"])
     if not source:
         raise HTTPException(404, "Official source unavailable")
-    data = doc["data"]
     return {"scheme_key": doc["scheme_key"], "name": doc["name"], "state": doc["state"],
             "verification_scope": "official_listing", "verified_at": proof["checked_at"],
             "source_url": source, "authority": proof["authority"],
