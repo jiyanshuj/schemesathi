@@ -328,8 +328,24 @@ class MySchemeScraper:
     def _row_to_scheme(row: Dict) -> Dict:
         region = row.get('State / UT / Ministry', '')
         app_proc = row.get('Application Process') or ''
-        found_links = re.findall(r'https?://[^\s<>"\'\)]+', app_proc)
-        apply_link = found_links[0] if found_links else (row.get('Official Link') or '')
+        search_text = ' '.join(
+            str(row.get(k) or '')
+            for k in (
+                'Official Link',
+                'Application Process',
+                'Description',
+                'Benefits',
+                'Eligibility Criteria',
+                'Eligibility (General)',
+                'Documents Required',
+            )
+        )
+        raw_links = re.findall(r'https?://[^\s<>"\'\)\]]+', search_text)
+        found_links = list(dict.fromkeys(u.rstrip('.,;:') for u in raw_links if u))
+        gov_links = [u for u in found_links if '.gov.in' in u.lower() or '.nic.in' in u.lower()]
+        explicit_official = (row.get('Official Link') or '').strip()
+        official_link = explicit_official or (gov_links[0] if gov_links else (found_links[0] if found_links else ''))
+        apply_link = gov_links[0] if gov_links else (found_links[0] if found_links else official_link)
         return {
             'slug': row.get('Scheme Slug', ''),
             'title': row.get('Scheme Name', ''),
@@ -345,7 +361,7 @@ class MySchemeScraper:
             'apply_links': found_links,
             'level': row.get('Level', ''),
             'tags': row.get('Tags / Categories', ''),
-            'official_link': row.get('Official Link', ''),
+            'official_link': official_link,
             'url': row.get('MyScheme URL', ''),
         }
 
