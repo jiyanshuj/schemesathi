@@ -222,19 +222,16 @@ def public_filter():
 
 
 def catalogue_filter():
-    # Existence on an official site and approval of eligibility rules are separate decisions.
-    now = datetime.now(timezone.utc)
-    directory = {"listing.published": True, "listing.valid_until": {"$gt": now},
-                 "listing.checked_at": {"$lte": now}, "published": {"$ne": True},
-                 "approval_status": {"$in": PENDING}, "is_active": True,
-                 "evidence_conflict": {"$ne": True}, "evidence_unavailable": {"$ne": True},
-                 "$or": [{"official_expiry_date": None},
-                         {"official_expiry_date": {"$gte": _today_ist().isoformat()}}],
-                 "$expr": {"$and": [{"$eq": ["$content_hash", "$listing.content_hash"]},
-                                   {"$eq": ["$state", "$listing.state"]},
-                                   {"$eq": ["$name", "$listing.name"]},
-                                   {"$eq": [{"$ifNull": ["$revision", 0]}, "$listing.revision"]}]}}
-    return {"$or": [public_filter(), directory]}
+    # Show all active, non-expired schemes in the browse catalogue.
+    # Eligibility decisions still strictly use public_filter() (approved rules only).
+    active_imported = {
+        "is_active": {"$ne": False},
+        "$or": [
+            {"official_expiry_date": None},
+            {"official_expiry_date": {"$gte": _today_ist().isoformat()}},
+        ],
+    }
+    return active_imported
 
 
 def lookup(key, include_listing=False):
