@@ -121,9 +121,10 @@ class _SchemesContentViewState extends State<SchemesContentView> {
       final passed = widget.initialCategory!.trim();
       final catMatch = _categories.firstWhere(
         (c) =>
-            c.toLowerCase() == passed.toLowerCase() ||
-            c.toLowerCase().contains(passed.toLowerCase()) ||
-            passed.toLowerCase().contains(c.toLowerCase()),
+            c != 'All' &&
+            (c.toLowerCase() == passed.toLowerCase() ||
+                c.toLowerCase().contains(passed.toLowerCase()) ||
+                passed.toLowerCase().contains(c.toLowerCase())),
         orElse: () => '',
       );
       if (catMatch.isNotEmpty && catMatch != 'All') {
@@ -234,7 +235,11 @@ class _SchemesContentViewState extends State<SchemesContentView> {
         );
         if (!mounted || requestId != _activeSearchRequestId) return;
         setState(() {
-          _allSchemes = results['eligible'] ?? [];
+          final seen = <String>{};
+          _allSchemes = [
+            ...(results['eligible'] ?? const <SchemeItem>[]),
+            ...(results['needs_more_info'] ?? const <SchemeItem>[]),
+          ].where((s) => seen.add(s.id)).toList();
           _totalCount = _filteredSchemes.length;
           _isLoading = false;
           _failed = results.isEmpty;
@@ -324,7 +329,7 @@ class _SchemesContentViewState extends State<SchemesContentView> {
     var list = _allSchemes.where((scheme) {
       // 1. Level & Eligibility filter
       if (filter == '✨ Eligible for Me') {
-        if (!scheme.isEligible) return false;
+        if (scheme.isOfficialListing) return false;
       } else if (widget.dynamicSchemes != null && (filter == 'Central' || filter == 'State')) {
         if (scheme.level.toLowerCase() != filter.toLowerCase()) return false;
       }
